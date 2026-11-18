@@ -1,13 +1,15 @@
 """Read-only tools over a pinned Git snapshot."""
 
+import mmap
 import os
 import re
 import shutil
 import stat
 import subprocess
 from contextlib import contextmanager
+from functools import cached_property
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 
 @contextmanager
@@ -98,10 +100,11 @@ class Repository:
                 self.files.add(name.decode("utf-8", errors="surrogateescape"))
         self.reads = {}
 
-    def git(self, *args, allowed=(0,)):
+    def git(self, *args, allowed=(0,), stdout=subprocess.PIPE):
         result = subprocess.run(
             ["git", "--no-pager", "--no-replace-objects", "-C", self.path, *args],
-            capture_output=True,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
             timeout=20,
         )
         if result.returncode not in allowed:
@@ -131,17 +134,35 @@ class Repository:
     def find_references(self, symbol, prefix=""):
         return self.search_code(symbol, prefix, whole_word=True)
 
+    @cached_property
+    def _grep_has_max_count(self):
+        return b"max-count" in self.git("grep", "-h", allowed=(0, 129))
+
     def grep(self, query, options, paths, *, per_file):
-        output = self.git(
-            "grep", "-I", "-n", "-z", "--no-color", "--full-name", "--no-textconv",
-            "-m", str(per_file), *options, "-e", query, self.commit, "--", *paths, allowed=(0, 1),
-        )
+        args = ["grep", "-I", "-n", "-z", "--no-color", "--full-name", "--no-textconv"]
+        search = [*options, "-e", query, self.commit, "--", *paths]
+        if self._grep_has_max_count:
+            output = self.git(*args, "-m", str(per_file), *search, allowed=(0, 1))
+            yield from self._grep_matches(output, per_file)
+            return
+
+        # Older Git emits every matching line. Keep that output off the Python heap.
+        with TemporaryFile() as spool:
+            self.git(*args, *search, allowed=(0, 1), stdout=spool)
+            if spool.tell():
+                with mmap.mmap(spool.fileno(), 0, access=mmap.ACCESS_READ) as output:
+                    yield from self._grep_matches(output, per_file)
+
+    def _grep_matches(self, output, per_file):
+        counts = {}
         for match in re.finditer(rb"([^\x00]+)\x00([0-9]+)\x00([^\n]*)\n", output):
-            full_path, line, text = match.groups()
-            path = full_path.split(b":", 1)[1].decode("utf-8", errors="surrogateescape")
-            if path not in self.files:
+            path = match[1].split(b":", 1)[1].decode("utf-8", errors="surrogateescape")
+            count = counts.get(path, 0)
+            if path not in self.files or count >= per_file:
                 continue
-            yield {"path": path, "line": int(line), "preview": text[:240].decode("utf-8", errors="replace")}
+            counts[path] = count + 1
+            preview = output[match.start(3):min(match.start(3) + 240, match.end(3))]
+            yield {"path": path, "line": int(match[2]), "preview": preview.decode("utf-8", errors="replace")}
 
     def read_file(self, path, start, end):
         if path not in self.files:

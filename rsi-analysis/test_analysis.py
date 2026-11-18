@@ -44,6 +44,24 @@ class AnalysisTests(unittest.TestCase):
                           Sources(self.target))
         self.assertIn("tool_error", result)
 
+    def test_search_limits_without_git_grep_max_count(self):
+        paths = [f"part-{i:02}.py" for i in range(10)] + ["part:new\nname.py"]
+        for path in paths:
+            (self.path / path).write_text("tokenizer\ntoken = 1\ntoken = 2\ntoken = 3\ntoken = 4\n")
+        self.git("add", "--", *paths)
+        self.git("commit", "-qm", "Repeated search hits")
+        repo = Repository(self.path, "HEAD")
+        repo._grep_has_max_count = False
+
+        found = repo.search_code("token")
+        self.assertTrue(found["truncated"])
+        self.assertEqual([(hit["path"], hit["line"]) for hit in found["matches"]],
+                         [(path, line) for path in paths[:10] for line in (1, 2, 3)])
+        scoped = repo.find_references("token", prefix=paths[-1])
+        self.assertFalse(scoped["truncated"])
+        self.assertEqual([hit["line"] for hit in scoped["matches"]], [2, 3, 4])
+        self.assertEqual(repo.search_code("absent"), {"matches": [], "truncated": False})
+
     def test_divergent_release_and_branch_compare_different_versions(self):
         for direct, label, removed in ((True, "old-release", "rows[:seq_len][-1]"), (False, "shared", "rows[seq_len - 1]")):
             with self.subTest(direct=direct):
