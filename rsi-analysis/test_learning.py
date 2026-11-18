@@ -157,7 +157,9 @@ class LearningTests(unittest.TestCase):
             {"condition": "asynchronous write", "handoff": "same buffer", "sequence": "completion after cancel",
              "guard": "hold ownership until completion",
              "patch": {"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": "+defer_release(block, done)"},
-             "reads": [{"repo": repo, "symbol": "release"} for repo in ("target", "upstream")]},
+             "reads": [{"repo": "target", "symbol": "release"},
+                       *[{"repo": "target", "symbol": f"missing_{n}"} for n in range(4)],
+                       {"repo": "upstream", "symbol": "release"}]},
         ])
         class Replay:
             def respond(self, messages):
@@ -182,6 +184,7 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(calls, 5)
         self.assertEqual(len(windows), 3)
         self.assertEqual(record["verification_attempts"], 2)
+        self.assertEqual(record["deferred_source_requests"], 2)
         self.assertEqual(record["status"], "compared")
         self.assertEqual([row["repository"] for row in record["search_results"]], VLLM_REPOSITORIES)
         self.assertEqual(record["lesson"]["source"]["url"], public)

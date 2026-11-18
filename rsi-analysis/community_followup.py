@@ -39,12 +39,21 @@ def investigate_community(model, community, survey, inspect, cite):
 
     def read_current(requests):
         count_before = len(current_reads)
-        for request in items(requests, "source read requests", maximum=4):
-            name = request["repo"]
-            if name not in ("target", "upstream"):
+        pending = []
+        for request in items(requests, "source read requests", maximum=32):
+            if not isinstance(request, dict) or request.get("repo") not in ("target", "upstream"):
                 raise ValueError("Read a current target or upstream source")
-            if any(entry["request"] == request for entry in diagnostics):
-                continue
+            if request not in pending and all(row["request"] != request for row in diagnostics):
+                pending.append(request)
+        if len(pending) > 4:
+            # Honor the model's priority while keeping both sides of a handoff accessible.
+            first = [next((r for r in pending if r["repo"] == repo), None) for repo in ("target", "upstream")]
+            selected = [request for request in first if request is not None]
+            selected += [request for request in pending if request not in selected]
+            record["deferred_source_requests"] = record.get("deferred_source_requests", 0) + len(pending) - 4
+            pending = selected[:4]
+        for request in pending:
+            name = request["repo"]
             row = {"request": request, "read_ids": []}
             diagnostics.append(row)
             if "symbol" in request:
@@ -139,7 +148,7 @@ def investigate_community(model, community, survey, inspect, cite):
         lesson = ask(
             'Extract one transferable check from actual changed lines. Identify the runtime condition, '
             'the object or identifiers carried across the two implementations, and the smallest failing '
-            'ordering or state transition. Request decisive current reads for both repositories. For each '
+            'ordering or state transition. Request at most four decisive current reads across both repositories. '
             'Use {"repo":"target","symbol":"Class.method","prefix":"known file"} for a definition, '
             '{"repo":"target","query":"literal call expression","prefix":"known file"} for a call site, '
             'or {"repo":"upstream","path":"known file","center":100}. Qualify methods when the owner is known. '
@@ -157,7 +166,7 @@ def investigate_community(model, community, survey, inspect, cite):
             "source": community.cite(lesson["patch"]),
         }
         record["source_reads"] = diagnostics
-        read_current(items(lesson["reads"], "initial source requests", minimum=1, maximum=4))
+        read_current(lesson["reads"])
         for attempt in range(2):
             verification = ask(
                 'Compare this lesson with the current windows. Track the same identity from upstream '
