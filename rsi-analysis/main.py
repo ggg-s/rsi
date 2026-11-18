@@ -139,7 +139,18 @@ def finish(sources, lifecycle, patterns, methods, findings, open_questions, stag
         normalized["status"] = "runtime_unverified"
         report.append(normalized)
 
-    questions = [text_field(question, "open question") for question in items(open_questions, "open_questions")]
+    questions, question_details = [], []
+    for question in items(open_questions, "open_questions"):
+        if isinstance(question, dict):
+            detail = {"question": text_field(question.get("question"), "open question")}
+            for field in ("detail", "next_read"):
+                if field in question:
+                    detail[field] = text_field(question[field], f"open question {field}")
+            if "evidence" in question:
+                detail["evidence"] = [sources.cite(ref) for ref in items(question["evidence"], "question evidence")]
+            question_details.append(detail)
+            question = detail["question"]
+        questions.append(text_field(question, "open question"))
     repos = sources.repositories
     if not repos["target"].reads:
         raise ValueError("Read target source code before submitting a report")
@@ -171,6 +182,7 @@ def finish(sources, lifecycle, patterns, methods, findings, open_questions, stag
         ) else "partial",
         "findings": report,
         "open_questions": questions,
+        **({"open_question_details": question_details} if question_details else {}),
     }
 
 
@@ -542,6 +554,9 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         if lifecycle and turn < max_turns:
             mapped_phases = {s["phase"] for s in lifecycle["stages"] if s["status"] in ("mapped", "not_applicable")}
             result["unmapped_phases"] = [phase for phase in LIFECYCLE_PHASES if phase not in mapped_phases]
+            if max_turns - turn <= 3:
+                result["accepted_stages"] = [(s["id"], s["phase"], s["status"]) for s in lifecycle["stages"]]
+                result["plan_reminder"] = "Reuse these stage IDs. If new source maps an unresolved phase, submit its plan update before reviewing it; do not invent a new stage ID only in the report."
         result["community_requests_remaining"] = max(0, community.budget - community.requests)
         messages.append({"role": "user", "content": json.dumps(result)})
     raise ValueError(f"No valid report within {max_turns} analysis rounds ({protocol_errors} protocol errors, {tool_errors} inspection errors).")

@@ -21,6 +21,10 @@ candidate_id refers only to that survey's returned candidates; in normal tools u
 Continue one open call_chain edge before collecting unrelated leads. Keep activation, producer,
 handoff, consumer and guard on the same request/resource in one compatible configuration. A body from
 another runner, scheduler or connector cannot fill an edge without an evidenced dispatch between them.
+Search hits are samples. Prefer a qualified definition when references only expose comments or imports.
+Before reviewing a newly mapped phase, update its accepted stage using the same ID. A new ID introduced
+only in stage_reviews has no plan and will be rejected. Preserve unresolved hypotheses with question,
+detail, next_read and current evidence when an extra plan update cannot fit the remaining budget.
 
 Use `handoff_guide` as a map of six request boundaries. At a plausible boundary, name the actual producer, the value or resource handed off, the next consumer, and the configuration that selects them. Follow the same identity through the actual calls; cache hits, retries or an optional connector can change the order. Check the next consumer or cleanup path when it could confirm or refute the hypothesis. Briefly account for visible gaps in final coverage. Suggested methods are starting points, and the evidence determines which to apply.
 

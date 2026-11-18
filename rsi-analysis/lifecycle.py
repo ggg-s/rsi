@@ -42,7 +42,7 @@ def items(value, name, minimum=0, maximum=8):
 CALL_CHAIN_EDGES = ("activation", "producer", "handoff", "consumer", "guard")
 
 
-def call_chain(sources, value, *, require_closed=False):
+def call_chain(sources, value, *, require_closed=False, salvage=False):
     """Validate source anchors, leaving route/identity reasoning to the model."""
     if value is None:
         if require_closed:
@@ -59,14 +59,25 @@ def call_chain(sources, value, *, require_closed=False):
         if "gap" in edge:
             edges[name] = {"gap": text_field(edge["gap"], f"{name} gap")}
             continue
-        citation = sources.cite(edge.get("evidence"))
-        anchor = text_field(edge.get("anchor"), f"{name} anchor")
-        if anchor not in [line.strip() for line in citation["code"].splitlines()]:
-            raise ValueError(f"call_chain {name} anchor must quote a whole line within its evidence")
-        if re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)", anchor):
-            raise ValueError(f"call_chain {name} needs behavior or dispatch, not a declaration/import/comment")
-        edges[name] = {"evidence": citation, "anchor": anchor,
-                       **{key: text_field(edge.get(key), f"{name} {key}") for key in ("identity", "observation")}}
+        try:
+            citation = sources.cite(edge.get("evidence"))
+            anchor = text_field(edge.get("anchor"), f"{name} anchor")
+            displayed = re.fullmatch(r"(\d+)\s*\|\s?(.*)", anchor)
+            if displayed:
+                line, statement = int(displayed[1]), displayed[2].strip()
+                if citation["start"] <= line <= citation["end"] and statement == citation["code"].splitlines()[line - citation["start"]].strip():
+                    anchor = statement
+            if anchor not in [line.strip() for line in citation["code"].splitlines()]:
+                raise ValueError(f"call_chain {name} anchor must quote a whole line within its evidence")
+            if re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)", anchor):
+                raise ValueError(f"call_chain {name} needs behavior or dispatch, not a declaration/import/comment")
+            edges[name] = {"evidence": citation, "anchor": anchor,
+                           **{key: text_field(edge.get(key), f"{name} {key}") for key in ("identity", "observation")}}
+        except (ValueError, TypeError, KeyError) as error:
+            if not salvage:
+                raise
+            edges[name] = {"gap": "源码证据校验未通过：" + str(error)}
+            result.setdefault("rejected_edges", []).append({"edge": name, "error": str(error)})
     missing = [name for name, edge in edges.items() if "gap" in edge]
     if require_closed and missing:
         raise ValueError("Finding call_chain is open at " + ", ".join(missing) + "; read the actual route or retain an open question")

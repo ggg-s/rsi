@@ -222,6 +222,40 @@ class SurveyDecisionTests(unittest.TestCase):
         self.assertEqual(reviews["S5"]["methods"][0]["outcome"], "unresolved")
         self.assertEqual(progress["decode"]["call_chain"]["missing"], ["consumer"])
 
+    def test_displayed_line_prefix_is_removed_only_when_the_exact_observed_line_matches(self):
+        chain = self.chain()
+        chain["edges"]["guard"]["anchor"] = "3 | if packet.generation != self.generation:"
+        checked = call_chain(self.sources, chain, require_closed=True)
+        self.assertEqual(checked["edges"]["guard"]["anchor"], "if packet.generation != self.generation:")
+        chain["edges"]["guard"]["anchor"] = "4 | if packet.generation != self.generation:"
+        with self.assertRaisesRegex(ValueError, "whole line"):
+            call_chain(self.sources, chain)
+
+    def test_invalid_chain_edge_after_correction_keeps_other_evidence_as_unresolved(self):
+        owner = self
+        class Replay:
+            def respond(self, messages):
+                payload = json.loads(messages[-1]["content"])
+                if "phase_guides" in payload:
+                    return json.dumps({"phase_reads": {"kv_transfer": [{"repo": "target", "path": "gateway.py"}]}})
+                answer = owner.mapped()
+                if "previous_assessment" not in payload:
+                    answer["next_reads"] = [{"repo": "target", "path": "remote.py"}]
+                else:
+                    chain = owner.chain(windows=True)
+                    chain["edges"]["guard"]["anchor"] = "if packet.always_safe:"
+                    answer.update(call_chain=chain, evidence=[1, 2], outcome="risk_supported")
+                return json.dumps(answer)
+        _, reviews, progress, _, calls = survey_lifecycle(
+            self.sources, Replay(), self.methods, [], self.snapshots, max_calls=9)
+        self.assertEqual(calls, 4)
+        row = progress["kv_transfer"]
+        self.assertEqual(row["followup"]["status"], "assessed_partial")
+        self.assertEqual(row["call_chain"]["missing"], ["guard"])
+        self.assertEqual(row["rejected_chain_edges"][0]["edge"], "guard")
+        self.assertEqual(reviews["S4"]["methods"][0]["outcome"], "unresolved")
+        self.assertIn("packet.blocks", row["call_chain"]["edges"]["consumer"]["anchor"])
+
 
 if __name__ == "__main__":
     unittest.main()

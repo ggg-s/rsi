@@ -608,6 +608,21 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(result["rejected_entries"][0]["field"], "findings")
         self.assertEqual(result["open_questions"], ["pending"])
 
+    def test_structured_open_questions_keep_the_model_text_next_read_and_source(self):
+        read = self.repo.read_file("worker.py", center=1)
+        citation = {"read_id": read["read_id"], "start": 1, "end": 1}
+        stage = dict(id="S1", phase="ingress", kind="entry", status="mapped", name="caller",
+                     input="request", output="callback", condition="fixture", checks=["selected?"], evidence=[citation])
+        plan = report_plan(lifecycle_plan(self.sources, "fixture", [stage], []))
+        result = finish_last_submission(self.sources, plan, [], [], [], [], [
+            {"question": "谁选择回调？", "detail": "仅看到调用，缺注册条件", "next_read": "查注册函数",
+             "evidence": [citation]}, "还缺消费者实现",
+        ])
+        self.assertEqual(result["open_questions"], ["谁选择回调？", "还缺消费者实现"])
+        self.assertEqual(result["open_question_details"][0]["next_read"], "查注册函数")
+        self.assertEqual(result["open_question_details"][0]["evidence"][0]["code"], "callback()")
+        self.assertNotIn("rejected_entries", result)
+
     def test_focus_survives_protocol_retry_and_drives_one_decisive_read(self):
         responses = []
         def replay():
