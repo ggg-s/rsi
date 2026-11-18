@@ -439,7 +439,10 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             if action == "submit_report":
                 if lifecycle is None:
                     raise ValueError("Submit a lifecycle plan before submitting a report")
-                args = dict(parsed["args"])
+                submission = parsed["args"]
+                args = {field: submission[field] for field in ("stage_reviews", "findings", "open_questions")
+                        if field in submission}
+                ignored_fields = sorted(submission.keys() - args.keys())
                 incoming = args.pop("stage_reviews", [])
                 plan = report_plan(lifecycle)
                 if report_only:
@@ -466,6 +469,8 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                             "instruction": "Try this decisive read in the supplied sources, then update your report. If the necessary evidence is external, state the dependency and submit.",
                         })})
                         continue
+                if ignored_fields:
+                    report["ignored_submission_fields"] = ignored_fields
                 return attach_run_details(report)
             if action == "submit_plan":
                 revised = lifecycle_plan(sources, previous=lifecycle, **parsed["args"])

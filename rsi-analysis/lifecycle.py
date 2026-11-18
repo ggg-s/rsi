@@ -110,7 +110,9 @@ def stage_coverage(sources, lifecycle, stage_reviews, methods, patterns=()):
         stage_id = text_field(review["stage_id"], "review stage ID")
         if stage_id not in coverage or coverage[stage_id]["status"] != "mapped_only":
             raise ValueError("A stage review requires a mapped stage and can appear only once")
-        evidence = items(review["evidence"], "review evidence", minimum=1, maximum=4)
+        evidence = review["evidence"]
+        if not isinstance(evidence, list) or not evidence:
+            raise ValueError("review evidence must be a non-empty array")
         applications = []
         used = set()
         for application in items(review["methods"], "review methods", minimum=1, maximum=len(methods)):

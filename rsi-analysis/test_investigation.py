@@ -315,7 +315,21 @@ class InvestigationTests(unittest.TestCase):
                      input="request", output="event", condition="enabled", checks=["callback?"], evidence=evidence)
         plan = action("submit_plan", scenario="fixture", stages=[stage], focus=["S1"])
         invalid = action("submit_report", stage_reviews=[], findings=[], open_questions=[None])
-        for final in (action("submit_report", stage_reviews=[], findings=[], open_questions=["unknown caller"]),
+        review = dict(stage_id="S1", summary="Long source chain",
+                      evidence=[dict(evidence[0], start=line, end=line) for line in range(1, 7)],
+                      methods=[dict(method_id="ownership", question="held?", observation="found",
+                                    countercheck="looked", outcome="risk_supported")])
+        finding = dict(stage_id="S1", method_ids=["ownership"], title="candidate", resource="fixture",
+                       invariant="held", configuration="enabled", impact="stale",
+                       trigger=dict(entrypoint="worker", evidence=evidence[0]),
+                       events=[dict(actor="worker", action=name, evidence=ref)
+                               for name, ref in zip(("start", "complete"), review["evidence"])],
+                       guard_checks=[dict(observation="checked wait", evidence=evidence[0])],
+                       repair=dict(site=evidence[0], anchor="callback()", change="wait",
+                                   rationale="preserve ownership", preserve="continue on completion"),
+                       validation=dict(scenario="late callback", observation="completion", expected="wait"))
+        for final in (action("submit_report", stage_reviews=[review], findings=[finding],
+                             open_questions=["unknown caller"], stage_reviews_note="extra"),
                       action("read_file", path="worker.py", center=1)):
             with self.subTest(final=final):
                 replies = iter([plan, invalid, final])
@@ -329,6 +343,9 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(report["model_rounds"], 3)
                 if "submit_report" in final:
                     self.assertNotIn("final_submission", report)
+                    self.assertEqual(report["ignored_submission_fields"], ["stage_reviews_note"])
+                    self.assertEqual(len(report["coverage"][4]["evidence"]), 6)
+                    self.assertEqual(report["findings"][0]["title"], "candidate")
                 else:
                     self.assertEqual(report["final_submission"]["status"], "recovered")
                     self.assertIn("must be submit_report", report["final_submission"]["error"])
