@@ -125,11 +125,13 @@ def survey_lifecycle(sources, model, methods, patterns):
             }
             if answer["outcome"] == "unresolved":
                 review["methods"][0]["next_read"] = answer["countercheck"]
-            stage_coverage(sources, proposed, [review], methods, patterns)
+            checked = stage_coverage(sources, proposed, [review], methods, patterns)[stage_id]
         except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired) as error:
             progress[phase] = {"status": "rejected", "reason": str(error)[:500]}
             continue
         plan = proposed
         reviews[stage_id] = review
-        progress[phase] = {"status": "reviewed", "stage_id": stage_id, "outcome": answer["outcome"], "round": calls}
+        progress[phase] = {"status": "reviewed", "stage_id": stage_id, "outcome": answer["outcome"], "round": calls,
+                           "path": next(item for item in plan["stages"] if item["id"] == stage_id),
+                           "check": checked}
     return plan, reviews, progress, reads, calls

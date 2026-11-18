@@ -298,6 +298,10 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
     if (scenario is None and comparison is None and max_turns >= 12 and upstream
             and "vllm_ascend/__init__.py" in repo.files and "vllm/__init__.py" in upstream.files):
         lifecycle, saved_reviews, survey_progress, survey_reads, survey_calls = survey_lifecycle(sources, model, methods, patterns)
+    survey_status = {
+        phase: {key: value for key, value in row.items() if key not in ("path", "check")}
+        for phase, row in survey_progress.items()
+    }
     changed_set = set(comparison.paths) if comparison else set()
     candidates = plan_paths(repo, changed_set)
     leads = contract_leads(repo, changed_set)
@@ -321,8 +325,8 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             "rounds_remaining": max_turns - survey_calls,
             "candidate_paths": candidates,
             "initial_reads": survey_reads or [numbered_read(read) for read in initial_reads(repo, candidates, leads, changed_set)],
-            **({"lifecycle_survey": survey_progress, "accepted_plan": lifecycle, "saved_stage_reviews": list(saved_reviews.values())}
-               if survey_progress else {}),
+            **({"lifecycle_survey": survey_status, "accepted_plan": lifecycle, "saved_stage_reviews": list(saved_reviews.values())}
+               if survey_status else {}),
             "lifecycle_phases": LIFECYCLE_PHASES,
             "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
             "analysis_methods": method_summaries,

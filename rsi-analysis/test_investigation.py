@@ -247,6 +247,10 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(report["lifecycle_survey"]["model_calls"], 6)
         self.assertEqual(report["model_rounds"], 7)
         self.assertEqual(report["lifecycle_survey"]["phases"]["kv_transfer"]["status"], "rejected")
+        initial_decode = report["lifecycle_survey"]["phases"]["decode"]
+        self.assertEqual(initial_decode["path"]["phase"], "decode")
+        self.assertTrue(initial_decode["check"]["evidence"])
+        self.assertEqual(initial_decode["check"]["methods"][0]["outcome"], "unresolved")
         self.assertEqual(sum(row["status"] == "reviewed" for row in report["coverage"]), 5)
         self.assertEqual(report["review_status"], "partial")
 
