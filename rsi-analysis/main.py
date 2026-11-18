@@ -185,7 +185,12 @@ def finish_last_submission(sources, plan, patterns, methods, stage_reviews, find
     report = finish(sources, plan, patterns, methods, **accepted)
     for field, entries, limit in (("stage_reviews", stage_reviews, 6), ("findings", findings, 5),
                                   ("open_questions", open_questions, 8)):
-        for index, entry in enumerate(items(entries, field, maximum=limit)):
+        try:
+            entries = items(entries, field, maximum=limit)
+        except ValueError as error:
+            rejected.append({"field": field, "reason": str(error)})
+            continue
+        for index, entry in enumerate(entries):
             prior = accepted[field]
             if field == "stage_reviews":
                 stage_id = review_stage_id(entry)
@@ -347,6 +352,45 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
     first_plan_round = next((row["round"] for row in survey_progress.values() if "round" in row), None)
     followup_requested = False
     report_only = False
+
+    def attach_run_details(report):
+        report["candidate_paths"] = candidates
+        report["scenario_supplied"] = scenario is not None
+        report["model_rounds"] = turn + protocol_retries + int(report_only)
+        report["analysis_stats"] = {
+            "analysis_rounds": turn, "protocol_errors": protocol_errors,
+            "protocol_retries": protocol_retries, "inspection_errors": tool_errors,
+            "first_plan_round": first_plan_round,
+            "followup_requested": followup_requested,
+            "extra_report_call": report_only,
+            "saved_review_stages": list(saved_reviews),
+        }
+        if survey_progress:
+            report["lifecycle_survey"] = {"model_calls": survey_calls, "phases": survey_progress}
+        if community_review is not None:
+            report["community_followup"] = {**community_review, "model_calls": community_calls}
+        report["method_updates"] = method_updates
+        report["community_lookup"] = {
+            "enabled": community.enabled, "requests": community.requests,
+            "fixes_read": [fix["url"] for fix in community.fixes.values()],
+            "local_patterns_offered": offered_patterns,
+            "searches": community.searches,
+        }
+        report["analysis_mode"] = comparison.mode if comparison else "snapshot"
+        if comparison:
+            report["comparison"] = comparison.description
+            if base:
+                report["merge_base"] = comparison.baseline.commit
+            report["changed_path_count"] = len(changed_set)
+        return report
+
+    def recover_report(reason):
+        report = finish(sources, report_plan(lifecycle), patterns, methods, findings=[], open_questions=[],
+                        stage_reviews=list(saved_reviews.values()))
+        report["review_status"] = "partial"
+        report["final_submission"] = {"status": "recovered", "error": reason}
+        return attach_run_details(report)
+
     while turn < max_turns or (lifecycle is not None and not report_only):
         report_only = turn == max_turns
         if report_only:
@@ -355,16 +399,22 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 instruction="Investigation is closed. Submit only submit_report using the accepted stages and existing reads. Correct any tool_error above. Leave unsupported hypotheses as open questions.",
                 accepted_stages=[(s["id"], s["phase"], s["status"]) for s in lifecycle["stages"]],
                 read_ranges={rid: [r["path"], r["start"], r["end"]] for repo in sources.repositories.values() for rid, r in repo.reads.items()},
+                action_example={"tool": "submit_report", "args": {"stage_reviews": [], "findings": [], "open_questions": []}},
             )
             messages[-1]["content"] = json.dumps(feedback)
-        reply = model.respond(messages)
+        try:
+            reply = model.respond(messages)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            if report_only:
+                return recover_report(f"Final report request failed: {error}")
+            raise
         messages.append({"role": "assistant", "content": reply})
         try:
             parsed = parse_action(reply)
         except ValueError as error:
             protocol_errors += 1
             if report_only:
-                raise ValueError(f"Invalid final report action: {error}") from error
+                return recover_report(f"Invalid final report action: {error}")
             if protocol_retries < 2:
                 protocol_retries += 1
             else:
@@ -410,35 +460,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                             "instruction": "Try this decisive read in the supplied sources, then update your report. If the necessary evidence is external, state the dependency and submit.",
                         })})
                         continue
-                report["candidate_paths"] = candidates
-                report["scenario_supplied"] = scenario is not None
-                report["model_rounds"] = turn + protocol_retries + int(report_only)
-                report["analysis_stats"] = {
-                    "analysis_rounds": turn, "protocol_errors": protocol_errors,
-                    "protocol_retries": protocol_retries, "inspection_errors": tool_errors,
-                    "first_plan_round": first_plan_round,
-                    "followup_requested": followup_requested,
-                    "extra_report_call": report_only,
-                    "saved_review_stages": list(saved_reviews),
-                }
-                if survey_progress:
-                    report["lifecycle_survey"] = {"model_calls": survey_calls, "phases": survey_progress}
-                if community_review is not None:
-                    report["community_followup"] = {**community_review, "model_calls": community_calls}
-                report["method_updates"] = method_updates
-                report["community_lookup"] = {
-                    "enabled": community.enabled, "requests": community.requests,
-                    "fixes_read": [fix["url"] for fix in community.fixes.values()],
-                    "local_patterns_offered": offered_patterns,
-                    "searches": community.searches,
-                }
-                report["analysis_mode"] = comparison.mode if comparison else "snapshot"
-                if comparison:
-                    report["comparison"] = comparison.description
-                    if base:
-                        report["merge_base"] = comparison.baseline.commit
-                    report["changed_path_count"] = len(changed_set)
-                return report
+                return attach_run_details(report)
             if action == "submit_plan":
                 revised = lifecycle_plan(sources, previous=lifecycle, **parsed["args"])
                 previous_stages = {stage["id"]: stage for stage in lifecycle["stages"]} if lifecycle else {}
@@ -475,7 +497,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 tool_errors += sum("tool_error" in entry for entry in result["results"])
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             if report_only:
-                raise ValueError(f"Final report rejected: {error}") from error
+                return recover_report(f"Final report rejected: {error}")
             result = {"tool_error": str(error)}
         result["turns_remaining"] = max_turns - turn
         if lifecycle is None and turn >= 2:

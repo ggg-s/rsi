@@ -95,6 +95,8 @@ python3 rsi-analysis/main.py /path/to/vllm-ascend \
 
 默认有 16 个分析轮次，每轮可以批量请求最多 6 项工具操作。可用 `--max-turns` 调整。整次运行最多额外给 2 次 JSON 或动作外层格式纠错机会，计入实际模型调用数 `model_rounds`。若调查预算用尽且已有计划，控制器还允许一次专用于提交报告的调用；它返回上一次校验错误和已读行范围，继续执行相同的证据校验。使用时计入 `model_rounds` 并标记 `extra_report_call`。这次修正里仍不合格的阶段记录和发现会被逐项剔除，`rejected_entries` 保留字段、原始下标和原因，整体状态记为 `partial`。报告的 `analysis_stats` 记录分析轮数、协议错误和额外重试数、工具检查错误数、首次计划轮次及是否触发定向追查。官方 DeepSeek 地址默认请求 JSON 对象；其他兼容服务支持时可用 `--json-mode on`，也可显式关闭。`--model-timeout` 可调整每次模型调用的秒数，默认 Chat Completions 为 90 秒，Codex 为 180 秒。API Key 只用于请求认证。
 
+如果最后一轮的动作外层缺失、提交格式不可用或模型请求失败，控制器会生成 `review_status=partial` 的报告。报告保留已保存的阶段检查、`lifecycle_survey` 中经校验的初查证据以及已有的 `community_followup` 回查记录，并在 `final_submission.error` 记录失败原因。
+
 ## 按环节学习社区经验
 
 社区查询默认启用。模型根据当前环节和具体风险决定是否查询。默认范围是 vLLM、vLLM-Ascend、SGLang 的已合并 PR，可重复传入 `--community-repo owner/repository` 改成需要的仓库集合。每次分析默认最多 12 个 GitHub HTTP 请求，通过 `--community-budget` 调整。一次搜索用一个请求，读取一个 PR 的元数据和一页变更文件用两个请求。GitHub 公共数据可匿名读取，配置 `RSI_GITHUB_TOKEN` 或 `GITHUB_TOKEN` 可使用认证额度。 [GitHub 搜索接口](https://docs.github.com/en/rest/search/search) · [PR 文件接口](https://docs.github.com/en/rest/pulls/pulls)

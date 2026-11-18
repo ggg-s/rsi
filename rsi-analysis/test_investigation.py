@@ -269,7 +269,27 @@ class InvestigationTests(unittest.TestCase):
             with open_repository(root / "target", kind="directory") as target:
                 with open_repository(root / "upstream", name="upstream", kind="directory") as upstream:
                     report = analyze(target, Replay(), 12, upstream=upstream, community=Community(enabled=False))
-        self.assertEqual(seen, list(ANCHORS))
+                    survey_order = seen.copy()
+                    community_review = {}
+
+                    def recheck(model, community, phases, run_tool, cite):
+                        evidence = []
+                        for snapshot in (target, upstream):
+                            path = next(path for path in snapshot.files if not path.endswith("__init__.py"))
+                            read = snapshot.read_file(path, 1, 1)
+                            evidence.append(cite({key: read[key] for key in ("read_id", "start", "end")}))
+                        community_review.update(status="verified", verification={"outcome": "unresolved", "evidence": evidence})
+                        return community_review, [], 1
+
+                    class MissingEnvelope(Replay):
+                        def respond(self, messages):
+                            if "phase" in json.loads(messages[-1]["content"]):
+                                return super().respond(messages)
+                            return json.dumps({"findings": [], "stage_reviews": [], "open_questions": []})
+
+                    with patch("main.investigate_community", side_effect=recheck):
+                        recovered = analyze(target, MissingEnvelope(), 16, upstream=upstream, community=Community(enabled=True))
+        self.assertEqual(survey_order, list(ANCHORS))
         self.assertEqual(report["lifecycle_survey"]["model_calls"], 6)
         self.assertEqual(report["model_rounds"], 7)
         self.assertEqual(report["lifecycle_survey"]["phases"]["kv_transfer"]["status"], "rejected")
@@ -279,6 +299,14 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(initial_decode["check"]["methods"][0]["outcome"], "unresolved")
         self.assertEqual(sum(row["status"] == "reviewed" for row in report["coverage"]), 5)
         self.assertEqual(report["review_status"], "partial")
+        self.assertEqual(recovered["coverage"], report["coverage"])
+        self.assertEqual(recovered["lifecycle_survey"], report["lifecycle_survey"])
+        self.assertEqual(recovered["community_followup"], {**community_review, "model_calls": 1})
+        self.assertEqual({item["repo"] for item in community_review["verification"]["evidence"]}, {"target", "upstream"})
+        self.assertEqual(recovered["review_status"], "partial")
+        self.assertEqual(recovered["findings"], [])
+        self.assertEqual(recovered["final_submission"]["status"], "recovered")
+        self.assertIn("Each action needs a tool name", recovered["final_submission"]["error"])
 
     def test_last_report_has_one_correction_using_existing_reads(self):
         read = self.repo.read_file("worker.py", center=1)
@@ -296,13 +324,14 @@ class InvestigationTests(unittest.TestCase):
                     def respond(self, messages):
                         feedback.append(json.loads(messages[-1]["content"]))
                         return next(replies)
+                report = analyze(self.repo, Replay(), 2, community=Community(enabled=False))
+                self.assertTrue(report["analysis_stats"]["extra_report_call"])
+                self.assertEqual(report["model_rounds"], 3)
                 if "submit_report" in final:
-                    report = analyze(self.repo, Replay(), 2, community=Community(enabled=False))
-                    self.assertTrue(report["analysis_stats"]["extra_report_call"])
-                    self.assertEqual(report["model_rounds"], 3)
+                    self.assertNotIn("final_submission", report)
                 else:
-                    with self.assertRaisesRegex(ValueError, "must be submit_report"):
-                        analyze(self.repo, Replay(), 2, community=Community(enabled=False))
+                    self.assertEqual(report["final_submission"]["status"], "recovered")
+                    self.assertIn("must be submit_report", report["final_submission"]["error"])
                 self.assertIn("tool_error", feedback[-1])
                 self.assertIn(read["read_id"], feedback[-1]["read_ranges"])
 
@@ -322,6 +351,10 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual([r["stage_id"] for r in result["coverage"] if r["status"]=="reviewed"], ["S1"])
         self.assertEqual([r["field"] for r in result["rejected_entries"]], ["stage_reviews","findings"])
         self.assertIn("1..21", result["rejected_entries"][0]["reason"])
+        result = finish_last_submission(self.sources, plan, [], [{"id":"ownership"}], [review], None, ["pending"])
+        self.assertEqual([r["stage_id"] for r in result["coverage"] if r["status"] == "reviewed"], ["S1"])
+        self.assertEqual(result["rejected_entries"][0]["field"], "findings")
+        self.assertEqual(result["open_questions"], ["pending"])
 
     def test_focus_survives_protocol_retry_and_drives_one_decisive_read(self):
         responses = []
