@@ -150,7 +150,7 @@ class LearningTests(unittest.TestCase):
         survey = {"kv_transfer": {
             "path": {"condition": "async completion"},
             "check": {"methods": [{"outcome": "unresolved", "question": "Is the buffer still owned?"}],
-                      "evidence": [{"path": "cache.py"}]},
+                      "evidence": [{"repo": "target", "path": "cache.py", "start": 1, "end": 5}]},
         }}
         replies = iter([
             {"doubt": 1, "topic": "async_completion"},
@@ -166,18 +166,33 @@ class LearningTests(unittest.TestCase):
             def respond(self, messages):
                 payload = json.loads(messages[-1]["content"])
                 if "current_windows" in payload:
+                    upstream_id = next(w["read_id"] for w in payload["current_windows"] if w["repo"] == "upstream")
+                    target_id = next(w["read_id"] for w in payload["current_windows"] if w["repo"] == "target")
                     if payload["previous_verification"] is None:
-                        return json.dumps({"outcome": "unresolved", "missing_evidence": "Missing async caller",
+                        return json.dumps({"outcome": "supported", "missing_evidence": "Missing async caller",
                                            "observation": "Ownership implementations are available",
-                                           "read_ids": [window["read_id"] for window in payload["current_windows"]],
+                                           "chain": {
+                                               "state_update": {"observation": "Read upstream", "read_ids": [upstream_id]},
+                                               "handoff": {"observation": "Read boundary", "read_ids": [upstream_id, target_id]},
+                                               "consumer": {"observation": "Read consumer", "read_ids": [target_id]},
+                                               "guard": {"observation": "Guard assumed", "read_ids": ["historical:R1"]},
+                                           },
                                            "next_reads": [
-                                               {"repo": "target", "query": "return release(req.block)", "path": "cache.py"},
+                                               {"repo": "both", "center": 5, "path": "cache.py"},
+                                               {"repo": "target", "symbol": []},
+                                               {"repo": "vllm-project/vllm-ascend", "query": "return release(req.block)", "path": "cache.py"},
                                                {"repo": "target", "query": "return block", "prefix": "old_cache.py"},
                                            ]})
+                    self_outer.assertEqual(payload["previous_verification"]["outcome"], "conditional")
+                    self_outer.assertIn("gap", payload["previous_verification"]["chain"]["guard"])
                     return json.dumps({"outcome": "refuted", "missing_evidence": "none",
                                        "observation": "Both current sides use the same ownership guard",
-                                       "read_ids": [window["read_id"] for window in payload["current_windows"]]})
+                                       "chain": {
+                                           "handoff": {"observation": "Same buffer", "read_ids": [upstream_id, target_id]},
+                                           "guard": {"observation": "Guard checked", "read_ids": [target_id]},
+                                       }})
                 return json.dumps(next(replies))
+        self_outer = self
         with open_repository(source, kind="directory") as target:
             with open_repository(source, kind="directory", name="upstream") as upstream:
                 sources = Sources(target, upstream)
@@ -194,6 +209,8 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(record["status"], "compared")
         self.assertEqual([row["repository"] for row in record["search_results"]], VLLM_REPOSITORIES)
         self.assertEqual(record["lesson"]["source"]["url"], public)
+        self.assertEqual(record["verification"]["outcome"], "refuted")
+        self.assertEqual(sum(bool(row["error"]) for row in record["source_reads"]), 2)
         self.assertEqual({e["repo"] for e in record["verification"]["evidence"]}, {"target", "upstream"})
 
     def test_analysis_can_learn_then_apply_and_reuse_a_method(self):

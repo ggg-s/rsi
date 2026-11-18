@@ -7,6 +7,36 @@ from community import PUBLIC_TOPICS, VLLM_REPOSITORIES
 from lifecycle import items, text_field
 
 
+CURRENT_REPOSITORIES = {
+    "target": "target", "vllm-ascend": "target", "vllm-project/vllm-ascend": "target",
+    "upstream": "upstream", "vllm": "upstream", "vllm-project/vllm": "upstream",
+}
+CHAIN_STEPS = ("state_update", "handoff", "consumer", "guard")
+
+
+def source_request(request):
+    if not isinstance(request, dict):
+        raise ValueError("A source read must be an object")
+    repo = text_field(request.get("repo"), "source repository").lower()
+    if repo not in CURRENT_REPOSITORIES:
+        raise ValueError("Use target for the current vLLM-Ascend tree or upstream for the current vLLM tree")
+    normalized = {"repo": CURRENT_REPOSITORIES[repo]}
+    selectors = [key for key in ("symbol", "query", "center") if key in request]
+    if len(selectors) != 1:
+        raise ValueError("Specify one of symbol, query or center")
+    selector = selectors[0]
+    if selector == "center":
+        center = request["center"]
+        if type(center) is not int or center < 1:
+            raise ValueError("center must be a positive line number")
+        return {**normalized, "path": text_field(request.get("path"), "source path"), "center": center}
+    normalized[selector] = text_field(request[selector], selector)
+    prefix = request.get("prefix", request.get("path"))
+    if prefix is not None:
+        normalized["prefix"] = text_field(prefix, "source prefix")
+    return normalized
+
+
 def investigate_community(model, community, survey, inspect, cite):
     """Use at most five model calls, two searches, and two merged PR reads."""
     doubts = []
@@ -14,7 +44,10 @@ def investigate_community(model, community, survey, inspect, cite):
         for check in stage.get("check", {}).get("methods", []):
             if check["outcome"] != "risk_refuted":
                 doubts.append({"phase": phase, "method": check, "condition": stage["path"]["condition"],
-                               "source_paths": [e["path"] for e in stage["check"]["evidence"]]})
+                               "source_locations": [
+                                   {key: e[key] for key in ("repo", "path", "start", "end")}
+                                   for e in stage["check"]["evidence"]
+                               ]})
     repositories = [name for name in VLLM_REPOSITORIES if name in community.repositories]
     if not doubts or not repositories or community.budget - community.requests < 3:
         return {"status": "no_eligible_doubt_or_budget"}, [], 0
@@ -47,9 +80,17 @@ def investigate_community(model, community, survey, inspect, cite):
     def read_current(requests):
         count_before = len(current_reads)
         pending = []
-        for request in items(requests, "source read requests", maximum=32):
-            if not isinstance(request, dict) or request.get("repo") not in ("target", "upstream"):
-                raise ValueError("Read a current target or upstream source")
+        try:
+            requests = items(requests, "source read requests", maximum=32)
+        except ValueError as error:
+            diagnostics.append({"request": requests, "read_ids": [], "error": str(error)})
+            return False
+        for entry in requests:
+            try:
+                request = source_request(entry)
+            except ValueError as error:
+                diagnostics.append({"request": entry, "read_ids": [], "error": str(error)})
+                continue
             if request not in pending and all(row["request"] != request for row in diagnostics):
                 pending.append(request)
         if len(pending) > 4:
@@ -63,7 +104,7 @@ def investigate_community(model, community, survey, inspect, cite):
             name = request["repo"]
             row = {"request": request, "read_ids": []}
             diagnostics.append(row)
-            prefix = request.get("prefix", request.get("path"))
+            prefix = request.get("prefix")
             if "symbol" in request:
                 args = {"repo": name, "symbol": request["symbol"],
                         "read_matches": 1 if "." in request["symbol"] else 2}
@@ -154,9 +195,12 @@ def investigate_community(model, community, survey, inspect, cite):
             return record, current_reads, calls
 
         lesson = ask(
-            'Extract one transferable check from actual changed lines. Identify the runtime condition, '
-            'the object or identifiers carried across the two implementations, and the smallest failing '
-            'ordering or state transition. Request at most four decisive current reads across both repositories. '
+            'Use actual changed lines to derive a question for the current doubt. Extract the invariant, '
+            'the activation condition and the smallest state transition or ordering that can break it. '
+            'Use the current source_locations to choose at most four reads across both repositories. '
+            'Start with the actual branch, producer and consumer of that doubt. Historical symbols are '
+            'navigation hints when they fit that branch. Prefer a caller or registration that establishes '
+            'which implementation is active when multiple connectors or overrides exist. '
             'Use {"repo":"target","symbol":"Class.method","prefix":"known file"} for a definition, '
             '{"repo":"target","query":"literal call expression","prefix":"known file"} for a call site, '
             'or {"repo":"upstream","path":"known file","center":100}. Qualify methods when the owner is known. '
@@ -174,19 +218,25 @@ def investigate_community(model, community, survey, inspect, cite):
             "source": community.cite(lesson["patch"]),
         }
         record["source_reads"] = diagnostics
-        read_current(lesson["reads"])
+        read_current(lesson.get("reads"))
         for attempt in range(2):
             verification = ask(
-                'Compare this lesson with the current windows. Track the same identity from upstream '
-                'state update to plugin handoff and downstream consumption, including the runtime guard '
-                'or filter that decides the outcome. A declaration or an unrelated class with the same '
+                'Test the current doubt using the lesson as a question. Follow the same request or resource '
+                'identity from current state update, through the actual repository handoff, to the downstream '
+                'consumer and protecting guard or filter. Check a normal transition against the smallest '
+                'reachable variation that would break it. If the historical branch differs, trace the current '
+                'implementation or discard the analogy. A declaration or an unrelated class with the same '
                 'method name is insufficient. Separate activation from source behavior. '
                 'Return {"outcome":"supported|refuted|conditional|unresolved","observation":"ordered evidence chain",'
-                '"missing_evidence":"precise gap or none","read_ids":["actual read_id"],"next_reads":[]}. '
-                'Use supported or refuted only if both sides and relevant guards are established. '
+                '"missing_evidence":"precise gap or none","chain":{"state_update":{"observation":"...",'
+                '"read_ids":["actual read_id"]},"handoff":{"gap":"..."},'
+                '"consumer":{"gap":"..."},"guard":{"gap":"..."}}, "next_reads":[]}. '
+                'For each step provide an observation with current read IDs, or a gap. Use supported only '
+                'when the steps and relevant guards are established across both sides. For refuted, cite the '
+                'decisive current guard and the handoff to which it applies. '
                 'When an edge can be resolved with code, plan up to 4 specific next reads using qualified '
-                'symbols, literal call-site queries or file and center. Move to the actual caller or '
-                'equivalent guard if a historical helper has no current match. Use [] for deployment-only gaps.',
+                'symbols, literal call-site queries or file and center. Use repo=target or repo=upstream '
+                'inside each request object. Use [] for deployment-only gaps or if the analogy does not apply.',
                 doubt=doubt, lesson=record["lesson"], current_windows=current_reads,
                 source_reads=diagnostics, previous_verification=record.get("verification"),
             )
@@ -194,18 +244,48 @@ def investigate_community(model, community, survey, inspect, cite):
             if outcome not in ("supported", "refuted", "conditional", "unresolved"):
                 raise ValueError("Unknown current source comparison outcome")
             by_id = {row["read_id"]: row for row in current_reads}
-            cited = [by_id[identifier] for identifier in items(verification["read_ids"], "current source citations", maximum=8)]
-            evidence = [cite({key: row[key] for key in ("read_id", "start", "end")}) for row in cited]
+            steps = verification.get("chain", {})
+            if not isinstance(steps, dict):
+                raise ValueError("The current source chain must be an object")
+            chain = {}
+            cited_ids = []
+            for step in CHAIN_STEPS:
+                edge = steps.get(step, {})
+                try:
+                    if not isinstance(edge, dict):
+                        raise ValueError("Each source chain step must be an object")
+                    identifiers = items(edge.get("read_ids", []), "source chain citations", maximum=4)
+                    if "gap" in edge or not identifiers:
+                        chain[step] = {"gap": text_field(edge.get("gap", "尚缺当前源码引证"), "source chain gap")}
+                        continue
+                    for identifier in identifiers:
+                        if not isinstance(identifier, str) or identifier not in by_id:
+                            raise ValueError("Cite a read ID from the current source windows")
+                        if by_id[identifier].get("definition", {}).get("kind") in ("declaration", "overload"):
+                            raise ValueError("Open the implementation before citing a source chain step")
+                    chain[step] = {"observation": text_field(edge.get("observation"), "source chain observation"),
+                                   "read_ids": identifiers}
+                    cited_ids.extend(identifiers)
+                except ValueError as error:
+                    chain[step] = {"gap": str(error)}
+            cited = [by_id[identifier] for identifier in dict.fromkeys(cited_ids)]
+            evidence = [{"read_id": row["read_id"],
+                         **cite({key: row[key] for key in ("read_id", "start", "end")})} for row in cited]
             missing = text_field(verification["missing_evidence"], "missing current evidence")
-            implementation_sources = {row["repo"] for row in cited
-                                      if row.get("definition", {}).get("kind") not in ("declaration", "overload")}
-            if outcome in ("supported", "refuted") and implementation_sources != {"target", "upstream"}:
+            implementation_sources = {row["repo"] for row in cited}
+            required = CHAIN_STEPS if outcome == "supported" else ("handoff", "guard")
+            gaps = [step for step in required if "gap" in chain[step]]
+            if outcome in ("supported", "refuted") and (gaps or implementation_sources != {"target", "upstream"}):
                 outcome = "conditional"
-                missing = "仍需另一仓的交接证据。" + missing
+                missing = "当前源码证据尚未闭合。" + ("" if missing.lower() == "none" else missing)
             record["verification"] = {"outcome": outcome, "evidence": evidence, "missing_evidence": missing,
-                                      "observation": text_field(verification["observation"], "source comparison")}
+                                      "observation": text_field(verification["observation"], "source comparison"),
+                                      "chain": chain}
             record["verification_attempts"] = attempt + 1
-            if attempt or outcome in ("supported", "refuted") or not read_current(verification.get("next_reads", [])):
+            if attempt or outcome in ("supported", "refuted"):
+                break
+            next_reads = verification.get("next_reads", [])
+            if not read_current(next_reads):
                 break
         record["status"] = "compared"
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:

@@ -309,10 +309,16 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         for phase, row in survey_progress.items()
     }
     community_review, community_reads, community_calls = None, [], 0
+    community_context = None
     if survey_progress and community.enabled and max_turns - survey_calls >= 10:
         community_review, community_reads, community_calls = investigate_community(
             model, community, survey_progress, lambda call: run_tool(call, sources), sources.cite,
         )
+        community_context = {key: community_review[key] for key in ("status", "doubt", "lesson", "reason")
+                             if key in community_review}
+        if "verification" in community_review:
+            community_context["verification"] = {key: value for key, value in community_review["verification"].items()
+                                                 if key != "evidence"}
     changed_set = set(comparison.paths) if comparison else set()
     candidates = plan_paths(repo, changed_set)
     leads = contract_leads(repo, changed_set)
@@ -339,7 +345,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 numbered_read(read) for read in initial_reads(repo, candidates, leads, changed_set)],
             **({"lifecycle_survey": survey_status, "accepted_plan": lifecycle, "saved_stage_reviews": list(saved_reviews.values())}
                if survey_status else {}),
-            **({"community_followup": community_review} if community_review is not None else {}),
+            **({"community_followup": community_context} if community_context is not None else {}),
             "lifecycle_phases": LIFECYCLE_PHASES,
             "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
             "analysis_methods": method_summaries,
