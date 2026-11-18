@@ -60,7 +60,11 @@ class ChatModel:
             content = json.loads(body)["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError) as error:
             raise ValueError("Model endpoint returned an invalid chat response") from error
-        if not isinstance(content, str) or not content.strip():
+        # JSON-mode providers can return blank content after successful transport.
+        # Let the controller handle it with the same bounded retry as malformed JSON.
+        if content is None or isinstance(content, str) and not content.strip():
+            return ""
+        if not isinstance(content, str):
             raise ValueError("Model endpoint did not return a text response")
         return content
 

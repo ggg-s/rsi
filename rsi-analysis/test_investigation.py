@@ -72,6 +72,15 @@ class InvestigationTests(unittest.TestCase):
             analyze(self.repo, model, 2, community=Community(enabled=False))
         self.assertEqual(model.calls, 4)
 
+    def test_blank_provider_responses_reach_bounded_protocol_recovery(self):
+        client = ChatModel("https://api.deepseek.com/chat/completions", "fixture", None)
+        responses = [io.BytesIO(json.dumps({"choices": [{"message": {"content": c}}]}).encode())
+                     for c in [None, "", "  ", "\n"]]
+        with patch.object(client.opener, "open", side_effect=responses) as send:
+            with self.assertRaisesRegex(ValueError, "4 protocol errors"):
+                analyze(self.repo, client, 2, community=Community(enabled=False))
+        self.assertEqual(send.call_count, 4)
+
     def test_offline_focus_offers_patterns_and_checks_method_attribution(self):
         read = self.repo.read_file("worker.py", center=1)
         evidence = [{"read_id": read["read_id"], "start": 1, "end": 1}]
