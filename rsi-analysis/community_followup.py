@@ -8,7 +8,7 @@ from lifecycle import items, text_field
 
 
 def investigate_community(model, community, survey, inspect, cite):
-    """Use at most four model calls, two searches, and two merged PR reads."""
+    """Use at most five model calls, two searches, and two merged PR reads."""
     doubts = []
     for phase, stage in survey.items():
         for check in stage.get("check", {}).get("methods", []):
@@ -22,6 +22,7 @@ def investigate_community(model, community, survey, inspect, cite):
     calls = 0
     record = {"status": "pending", "search_results": [], "patches_read": []}
     current_reads = []
+    diagnostics = []
 
     def ask(instruction, **payload):
         nonlocal calls
@@ -35,6 +36,45 @@ def investigate_community(model, community, survey, inspect, cite):
         if not isinstance(answer, dict):
             raise ValueError("Expected a JSON object")
         return answer
+
+    def read_current(requests):
+        count_before = len(current_reads)
+        for request in items(requests, "source read requests", maximum=4):
+            name = request["repo"]
+            if name not in ("target", "upstream"):
+                raise ValueError("Read a current target or upstream source")
+            if any(entry["request"] == request for entry in diagnostics):
+                continue
+            row = {"request": request, "read_ids": []}
+            diagnostics.append(row)
+            if "symbol" in request:
+                args = {"repo": name, "symbol": request["symbol"],
+                        "read_matches": 1 if "." in request["symbol"] else 2}
+                if "prefix" in request:
+                    args["prefix"] = request["prefix"]
+                result = inspect({"tool": "find_definitions", "args": args})
+                matches = result.get("result", {}).get("matches", [])
+                reads = [r for r in result.get("result", {}).get("reads", []) if "read_id" in r]
+                row["definitions"] = [{k: entry[k] for k in ("qualified_name", "kind", "line")}
+                                      for entry in matches[:4]]
+            elif "query" in request:
+                args = {"repo": name, "query": request["query"]}
+                if "prefix" in request:
+                    args["prefix"] = request["prefix"]
+                result = inspect({"tool": "search_code", "args": args})
+                reads = []
+                for hit in result.get("result", {}).get("matches", [])[:1]:
+                    window = inspect({"tool": "read_file", "args": {"repo": name, "path": hit["path"], "center": hit["line"]}})
+                    if "result" in window:
+                        reads.append(window["result"])
+                row["matches"] = len(result.get("result", {}).get("matches", []))
+            else:
+                result = inspect({"tool": "read_file", "args": {key: request[key] for key in ("repo", "path", "center")}})
+                reads = [result["result"]] if "result" in result else []
+            row["error"] = result.get("tool_error")
+            row["read_ids"] = [r["read_id"] for r in reads]
+            current_reads.extend(reads)
+        return len(current_reads) > count_before
 
     try:
         selection = ask(
@@ -100,8 +140,9 @@ def investigate_community(model, community, survey, inspect, cite):
             'Extract one transferable check from actual changed lines. Identify the runtime condition, '
             'the object or identifiers carried across the two implementations, and the smallest failing '
             'ordering or state transition. Request decisive current reads for both repositories. For each '
-            'read use {"repo":"target","symbol":"name"} to locate a definition, optionally with "prefix", '
-            'or {"repo":"upstream","path":"known file","center":100}. '
+            'Use {"repo":"target","symbol":"Class.method","prefix":"known file"} for a definition, '
+            '{"repo":"target","query":"literal call expression","prefix":"known file"} for a call site, '
+            'or {"repo":"upstream","path":"known file","center":100}. Qualify methods when the owner is known. '
             'Return {"condition":"...","handoff":"...","sequence":"...","guard":"...",'
             '"patch":{"fix_id":"owner/repo#number","path":"file","quote":"exact changed line with +/- prefix"},'
             '"reads":[{"repo":"target","symbol":"name"},{"repo":"upstream","symbol":"name"}]}. '
@@ -115,50 +156,40 @@ def investigate_community(model, community, survey, inspect, cite):
             **{key: text_field(lesson[key], key) for key in ("condition", "handoff", "sequence", "guard")},
             "source": community.cite(lesson["patch"]),
         }
-        diagnostics = []
-        for request in items(lesson["reads"], "source read requests", minimum=1, maximum=4):
-            name = request["repo"]
-            if name not in ("target", "upstream"):
-                raise ValueError("Read a current target or upstream source")
-            if "symbol" in request:
-                args = {"repo": name, "symbol": request["symbol"], "read_matches": 1}
-                if "prefix" in request:
-                    args["prefix"] = request["prefix"]
-                result = inspect({"tool": "find_definitions", "args": args})
-                current_reads.extend(r for r in result.get("result", {}).get("reads", []) if "read_id" in r)
-                diagnostics.append({"request": request, "error": result.get("tool_error"),
-                                    "matches": len(result.get("result", {}).get("matches", []))})
-            else:
-                result = inspect({"tool": "read_file", "args": {key: request[key] for key in ("repo", "path", "center")}})
-                if "result" in result:
-                    current_reads.append(result["result"])
-                diagnostics.append({"request": request, "error": result.get("tool_error")})
         record["source_reads"] = diagnostics
-        if not current_reads:
-            record["status"] = "current_source_unresolved"
-            return record, current_reads, calls
-
-        verification = ask(
-            'Compare the lesson with these newly read current windows. Track the same request or resource '
-            'across the producer and consumer, including ownership, order, and completion or cancellation. '
-            'Separate a reachable source path from activation conditions that still need deployment evidence. '
-            'Return {"outcome":"supported|refuted|conditional|unresolved","observation":"...",'
-            '"missing_evidence":"precise gap, or none","read_ids":["actual read_id"]}. '
-            'Use supported or refuted only if both sides of the boundary and its relevant guards are established.',
-            doubt=doubt, lesson=record["lesson"], current_windows=current_reads,
-        )
-        outcome = verification["outcome"]
-        if outcome not in ("supported", "refuted", "conditional", "unresolved"):
-            raise ValueError("Unknown current source comparison outcome")
-        by_id = {row["read_id"]: row for row in current_reads}
-        cited = [by_id[identifier] for identifier in items(verification["read_ids"], "current source citations", minimum=1, maximum=4)]
-        evidence = [cite({key: row[key] for key in ("read_id", "start", "end")}) for row in cited]
-        missing = text_field(verification["missing_evidence"], "missing current evidence")
-        if outcome in ("supported", "refuted") and {row["repo"] for row in evidence} != {"target", "upstream"}:
-            outcome = "conditional"
-            missing = "仍需另一仓的交接证据。" + missing
-        record["verification"] = {"outcome": outcome, "evidence": evidence, "missing_evidence": missing,
-                                  "observation": text_field(verification["observation"], "source comparison")}
+        read_current(items(lesson["reads"], "initial source requests", minimum=1, maximum=4))
+        for attempt in range(2):
+            verification = ask(
+                'Compare this lesson with the current windows. Track the same identity from upstream '
+                'state update to plugin handoff and downstream consumption, including the runtime guard '
+                'or filter that decides the outcome. A declaration or an unrelated class with the same '
+                'method name is insufficient. Separate activation from source behavior. '
+                'Return {"outcome":"supported|refuted|conditional|unresolved","observation":"ordered evidence chain",'
+                '"missing_evidence":"precise gap or none","read_ids":["actual read_id"],"next_reads":[]}. '
+                'Use supported or refuted only if both sides and relevant guards are established. '
+                'When an edge can be resolved with code, plan up to 4 specific next reads using qualified '
+                'symbols, literal call-site queries or file and center. Move to the actual caller or '
+                'equivalent guard if a historical helper has no current match. Use [] for deployment-only gaps.',
+                doubt=doubt, lesson=record["lesson"], current_windows=current_reads,
+                source_reads=diagnostics, previous_verification=record.get("verification"),
+            )
+            outcome = verification["outcome"]
+            if outcome not in ("supported", "refuted", "conditional", "unresolved"):
+                raise ValueError("Unknown current source comparison outcome")
+            by_id = {row["read_id"]: row for row in current_reads}
+            cited = [by_id[identifier] for identifier in items(verification["read_ids"], "current source citations", maximum=8)]
+            evidence = [cite({key: row[key] for key in ("read_id", "start", "end")}) for row in cited]
+            missing = text_field(verification["missing_evidence"], "missing current evidence")
+            implementation_sources = {row["repo"] for row in cited
+                                      if row.get("definition", {}).get("kind") not in ("declaration", "overload")}
+            if outcome in ("supported", "refuted") and implementation_sources != {"target", "upstream"}:
+                outcome = "conditional"
+                missing = "仍需另一仓的交接证据。" + missing
+            record["verification"] = {"outcome": outcome, "evidence": evidence, "missing_evidence": missing,
+                                      "observation": text_field(verification["observation"], "source comparison")}
+            record["verification_attempts"] = attempt + 1
+            if attempt or outcome in ("supported", "refuted") or not read_current(verification.get("next_reads", [])):
+                break
         record["status"] = "compared"
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
         record.update(status="incomplete", reason=str(error)[:500])

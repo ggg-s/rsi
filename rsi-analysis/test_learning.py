@@ -143,7 +143,7 @@ class LearningTests(unittest.TestCase):
     def test_community_followup_compares_a_merged_patch_with_fresh_source(self):
         source = self.root / "source"
         source.mkdir()
-        (source / "cache.py").write_text("def release(block):\n    return block\n")
+        (source / "cache.py").write_text("def release(block):\n    return block\n\ndef finish(req):\n    return release(req.block)\n")
         self.community.repositories = VLLM_REPOSITORIES
         public = "https://github.com/vllm-project/vllm/pull/123"
         survey = {"kv_transfer": {
@@ -163,6 +163,12 @@ class LearningTests(unittest.TestCase):
             def respond(self, messages):
                 payload = json.loads(messages[-1]["content"])
                 if "current_windows" in payload:
+                    if payload["previous_verification"] is None:
+                        return json.dumps({"outcome": "unresolved", "missing_evidence": "Missing async caller",
+                                           "observation": "Ownership implementations are available",
+                                           "read_ids": [window["read_id"] for window in payload["current_windows"]],
+                                           "next_reads": [{"repo": "target", "query": "return release(req.block)",
+                                                           "prefix": "cache.py"}]})
                     return json.dumps({"outcome": "refuted", "missing_evidence": "none",
                                        "observation": "Both current sides use the same ownership guard",
                                        "read_ids": [window["read_id"] for window in payload["current_windows"]]})
@@ -173,8 +179,9 @@ class LearningTests(unittest.TestCase):
                 record, windows, calls = investigate_community(
                     Replay(), self.community, survey, lambda call: run_tool(call, sources), sources.cite,
                 )
-        self.assertEqual(calls, 4)
-        self.assertEqual(len(windows), 2)
+        self.assertEqual(calls, 5)
+        self.assertEqual(len(windows), 3)
+        self.assertEqual(record["verification_attempts"], 2)
         self.assertEqual(record["status"], "compared")
         self.assertEqual([row["repository"] for row in record["search_results"]], VLLM_REPOSITORIES)
         self.assertEqual(record["lesson"]["source"]["url"], public)

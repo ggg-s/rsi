@@ -45,6 +45,32 @@ class InvestigationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.repo.read_file("worker.py", center=93)
 
+    def test_qualified_methods_skip_overloads_and_read_the_concrete_body(self):
+        with tempfile.TemporaryDirectory() as base:
+            path = Path(base) / "cache.py"
+            path.write_text(
+                "from typing import overload as signature\n"
+                "class Blocks:\n"
+                "    @signature\n    def get_ids(self, tag: int) -> list: ...\n"
+                "    @signature\n    def get_ids(self, tag: str) -> tuple: ...\n"
+                "    def get_ids(self, tag):\n        return self.ids[tag]\n\n"
+                "class Manager:\n"
+                "    def get_ids(self, request_id):\n        return self.blocks[request_id].get_ids(0)\n"
+            )
+            with open_repository(path.parent, kind="directory") as repo:
+                sources = Sources(repo)
+                args = {"symbol": "get_ids", "read_matches": 2}
+                result = run_tool({"tool": "find_definitions", "args": args}, sources)["result"]
+                self.assertEqual([row["kind"] for row in result["matches"]],
+                                 ["implementation", "implementation", "overload", "overload"])
+                self.assertEqual([row["definition"]["qualified_name"] for row in result["reads"]],
+                                 ["Blocks.get_ids", "Manager.get_ids"])
+                result = run_tool({"tool": "find_definitions", "args": {**args, "symbol": "Manager.get_ids"}}, sources)["result"]
+                selected = result["reads"][0]
+                self.assertEqual(len(result["reads"]), 1)
+                self.assertIn("return self.blocks[request_id].get_ids(0)",
+                              sources.cite({key: selected[key] for key in ("read_id", "start", "end")})["code"])
+
     def test_checkpoints_survive_invalid_final_replacement_and_expire_on_scenario_change(self):
         read = self.repo.read_file("worker.py", center=1)
         citation = {"read_id": read["read_id"], "start": 1, "end": 1}

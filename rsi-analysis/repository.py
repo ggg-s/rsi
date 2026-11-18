@@ -1,5 +1,6 @@
 """Read-only tools over a pinned Git snapshot."""
 
+import ast
 import mmap
 import os
 import re
@@ -110,6 +111,49 @@ def open_repository(path, revision=None, name="target", kind="auto"):
         yield repo
 
 
+def python_definitions(tree, *, stub):
+    """Describe source ownership and executable bodies without importing the project."""
+    typing_names = {"typing", "typing_extensions"}
+    module_names = set(typing_names)
+    overload_names = {"overload"}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            module_names.update(alias.asname for alias in node.names if alias.name in typing_names and alias.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module in typing_names:
+            overload_names.update(alias.asname or alias.name for alias in node.names if alias.name == "overload")
+
+    definitions = {}
+
+    def visit(node, owners=()):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owners = (*owners, node.name)
+            kind = "class" if isinstance(node, ast.ClassDef) else "implementation"
+            body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
+            if any(
+                isinstance(decorator, ast.Name) and decorator.id in overload_names
+                or isinstance(decorator, ast.Attribute) and decorator.attr == "overload"
+                and isinstance(decorator.value, ast.Name) and decorator.value.id in module_names
+                for decorator in node.decorator_list
+            ):
+                kind = "overload"
+            elif stub or kind == "implementation" and all(
+                isinstance(statement, ast.Pass)
+                or isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+                and statement.value.value is Ellipsis
+                for statement in body
+            ):
+                kind = "declaration"
+            definitions[node.lineno] = {
+                "qualified_name": ".".join(owners), "kind": kind,
+                "body_line": body[0].lineno if body else node.lineno,
+            }
+        for child in ast.iter_child_nodes(node):
+            visit(child, owners)
+
+    visit(tree)
+    return definitions
+
+
 class Repository:
     def __init__(self, path, revision, name="target"):
         self.name = name
@@ -154,12 +198,40 @@ class Repository:
         return self._search_results(hits)
 
     def find_definitions(self, symbol, prefix=""):
-        """Find Python declarations even when earlier calls exhaust the reference sample."""
-        if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol):
-            raise ValueError("Use a single Python function, method or class name")
-        pattern = rf"^[[:space:]]*((async[[:space:]]+)?def|class)[[:space:]]+{symbol}([[:space:]]|\(|:|\[)"
+        """Find Python definitions, ranking executable bodies before declarations."""
+        if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", symbol, re.ASCII):
+            raise ValueError("Use a Python function, method or class name, optionally qualified by its owner")
+        name = symbol.rsplit(".", 1)[-1]
+        pattern = rf"^[[:space:]]*((async[[:space:]]+)?def|class)[[:space:]]+{name}([[:space:]]|\(|:|\[)"
         paths = [f":(top,literal){prefix}"] if prefix else []
-        return self._search_results(self.grep(pattern, ["-E"], paths, per_file=30))
+        candidates = self._search_results(self.grep(pattern, ["-E"], paths, per_file=30))
+        indexed = {}
+        matches = []
+        for hit in candidates["matches"]:
+            path = hit["path"]
+            if path not in indexed:
+                indexed[path] = self._python_definitions(path)
+            definitions = indexed[path]
+            definition = definitions.get(hit["line"]) if definitions is not None else {
+                "qualified_name": name, "kind": "unclassified",
+            }
+            if definition is None:
+                continue
+            qualified = definition["qualified_name"]
+            if qualified == symbol or qualified.endswith("." + symbol):
+                matches.append({**hit, **definition})
+        order = {"implementation": 0, "class": 0, "unclassified": 1, "declaration": 2, "overload": 3}
+        matches.sort(key=lambda hit: order[hit["kind"]])
+        return {"matches": matches, "truncated": candidates["truncated"]}
+
+    def _python_definitions(self, path):
+        if not path.endswith((".py", ".pyi")):
+            return None
+        try:
+            tree = ast.parse(self._source_text(path), filename=path)
+        except (SyntaxError, ValueError):
+            return None
+        return python_definitions(tree, stub=path.endswith(".pyi"))
 
     @staticmethod
     def _search_results(hits):
@@ -213,13 +285,7 @@ class Repository:
         if type(start) is not int or type(end) is not int or not 1 <= start <= end:
             raise ValueError("Specify a positive center line, or 1-based inclusive start/end")
         end = min(end, start + 79)
-        ref = f"{self.commit}:{path}"
-        if int(self.git("cat-file", "-s", ref)) > 2 * 1024 * 1024:
-            raise ValueError("File exceeds the 2 MiB source read limit")
-        blob = self.git("cat-file", "blob", ref)
-        if b"\0" in blob:
-            raise ValueError("Path contains binary data")
-        lines = blob.decode("utf-8", errors="replace").split("\n")
+        lines = self._source_text(path).split("\n")
         if lines[-1] == "":
             lines.pop()
         if (center or start) > len(lines):
@@ -244,6 +310,15 @@ class Repository:
         self.reads[read_id] = source
         next_start = source["end"] + 1 if source["end"] < len(lines) else None
         return {"read_id": read_id, "repo": self.name, "file_lines": len(lines), "next_start": next_start, **source}
+
+    def _source_text(self, path):
+        ref = f"{self.commit}:{path}"
+        if int(self.git("cat-file", "-s", ref)) > 2 * 1024 * 1024:
+            raise ValueError("File exceeds the 2 MiB source read limit")
+        blob = self.git("cat-file", "blob", ref)
+        if b"\0" in blob:
+            raise ValueError("Path contains binary data")
+        return blob.decode("utf-8", errors="replace")
 
     def cite(self, reference):
         if not isinstance(reference, dict) or set(reference) != {"read_id", "start", "end"}:

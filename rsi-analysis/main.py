@@ -528,13 +528,21 @@ def run_tool(call, sources, extra_tools=None):
         result = getattr(repo, name)(**args)
         if read_matches:
             result["reads"] = []
-            for match in result["matches"][:read_matches]:
+            implementations = [hit for hit in result["matches"] if hit.get("kind") in ("implementation", "class")]
+            for match in (implementations or result["matches"])[:read_matches]:
+                line = match["line"]
+                body = match.get("body_line", line)
                 try:
-                    read = repo.read_file(match["path"], center=match["line"])
+                    if match["kind"] == "implementation" and body - line < 60:
+                        read = repo.read_file(match["path"], line, max(line + 24, body + 19))
+                    else:
+                        center = body if match["kind"] == "implementation" else line
+                        read = repo.read_file(match["path"], center=center)
                 except ValueError as error:
                     result["reads"].append({"path": match["path"], "line": match["line"], "error": str(error)})
                 else:
-                    result["reads"].append(numbered_read(read))
+                    definition = {key: match[key] for key in ("qualified_name", "kind", "line")}
+                    result["reads"].append({**numbered_read(read), "definition": definition})
         return {"tool": name, "repo": repo_name, "result": numbered_read(result) if name == "read_file" else result}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired) as error:
         return {"tool": name, "tool_error": str(error)}
