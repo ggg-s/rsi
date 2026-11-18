@@ -157,7 +157,7 @@ class LearningTests(unittest.TestCase):
             {"condition": "asynchronous write", "handoff": "same buffer", "sequence": "completion after cancel",
              "guard": "hold ownership until completion",
              "patch": {"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": "+defer_release(block, done)"},
-             "reads": [{"repo": "target", "symbol": "release"},
+             "reads": [{"repo": "target", "symbol": "release", "prefix": "old_cache.py"},
                        *[{"repo": "target", "symbol": f"missing_{n}"} for n in range(4)],
                        {"repo": "upstream", "symbol": "release"}]},
         ])
@@ -170,7 +170,7 @@ class LearningTests(unittest.TestCase):
                                            "observation": "Ownership implementations are available",
                                            "read_ids": [window["read_id"] for window in payload["current_windows"]],
                                            "next_reads": [{"repo": "target", "query": "return release(req.block)",
-                                                           "prefix": "cache.py"}]})
+                                                           "prefix": "old_cache.py"}]})
                     return json.dumps({"outcome": "refuted", "missing_evidence": "none",
                                        "observation": "Both current sides use the same ownership guard",
                                        "read_ids": [window["read_id"] for window in payload["current_windows"]]})
@@ -185,6 +185,8 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(len(windows), 3)
         self.assertEqual(record["verification_attempts"], 2)
         self.assertEqual(record["deferred_source_requests"], 2)
+        self.assertTrue(record["source_reads"][0]["searched_outside_prefix"])
+        self.assertTrue(record["source_reads"][-1]["searched_outside_prefix"])
         self.assertEqual(record["status"], "compared")
         self.assertEqual([row["repository"] for row in record["search_results"]], VLLM_REPOSITORIES)
         self.assertEqual(record["lesson"]["source"]["url"], public)

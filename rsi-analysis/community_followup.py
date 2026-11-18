@@ -37,6 +37,13 @@ def investigate_community(model, community, survey, inspect, cite):
             raise ValueError("Expected a JSON object")
         return answer
 
+    def locate(tool, args, row):
+        result = inspect({"tool": tool, "args": args})
+        if "prefix" in args and result.get("result", {}).get("matches") == []:
+            row["searched_outside_prefix"] = True
+            result = inspect({"tool": tool, "args": {key: value for key, value in args.items() if key != "prefix"}})
+        return result
+
     def read_current(requests):
         count_before = len(current_reads)
         pending = []
@@ -61,7 +68,7 @@ def investigate_community(model, community, survey, inspect, cite):
                         "read_matches": 1 if "." in request["symbol"] else 2}
                 if "prefix" in request:
                     args["prefix"] = request["prefix"]
-                result = inspect({"tool": "find_definitions", "args": args})
+                result = locate("find_definitions", args, row)
                 matches = result.get("result", {}).get("matches", [])
                 reads = [r for r in result.get("result", {}).get("reads", []) if "read_id" in r]
                 row["definitions"] = [{k: entry[k] for k in ("qualified_name", "kind", "line")}
@@ -70,7 +77,7 @@ def investigate_community(model, community, survey, inspect, cite):
                 args = {"repo": name, "query": request["query"]}
                 if "prefix" in request:
                     args["prefix"] = request["prefix"]
-                result = inspect({"tool": "search_code", "args": args})
+                result = locate("search_code", args, row)
                 reads = []
                 for hit in result.get("result", {}).get("matches", [])[:1]:
                     window = inspect({"tool": "read_file", "args": {"repo": name, "path": hit["path"], "center": hit["line"]}})
