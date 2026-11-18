@@ -86,6 +86,32 @@ class InvestigationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unique"):
             lifecycle_plan(self.sources, "example", [dict(second, id="S1")], [], previous=plan)
 
+    def test_last_report_has_one_correction_using_existing_reads(self):
+        read = self.repo.read_file("worker.py", center=1)
+        evidence = [{"read_id": read["read_id"], "start": 1, "end": 1}]
+        stage = dict(id="S1", phase="decode", kind="handoff", status="mapped", name="worker",
+                     input="request", output="event", condition="enabled", checks=["callback?"], evidence=evidence)
+        plan = action("submit_plan", scenario="fixture", stages=[stage], focus=["S1"])
+        invalid = action("submit_report", stage_reviews=[], findings=[], open_questions=[None])
+        for final in (action("submit_report", stage_reviews=[], findings=[], open_questions=["unknown caller"]),
+                      action("read_file", path="worker.py", center=1)):
+            with self.subTest(final=final):
+                replies = iter([plan, invalid, final])
+                feedback = []
+                class Replay:
+                    def respond(self, messages):
+                        feedback.append(json.loads(messages[-1]["content"]))
+                        return next(replies)
+                if "submit_report" in final:
+                    report = analyze(self.repo, Replay(), 2, community=Community(enabled=False))
+                    self.assertTrue(report["analysis_stats"]["extra_report_call"])
+                    self.assertEqual(report["model_rounds"], 3)
+                else:
+                    with self.assertRaisesRegex(ValueError, "must be submit_report"):
+                        analyze(self.repo, Replay(), 2, community=Community(enabled=False))
+                self.assertIn("tool_error", feedback[-1])
+                self.assertIn(read["read_id"], feedback[-1]["read_ranges"])
+
     def test_focus_survives_protocol_retry_and_drives_one_decisive_read(self):
         responses = []
         def replay():

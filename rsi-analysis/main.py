@@ -256,13 +256,25 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
     turn = protocol_errors = protocol_retries = tool_errors = 0
     first_plan_round = None
     followup_requested = False
-    while turn < max_turns:
+    report_only = False
+    while turn < max_turns or (lifecycle is not None and not report_only):
+        report_only = turn == max_turns
+        if report_only:
+            feedback = json.loads(messages[-1]["content"])
+            feedback.update(
+                instruction="Investigation is closed. Submit only submit_report using the accepted stages and existing reads. Correct any tool_error above. Leave unsupported hypotheses as open questions.",
+                accepted_stages=[(s["id"], s["phase"], s["status"]) for s in lifecycle["stages"]],
+                read_ranges={rid: [r["path"], r["start"], r["end"]] for repo in sources.repositories.values() for rid, r in repo.reads.items()},
+            )
+            messages[-1]["content"] = json.dumps(feedback)
         reply = model.respond(messages)
         messages.append({"role": "assistant", "content": reply})
         try:
             parsed = parse_action(reply)
         except ValueError as error:
             protocol_errors += 1
+            if report_only:
+                raise ValueError(f"Invalid final report action: {error}") from error
             if protocol_retries < 2:
                 protocol_retries += 1
             else:
@@ -272,9 +284,12 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 "turns_remaining": max_turns - turn,
             })})
             continue
-        turn += 1
+        if not report_only:
+            turn += 1
         try:
             action = parsed.get("tool")
+            if report_only and action != "submit_report":
+                raise ValueError("The final response must be submit_report")
             if action == "submit_report":
                 if lifecycle is None:
                     raise ValueError("Submit a lifecycle plan before submitting a report")
@@ -289,12 +304,13 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                         })})
                         continue
                 report["candidate_paths"] = candidates
-                report["model_rounds"] = turn + protocol_retries
+                report["model_rounds"] = turn + protocol_retries + int(report_only)
                 report["analysis_stats"] = {
                     "analysis_rounds": turn, "protocol_errors": protocol_errors,
                     "protocol_retries": protocol_retries, "inspection_errors": tool_errors,
                     "first_plan_round": first_plan_round,
                     "followup_requested": followup_requested,
+                    "extra_report_call": report_only,
                 }
                 report["method_updates"] = method_updates
                 report["community_lookup"] = {
@@ -318,6 +334,8 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 result = {"results": [run_tool(call, sources, extra_tools) for call in calls]}
                 tool_errors += sum("tool_error" in entry for entry in result["results"])
         except (ValueError, TypeError, KeyError, AttributeError) as error:
+            if report_only:
+                raise ValueError(f"Final report rejected: {error}") from error
             result = {"tool_error": str(error)}
         result["turns_remaining"] = max_turns - turn
         if lifecycle is None and turn >= 2:
