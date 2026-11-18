@@ -15,6 +15,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
+from community_followup import investigate_community
 from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
@@ -302,6 +303,11 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         phase: {key: value for key, value in row.items() if key not in ("path", "check")}
         for phase, row in survey_progress.items()
     }
+    community_review, community_reads, community_calls = None, [], 0
+    if survey_progress and community.enabled and max_turns - survey_calls >= 10:
+        community_review, community_reads, community_calls = investigate_community(
+            model, community, survey_progress, lambda call: run_tool(call, sources), sources.cite,
+        )
     changed_set = set(comparison.paths) if comparison else set()
     candidates = plan_paths(repo, changed_set)
     leads = contract_leads(repo, changed_set)
@@ -322,11 +328,13 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             },
             "comparison": {**comparison.description, **comparison.list_changes()} if comparison else None,
             "contract_leads": leads,
-            "rounds_remaining": max_turns - survey_calls,
+            "rounds_remaining": max_turns - survey_calls - community_calls,
             "candidate_paths": candidates,
-            "initial_reads": survey_reads or [numbered_read(read) for read in initial_reads(repo, candidates, leads, changed_set)],
+            "initial_reads": (survey_reads + community_reads) or [
+                numbered_read(read) for read in initial_reads(repo, candidates, leads, changed_set)],
             **({"lifecycle_survey": survey_status, "accepted_plan": lifecycle, "saved_stage_reviews": list(saved_reviews.values())}
                if survey_status else {}),
+            **({"community_followup": community_review} if community_review is not None else {}),
             "lifecycle_phases": LIFECYCLE_PHASES,
             "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
             "analysis_methods": method_summaries,
@@ -334,7 +342,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                                  "request_budget": community.budget, "public_queries": community.public_queries},
         })},
     ]
-    turn = survey_calls
+    turn = survey_calls + community_calls
     protocol_errors = protocol_retries = tool_errors = 0
     first_plan_round = next((row["round"] for row in survey_progress.values() if "round" in row), None)
     followup_requested = False
@@ -415,6 +423,8 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 }
                 if survey_progress:
                     report["lifecycle_survey"] = {"model_calls": survey_calls, "phases": survey_progress}
+                if community_review is not None:
+                    report["community_followup"] = {**community_review, "model_calls": community_calls}
                 report["method_updates"] = method_updates
                 report["community_lookup"] = {
                     "enabled": community.enabled, "requests": community.requests,

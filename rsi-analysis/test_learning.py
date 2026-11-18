@@ -9,11 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
-from community import Community
+from community import Community, VLLM_REPOSITORIES
+from community_followup import investigate_community
 from lifecycle import LIFECYCLE_PHASES
-from main import analyze
+from main import analyze, run_tool
 from method_library import MethodLibrary
-from repository import open_repository
+from repository import Sources, open_repository
 
 
 PATCH = "@@ -1,2 +1,2 @@\n-release(block)\n+defer_release(block, done)"
@@ -24,12 +25,13 @@ def github_response(request, timeout):
     location = urlparse(request.full_url)
     if location.path == "/search/issues":
         query = parse_qs(location.query)["q"][0]
-        if "is:merged" not in query or "repo:" + REPOSITORY not in query:
+        repo = next((repo for repo in VLLM_REPOSITORIES if f"repo:{repo}" in query.split()), None)
+        if "is:merged" not in query or not repo:
             raise AssertionError("Search omitted its repository or merge scope")
         body = {"total_count": 1, "items": [{
             "number": 123, "title": "Retain pending writes", "body": "Fix async release",
-            "repository_url": "https://api.github.com/repos/" + REPOSITORY,
-            "html_url": "https://github.com/" + REPOSITORY + "/pull/123",
+            "repository_url": "https://api.github.com/repos/" + repo,
+            "html_url": "https://github.com/" + repo + "/pull/123",
         }]}
     elif location.path.endswith("/files"):
         body = [{"filename": "cache.py", "status": "modified", "patch": PATCH}]
@@ -137,6 +139,46 @@ class LearningTests(unittest.TestCase):
         self.assertIn("KV load failure", query)
         self.assertFalse(result["fixes"])
         self.assertEqual(self.community.searches[0]["status"], "returned")
+
+    def test_community_followup_compares_a_merged_patch_with_fresh_source(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "cache.py").write_text("def release(block):\n    return block\n")
+        self.community.repositories = VLLM_REPOSITORIES
+        public = "https://github.com/vllm-project/vllm/pull/123"
+        survey = {"kv_transfer": {
+            "path": {"condition": "async completion"},
+            "check": {"methods": [{"outcome": "unresolved", "question": "Is the buffer still owned?"}],
+                      "evidence": [{"path": "cache.py"}]},
+        }}
+        replies = iter([
+            {"doubt": 1, "topic": "async_completion"},
+            {"choices": [1], "reason": "Compares completion with release"},
+            {"condition": "asynchronous write", "handoff": "same buffer", "sequence": "completion after cancel",
+             "guard": "hold ownership until completion",
+             "patch": {"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": "+defer_release(block, done)"},
+             "reads": [{"repo": repo, "symbol": "release"} for repo in ("target", "upstream")]},
+        ])
+        class Replay:
+            def respond(self, messages):
+                payload = json.loads(messages[-1]["content"])
+                if "current_windows" in payload:
+                    return json.dumps({"outcome": "refuted", "missing_evidence": "none",
+                                       "observation": "Both current sides use the same ownership guard",
+                                       "read_ids": [window["read_id"] for window in payload["current_windows"]]})
+                return json.dumps(next(replies))
+        with open_repository(source, kind="directory") as target:
+            with open_repository(source, kind="directory", name="upstream") as upstream:
+                sources = Sources(target, upstream)
+                record, windows, calls = investigate_community(
+                    Replay(), self.community, survey, lambda call: run_tool(call, sources), sources.cite,
+                )
+        self.assertEqual(calls, 4)
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(record["status"], "compared")
+        self.assertEqual([row["repository"] for row in record["search_results"]], VLLM_REPOSITORIES)
+        self.assertEqual(record["lesson"]["source"]["url"], public)
+        self.assertEqual({e["repo"] for e in record["verification"]["evidence"]}, {"target", "upstream"})
 
     def test_analysis_can_learn_then_apply_and_reuse_a_method(self):
         source = self.root / "source"

@@ -10,9 +10,19 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from lifecycle import LIFECYCLE_PHASES, items, text_field
 
 DEFAULT_REPOSITORIES = ["vllm-project/vllm", "vllm-project/vllm-ascend", "sgl-project/sglang"]
+VLLM_REPOSITORIES = DEFAULT_REPOSITORIES[:2]
 PUBLIC_QUERIES = {
     "ingress": "request parsing", "scheduling": "scheduler preemption", "prefill": "prefill cache",
     "kv_transfer": "KV load failure", "decode": "decode padding", "response_cleanup": "abort cleanup",
+}
+PUBLIC_TOPICS = {
+    "dispatch": "platform plugin worker",
+    "request_state": "scheduler request state",
+    "preemption": "scheduler preemption",
+    "async_completion": "async completion race",
+    "kv_failure": "KV load failure",
+    "handoff_metadata": "KV block metadata",
+    "cleanup": "request abort cleanup",
 }
 
 
@@ -65,15 +75,24 @@ class Community:
             raise ValueError("Choose a repository from community_repositories")
         return value
 
-    def search(self, phase, query=None, repository=None):
+    def search(self, phase, query=None, repository=None, *, topic=None):
         if phase not in LIFECYCLE_PHASES:
             raise ValueError("Use a phase from lifecycle_phases")
-        query = PUBLIC_QUERIES[phase] if self.public_queries or query is None else text_field(query, "community query")
+        if topic is not None and topic not in PUBLIC_TOPICS:
+            raise ValueError("Unknown public community topic")
+        if topic:
+            query = PUBLIC_TOPICS[topic]
+        elif self.public_queries or query is None:
+            query = PUBLIC_QUERIES[phase]
+        else:
+            query = text_field(query, "community query")
         if len(query) > 160 or re.search(r"[\r\n:]", query):
             raise ValueError("Use up to 160 characters of technical keywords without GitHub qualifiers")
         repositories = [self.repository(repository)] if repository else self.repositories
         terms = " ".join(f"repo:{name}" for name in repositories)
         search = {"phase": phase, "repositories": repositories, "status": "unavailable"}
+        if topic:
+            search["topic"] = topic
         self.searches.append(search)
         result = self.get("/search/issues", {
             "q": f"{query} {terms} is:pr is:merged", "per_page": 5,

@@ -58,6 +58,10 @@ Stage kinds are `entry`, `handoff`, `completion`, and `cleanup`. Ingress has kin
 
 ## Learn a better investigation method when needed
 
+If `community_followup` is present, use its selected doubt, changed-line-backed lesson and current-source comparison when deciding your next investigation. For cross-repository ownership, distinguish who issues a request or block identifier, who maps it, who can mark it complete, and who can free or reuse it. Use a short event sequence in one feasible configuration, including late completion, cancellation, preemption or partial failure when relevant. Close the comparison with a current guard or state the exact deployment or ordering evidence still missing. A historical fix does not qualify as a finding.
+
+
+
 - On plan acceptance, `focus_guidance.community_patterns` contains locally curated procedures from historical fixes for the primary phase. Compare each applicability condition to the target; use a matching procedure's inspection and countercheck on current source. Other phases and learned refinements are available from `get_analysis_methods(phase)`. A prior PR is a reading aid and never proves a defect in this snapshot.
 - In a stage review's method application, include optional `pattern_ids` or `refinement_ids` only for procedures you actually applied. Use the local evidence and observation to say what you checked, including when the historical failure is ruled out. An unused suggestion needs no attribution.
 - Look at the relevant local refinements with `get_analysis_methods(phase)` when a phase presents a concrete risk. Its revision covers the whole method, and its refinements are filtered for the phase. If the current methods leave a specific gap or there is a difficult failure mechanism, use `search_community_fixes` with that phase and a few technical terms derived from the code. You decide whether lookup adds value. Keep searches within `community_lookup.repositories` and the request budget. If lookup is disabled or unavailable, continue from local methods and note any unresolved evidence.
