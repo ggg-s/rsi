@@ -63,11 +63,12 @@ def investigate_community(model, community, survey, inspect, cite):
             name = request["repo"]
             row = {"request": request, "read_ids": []}
             diagnostics.append(row)
+            prefix = request.get("prefix", request.get("path"))
             if "symbol" in request:
                 args = {"repo": name, "symbol": request["symbol"],
                         "read_matches": 1 if "." in request["symbol"] else 2}
-                if "prefix" in request:
-                    args["prefix"] = request["prefix"]
+                if prefix:
+                    args["prefix"] = prefix
                 result = locate("find_definitions", args, row)
                 matches = result.get("result", {}).get("matches", [])
                 reads = [r for r in result.get("result", {}).get("reads", []) if "read_id" in r]
@@ -75,8 +76,8 @@ def investigate_community(model, community, survey, inspect, cite):
                                       for entry in matches[:4]]
             elif "query" in request:
                 args = {"repo": name, "query": request["query"]}
-                if "prefix" in request:
-                    args["prefix"] = request["prefix"]
+                if prefix:
+                    args["prefix"] = prefix
                 result = locate("search_code", args, row)
                 reads = []
                 for hit in result.get("result", {}).get("matches", [])[:1]:

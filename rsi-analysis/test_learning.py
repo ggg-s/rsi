@@ -144,6 +144,7 @@ class LearningTests(unittest.TestCase):
         source = self.root / "source"
         source.mkdir()
         (source / "cache.py").write_text("def release(block):\n    return block\n\ndef finish(req):\n    return release(req.block)\n")
+        (source / "aaa_test_double.py").write_text("def fixture(req):\n    return release(req.block)\n")
         self.community.repositories = VLLM_REPOSITORIES
         public = "https://github.com/vllm-project/vllm/pull/123"
         survey = {"kv_transfer": {
@@ -169,8 +170,10 @@ class LearningTests(unittest.TestCase):
                         return json.dumps({"outcome": "unresolved", "missing_evidence": "Missing async caller",
                                            "observation": "Ownership implementations are available",
                                            "read_ids": [window["read_id"] for window in payload["current_windows"]],
-                                           "next_reads": [{"repo": "target", "query": "return release(req.block)",
-                                                           "prefix": "old_cache.py"}]})
+                                           "next_reads": [
+                                               {"repo": "target", "query": "return release(req.block)", "path": "cache.py"},
+                                               {"repo": "target", "query": "return block", "prefix": "old_cache.py"},
+                                           ]})
                     return json.dumps({"outcome": "refuted", "missing_evidence": "none",
                                        "observation": "Both current sides use the same ownership guard",
                                        "read_ids": [window["read_id"] for window in payload["current_windows"]]})
@@ -182,7 +185,8 @@ class LearningTests(unittest.TestCase):
                     Replay(), self.community, survey, lambda call: run_tool(call, sources), sources.cite,
                 )
         self.assertEqual(calls, 5)
-        self.assertEqual(len(windows), 3)
+        self.assertEqual(len(windows), 4)
+        self.assertTrue(all(window["path"] == "cache.py" for window in windows))
         self.assertEqual(record["verification_attempts"], 2)
         self.assertEqual(record["deferred_source_requests"], 2)
         self.assertTrue(record["source_reads"][0]["searched_outside_prefix"])
