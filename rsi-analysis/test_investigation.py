@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from community import Community
 from lifecycle import lifecycle_plan, report_plan
-from main import ChatModel, analyze, run_tool
+from main import ChatModel, analyze, finish_last_submission, run_tool
 from repository import Sources, open_repository
 
 
@@ -140,6 +140,23 @@ class InvestigationTests(unittest.TestCase):
                         analyze(self.repo, Replay(), 2, community=Community(enabled=False))
                 self.assertIn("tool_error", feedback[-1])
                 self.assertIn(read["read_id"], feedback[-1]["read_ranges"])
+
+    def test_last_submission_isolates_invalid_citations_and_dependent_findings(self):
+        read = self.repo.read_file("worker.py", center=1)
+        citation = {"read_id": read["read_id"], "start": 1, "end": 1}
+        stage = dict(id="S1", phase="scheduling", kind="handoff", status="mapped", name="scheduler",
+                     input="request", output="event", condition="enabled", checks=["queued?"], evidence=[citation])
+        plan = report_plan(lifecycle_plan(self.sources, "fixture", [stage, dict(stage, id="S2", phase="decode")], ["S1"]))
+        review = dict(stage_id="S1", summary="fixture", evidence=[citation], methods=[
+            dict(method_id="ownership", question="held?", observation="found", countercheck="looked", outcome="risk_refuted")])
+        bad = dict(review, stage_id="S2", evidence=[dict(citation, end=80)])
+        finding = dict(stage_id="S2", title="suspect", resource="r", invariant="held", configuration="enabled", impact="stale")
+        result = finish_last_submission(self.sources, plan, [], [{"id":"ownership"}], [bad, review], [finding], ["pending"])
+        self.assertEqual(result["review_status"], "partial")
+        self.assertEqual(result["findings"], [])
+        self.assertEqual([r["stage_id"] for r in result["coverage"] if r["status"]=="reviewed"], ["S1"])
+        self.assertEqual([r["field"] for r in result["rejected_entries"]], ["stage_reviews","findings"])
+        self.assertIn("1..21", result["rejected_entries"][0]["reason"])
 
     def test_focus_survives_protocol_retry_and_drives_one_decisive_read(self):
         responses = []

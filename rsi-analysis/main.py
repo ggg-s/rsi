@@ -161,6 +161,27 @@ def numbered_read(read):
     return {**read, "lines": lines}
 
 
+def finish_last_submission(sources, plan, patterns, methods, stage_reviews, findings, open_questions):
+    """Retain independently valid entries after the final correction opportunity."""
+    accepted = {"stage_reviews": [], "findings": [], "open_questions": []}
+    rejected = []
+    report = finish(sources, plan, patterns, methods, **accepted)
+    for field, entries, limit in (("stage_reviews", stage_reviews, 6), ("findings", findings, 5),
+                                  ("open_questions", open_questions, 8)):
+        for index, entry in enumerate(items(entries, field, maximum=limit)):
+            trial = {**accepted, field: [*accepted[field], entry]}
+            try:
+                report = finish(sources, plan, patterns, methods, **trial)
+            except (ValueError, TypeError, KeyError, AttributeError) as error:
+                rejected.append({"field": field, "index": index, "reason": str(error)})
+            else:
+                accepted = trial
+    if rejected:
+        report["review_status"] = "partial"
+        report["rejected_entries"] = rejected
+    return report
+
+
 def parse_action(reply):
     parsed = json.loads(reply)
     if not isinstance(parsed, dict):
@@ -306,7 +327,8 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             if action == "submit_report":
                 if lifecycle is None:
                     raise ValueError("Submit a lifecycle plan before submitting a report")
-                report = finish(sources, report_plan(lifecycle), patterns, methods, **parsed["args"])
+                validate = finish_last_submission if report_only else finish
+                report = validate(sources, report_plan(lifecycle), patterns, methods, **parsed["args"])
                 if not report["findings"] and not followup_requested and max_turns - turn >= 2:
                     next_read = next_focused_read(report)
                     if next_read:

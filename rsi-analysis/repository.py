@@ -226,7 +226,8 @@ class Repository:
             raise ValueError("Evidence must use a read_id returned by read_file")
         source = self.reads[read_id]
         if type(start) is not int or type(end) is not int or not (source["start"] <= start <= end <= source["end"]):
-            raise ValueError(f"Evidence range is outside {read_id}")
+            raise ValueError(f"Evidence range is outside {read_id}: {source['path']} has readable lines "
+                             f"{source['start']}..{source['end']} in this read")
         offset = start - source["start"]
         lines = source["lines"][offset:offset + end - start + 1]
         return {
