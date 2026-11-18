@@ -14,6 +14,14 @@ When the input scope is `joint_runtime`, investigate the target and the supplied
 
 When `lifecycle_survey` is present, the controller has checked each available phase and may have followed its specific source gaps with an additional assessment. Reuse `accepted_plan` and `saved_stage_reviews`. A phase's `followup` records requested reads, errors and whether assessment ran or was deferred by budget. Use a deferred or failed request as a navigation lead; it is not evidence that the branch is active. Inspect unresolved conditions and rejected phases first, then deepen the strongest candidate. Keep the accepted scenario if it still applies. To change focus without changing stage evidence, pass that scenario and `stages: []` to `submit_plan`.
 
+An ambiguous read returns structured candidates. You choose the relevant implementation or caller;
+search order and matching names do not decide which route runs. Narrow by observed owner/path and read
+the selected candidate. Use observed lines or symbols instead of guessed center lines. In the survey,
+candidate_id refers only to that survey's returned candidates; in normal tools use repo/path/center or symbol.
+Continue one open call_chain edge before collecting unrelated leads. Keep activation, producer,
+handoff, consumer and guard on the same request/resource in one compatible configuration. A body from
+another runner, scheduler or connector cannot fill an edge without an evidenced dispatch between them.
+
 Use `handoff_guide` as a map of six request boundaries. At a plausible boundary, name the actual producer, the value or resource handed off, the next consumer, and the configuration that selects them. Follow the same identity through the actual calls; cache hits, retries or an optional connector can change the order. Check the next consumer or cleanup path when it could confirm or refute the hypothesis. Briefly account for visible gaps in final coverage. Suggested methods are starting points, and the evidence determines which to apply.
 
 ## Start with a partial plan and extend it as you read
@@ -116,6 +124,19 @@ When you have completed a meaningful stage check, use `save_stage_review` with t
 ```
 
 Report at most five findings, each associated with a reviewed stage. A finding has this shape:
+
+Every finding additionally requires `call_chain` with `resource`, `configuration`, and five `edges`:
+`activation`, `producer`, `handoff`, `consumer`, `guard`. Each edge contains `identity`, `observation`,
+`evidence` (one current read_id/start/end citation), and `anchor` (an exact whole behavior line in that
+citation, without indentation). For example, `handoff` can be
+`{"identity":"request.id and request.blocks -> packet","observation":"caller ships these fields",
+"evidence":{"read_id":"target:R3","start":40,"end":42},"anchor":"send(packet)"}`.
+Stage reviews may carry the same structure with `{"gap":"exact missing edge"}` for unknown edges.
+A finding must close all five edges; otherwise keep the hypothesis in open_questions and its stage
+method unresolved. The controller checks citations and anchors; you must assess their semantic relevance.
+Read the consumer's actual body and request-level recovery before claiming a missing resource causes
+an observable failure. Cite the actual checked guard, not another implementation's behavior or a comment.
+Static closure still leaves runtime behavior unverified.
 
 ```json
 {

@@ -191,6 +191,8 @@ class InvestigationTests(unittest.TestCase):
                 class Replay:
                     def respond(self, messages):
                         payload = json.loads(messages[-1]["content"])
+                        if "candidate_selection" in payload:
+                            return json.dumps({"phase_reads": {}, "priority": []})
                         if "phase_guides" in payload:
                             return json.dumps({"phase_reads": {"kv_transfer": [
                                 {"repo": "target", "path": "worker.py", "query": "async def callback():"},
@@ -307,6 +309,24 @@ class InvestigationTests(unittest.TestCase):
                     self.assertEqual(client.respond([]), "{}")
                 payload = json.loads(send.call_args.args[0].data)
                 self.assertEqual(payload.get("response_format"), {"type": "json_object"} if expected else None)
+
+    def test_singleton_submission_and_omitted_empty_report_fields_do_not_waste_rounds(self):
+        read = self.repo.read_file("worker.py", center=1)
+        citation = {"read_id": read["read_id"], "start": 1, "end": 1}
+        stage = dict(id="S1", phase="ingress", kind="entry", status="mapped", name="caller",
+                     input="request", output="callback", condition="fixture", checks=["selected?"], evidence=[citation])
+        replies = iter([
+            json.dumps({"calls": [{"tool": "submit_plan", "args": {"scenario": "fixture", "stages": [stage], "focus": []}}]}),
+            json.dumps({"calls": [{"tool": "submit_report", "args": {"stage_reviews": []}}]}),
+        ])
+        class Replay:
+            def respond(self, messages):
+                return next(replies)
+        report = analyze(self.repo, Replay(), 2, community=Community(enabled=False))
+        self.assertEqual(report["model_rounds"], 2)
+        self.assertEqual(report["analysis_stats"]["protocol_errors"], 0)
+        self.assertEqual(report["defaulted_submission_fields"], ["findings", "open_questions"])
+        self.assertEqual(report["findings"], [])
 
     def test_bad_protocol_has_a_hard_cap(self):
         class Invalid:
@@ -559,7 +579,8 @@ class InvestigationTests(unittest.TestCase):
                     self.assertNotIn("final_submission", report)
                     self.assertEqual(report["ignored_submission_fields"], ["stage_reviews_note"])
                     self.assertEqual(len(report["coverage"][4]["evidence"]), 6)
-                    self.assertEqual(report["findings"][0]["title"], "candidate")
+                    self.assertEqual(report["findings"], [])
+                    self.assertIn("call_chain", report["rejected_entries"][0]["reason"])
                 else:
                     self.assertEqual(report["final_submission"]["status"], "recovered")
                     self.assertIn("must be submit_report", report["final_submission"]["error"])

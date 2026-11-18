@@ -39,6 +39,40 @@ def items(value, name, minimum=0, maximum=8):
     return value
 
 
+CALL_CHAIN_EDGES = ("activation", "producer", "handoff", "consumer", "guard")
+
+
+def call_chain(sources, value, *, require_closed=False):
+    """Validate source anchors, leaving route/identity reasoning to the model."""
+    if value is None:
+        if require_closed:
+            raise ValueError("A finding needs call_chain evidence for activation, producer, handoff, consumer and guard")
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("edges"), dict):
+        raise ValueError("call_chain must contain resource, configuration and an edges object")
+    result = {key: text_field(value.get(key), f"call_chain {key}") for key in ("resource", "configuration")}
+    edges = {}
+    for name in CALL_CHAIN_EDGES:
+        edge = value["edges"].get(name, {"gap": "尚缺该调用链环节的源码证据"})
+        if not isinstance(edge, dict):
+            raise ValueError(f"call_chain {name} must be an object")
+        if "gap" in edge:
+            edges[name] = {"gap": text_field(edge["gap"], f"{name} gap")}
+            continue
+        citation = sources.cite(edge.get("evidence"))
+        anchor = text_field(edge.get("anchor"), f"{name} anchor")
+        if anchor not in [line.strip() for line in citation["code"].splitlines()]:
+            raise ValueError(f"call_chain {name} anchor must quote a whole line within its evidence")
+        if re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)", anchor):
+            raise ValueError(f"call_chain {name} needs behavior or dispatch, not a declaration/import/comment")
+        edges[name] = {"evidence": citation, "anchor": anchor,
+                       **{key: text_field(edge.get(key), f"{name} {key}") for key in ("identity", "observation")}}
+    missing = [name for name, edge in edges.items() if "gap" in edge]
+    if require_closed and missing:
+        raise ValueError("Finding call_chain is open at " + ", ".join(missing) + "; read the actual route or retain an open question")
+    return {**result, "edges": edges, "missing": missing, "status": "open" if missing else "closed"}
+
+
 def lifecycle_plan(sources, scenario, stages, focus, *, previous=None):
     by_phase = {s["phase"]: s for s in previous["stages"]} if previous else {}
     phases = set()
@@ -150,4 +184,6 @@ def stage_coverage(sources, lifecycle, stage_reviews, methods, patterns=()):
             "methods": applications,
             "evidence": [sources.cite(reference) for reference in evidence],
         }
+        if "call_chain" in review:
+            coverage[stage_id]["call_chain"] = call_chain(sources, review["call_chain"])
     return coverage

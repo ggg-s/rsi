@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
 from community_followup import investigate_community
-from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
+from lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
@@ -135,6 +135,7 @@ def finish(sources, lifecycle, patterns, methods, findings, open_questions, stag
             name: text_field(validation[name], name)
             for name in ("scenario", "observation", "expected")
         }
+        normalized["call_chain"] = call_chain(sources, finding.get("call_chain"), require_closed=True)
         normalized["status"] = "runtime_unverified"
         report.append(normalized)
 
@@ -166,7 +167,7 @@ def finish(sources, lifecycle, patterns, methods, findings, open_questions, stag
         "review_status": "complete" if all(source["reviewed_phases"] for source in source_coverage.values()) and all(
             row["status"] in ("reviewed", "not_applicable") and all(
                 method["outcome"] != "unresolved" for method in row.get("methods", [])
-            ) for row in coverage.values()
+            ) and row.get("call_chain", {}).get("status") != "open" for row in coverage.values()
         ) else "partial",
         "findings": report,
         "open_questions": questions,
@@ -225,6 +226,8 @@ def parse_action(reply):
         if not isinstance(call, dict) or not isinstance(call.get("tool"), str) or not isinstance(call.get("args"), dict):
             raise ValueError("Each action needs a tool name and an args object")
         if "calls" in parsed and call["tool"] in ("submit_plan", "save_stage_review", "submit_report"):
+            if len(calls) == 1:
+                return call
             raise ValueError("Submit a plan, stage review or report as a single action")
     return parsed
 
@@ -347,6 +350,11 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 numbered_read(read) for read in initial_reads(repo, candidates, leads, changed_set)],
             **({"lifecycle_survey": survey_status, "accepted_plan": lifecycle, "saved_stage_reviews": list(saved_reviews.values())}
                if survey_status else {}),
+            "call_chain_frontier": [
+                {"phase": phase, "resource": row["call_chain"]["resource"],
+                 "configuration": row["call_chain"]["configuration"], "missing": row["call_chain"]["missing"]}
+                for phase, row in survey_progress.items() if row.get("call_chain", {}).get("missing")
+            ],
             **({"community_followup": community_context} if community_context is not None else {}),
             "lifecycle_phases": LIFECYCLE_PHASES,
             "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
@@ -445,6 +453,9 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 args = {field: submission[field] for field in ("stage_reviews", "findings", "open_questions")
                         if field in submission}
                 ignored_fields = sorted(submission.keys() - args.keys())
+                defaulted_fields = [field for field in ("findings", "open_questions") if field not in args]
+                for field in defaulted_fields:
+                    args[field] = []
                 incoming = args.pop("stage_reviews", [])
                 plan = report_plan(lifecycle)
                 if report_only:
@@ -473,6 +484,8 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                         continue
                 if ignored_fields:
                     report["ignored_submission_fields"] = ignored_fields
+                if defaulted_fields:
+                    report["defaulted_submission_fields"] = defaulted_fields
                 return attach_run_details(report)
             if action == "submit_plan":
                 revised = lifecycle_plan(sources, previous=lifecycle, **parsed["args"])

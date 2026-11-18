@@ -93,6 +93,11 @@ class AnalysisTests(unittest.TestCase):
             "repair": {"site": head, "anchor": "return rows[-1]", "change": "index by valid length", "rationale": "skip padding", "preserve": "keep shape"},
             "baseline_evidence": old,
             "validation": {"scenario": "padded input", "observation": "row index", "expected": "last valid row"},
+            "call_chain": {"resource": "rows", "configuration": "padded decode", "edges": {
+                edge: {"identity": "rows and seq_len", "observation": "local expression uses physical last row",
+                       "evidence": head, "anchor": "return rows[-1]"}
+                for edge in ("activation", "producer", "handoff", "consumer", "guard")
+            }},
         }
         def report():
             return finish(sources, lifecycle, [], [{"id": "producer_consumer"}], [finding], [], [review])
