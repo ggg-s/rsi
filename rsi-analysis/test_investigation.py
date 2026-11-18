@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from community import Community
 from lifecycle import lifecycle_plan, report_plan
-from lifecycle_survey import ANCHORS
+from lifecycle_survey import ANCHORS, source_windows
 from main import ChatModel, analyze, finish_last_submission, main, run_tool
 from repository import Sources, discover_vllm_sources, open_repository
 
@@ -70,6 +70,37 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(len(result["reads"]), 1)
                 self.assertIn("return self.blocks[request_id].get_ids(0)",
                               sources.cite({key: selected[key] for key in ("read_id", "start", "end")})["code"])
+
+    def test_survey_window_centers_on_handoff_in_selected_implementation(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            path = root / "vllm/v1/core/sched/scheduler.py"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "class TestScheduler:\n"
+                "    def schedule(self):\n"
+                "        scheduler_output = SchedulerOutput(fake=True)\n"
+                "        return scheduler_output\n"
+                "class Scheduler:\n"
+                "    def schedule(self):\n"
+                "        # scheduler_output = SchedulerOutput(comment=True)\n"
+                + "        request.advance()\n" * 60
+                + "        if request.ready:\n"
+                "            scheduler_output = SchedulerOutput(request=request)\n"
+                "            return scheduler_output\n"
+            )
+            with open_repository(root, name="upstream", kind="directory") as upstream:
+                windows = source_windows(Sources(self.repo, upstream), "scheduling")
+                window, = windows
+                self.assertEqual(window["anchor"]["symbol"], "Scheduler.schedule")
+                self.assertEqual(window["anchor"]["line"], 69)
+                self.assertLessEqual(len(window["lines"]), 28)
+                evidence = {key: window[key] for key in ("read_id", "start", "end")}
+                excerpt = upstream.cite(evidence)["code"]
+                self.assertIn("if request.ready", excerpt)
+                self.assertIn("SchedulerOutput(request=request)", excerpt)
+                self.assertNotIn("fake=True", excerpt)
+                self.assertNotIn("comment=True", excerpt)
 
     def test_checkpoints_survive_invalid_final_replacement_and_expire_on_scenario_change(self):
         read = self.repo.read_file("worker.py", center=1)
@@ -243,13 +274,13 @@ class InvestigationTests(unittest.TestCase):
                 marker = root / role / package / "__init__.py"
                 marker.parent.mkdir(parents=True)
                 marker.touch()
-            for anchors in ANCHORS.values():
-                for role, path, name in anchors:
-                    file = root / role / path
-                    file.parent.mkdir(parents=True, exist_ok=True)
-                    with file.open("a") as stream:
-                        line = f"def {name}():\n    return request" if name.isidentifier() else name
-                        print(line, file=stream)
+            fixture_anchors = {entry[:3] for anchors in ANCHORS.values() for entry in anchors}
+            for role, path, symbol in sorted(fixture_anchors):
+                file = root / role / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                with file.open("a") as stream:
+                    owner, name = symbol.rsplit(".", 1)
+                    print(f"class {owner}:\n    def {name}(self):\n        return request", file=stream)
             seen = []
             class Replay:
                 def respond(self, messages):
