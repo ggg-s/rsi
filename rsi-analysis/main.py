@@ -16,6 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
 from community_followup import investigate_community
+from convergence import evidence_excerpt, investigate
 from lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
@@ -265,7 +266,9 @@ def merge_stage_reviews(saved, incoming):
     return [*reviews, *(review for stage, review in saved.items() if stage not in updated)]
 
 
-def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, previous_release=None, community=None, library=None):
+def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=None, previous_release=None,
+            community=None, library=None, max_seconds=None, checkpoint=None, resume=False,
+            legacy_fixed_rounds=False):
     prompt = Path(__file__).with_name("analyze.md").read_text(encoding="utf-8")
     patterns = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf-8"))
     library = library or MethodLibrary(Path(__file__).with_name("methods.json"), Path(__file__).with_name("learned_methods.json"))
@@ -324,6 +327,33 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         }
         for name, snapshot in sources.repositories.items()
     }
+    if not legacy_fixed_rounds:
+        candidates = plan_paths(repo, changed_set)
+        context = {
+            "scenario": scenario,
+            "scope": "joint_runtime" if upstream else "target_snapshot",
+            "snapshots": snapshots,
+            "comparison": comparison.description if comparison else None,
+            "candidate_paths": candidates,
+            "contract_leads": contract_leads(repo, changed_set),
+            "lifecycle_phases": LIFECYCLE_PHASES,
+            "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
+            "analysis_methods": method_summaries,
+            "community_lookup": {"enabled": community.enabled, "repositories": community.repositories,
+                                 "public_queries": community.public_queries},
+        }
+        extra_tools["get_evidence"] = lambda read_id, start, end: evidence_excerpt(sources, read_id, start, end)
+        report = investigate(sources, model, Path(__file__).with_name("converge.md").read_text(encoding="utf-8"),
+                             context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
+                             max_seconds=max_seconds, checkpoint=checkpoint, resume=resume)
+        report["community_lookup"] = {"enabled": community.enabled, "requests": community.requests,
+                                      "searches": community.searches,
+                                      "fixes_read": [fix["url"] for fix in community.fixes.values()]}
+        report["method_updates"] = method_updates
+        report["analysis_mode"] = comparison.mode if comparison else "snapshot"
+        if comparison:
+            report["comparison"] = comparison.description
+        return report
     lifecycle = None
     saved_reviews = {}
     survey_progress, survey_reads, survey_calls = {}, [], 0
@@ -633,10 +663,19 @@ def main():
     parser.add_argument("--json-mode", choices=("auto", "on", "off"), default="auto",
                         help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
     parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; Codex default: 180)")
-    parser.add_argument("--max-turns", type=int, default=16, help="Model round budget (default: 16)")
+    parser.add_argument("--max-turns", type=int, help="Optional interruption limit on model calls; does not determine completion")
+    parser.add_argument("--max-seconds", type=int, default=900, help="Interrupt between calls after this many seconds (default: 900; 0 disables)")
+    parser.add_argument("--checkpoint", type=Path, help="Save the investigation state and source read ranges to this file")
+    parser.add_argument("--resume", action="store_true", help="Resume the supplied checkpoint with the same source and scope")
     args = parser.parse_args()
-    if args.max_turns < 2:
-        parser.error("--max-turns must be at least 2")
+    if args.max_turns is not None and args.max_turns < 1:
+        parser.error("--max-turns must be positive")
+    if args.max_seconds < 0:
+        parser.error("--max-seconds must be non-negative")
+    if args.resume and not args.checkpoint:
+        parser.error("--resume requires --checkpoint")
+    if args.checkpoint and not args.resume and args.checkpoint.exists():
+        parser.error("Checkpoint already exists; use --resume or choose another path")
     if args.community_budget < 0:
         parser.error("--community-budget must be non-negative")
     if args.model_timeout is not None and args.model_timeout <= 0:
@@ -675,7 +714,8 @@ def run_analysis(args, repo, upstream):
     community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget,
                           args.community == "online", public_queries=args.community_public_queries)
     report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, base=args.base,
-                     previous_release=args.previous_release, community=community, library=library)
+                     previous_release=args.previous_release, community=community, library=library,
+                     max_seconds=args.max_seconds or None, checkpoint=args.checkpoint, resume=args.resume)
     report["model_provider"] = args.provider
     output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     sys.stdout.buffer.write(output.encode("utf-8", errors="backslashreplace"))

@@ -4,14 +4,18 @@ import io
 import json
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 from community import Community
 from lifecycle import LIFECYCLE_PHASES, lifecycle_plan, report_plan
 from lifecycle_survey import source_windows, survey_lifecycle
-from main import ChatModel, analyze, finish_last_submission, main, run_tool
+from main import ChatModel, analyze as analyze_current, finish_last_submission, main, run_tool
 from repository import Sources, discover_vllm_sources, open_repository
+
+
+analyze = partial(analyze_current, legacy_fixed_rounds=True)
 
 
 def action(name, **args):

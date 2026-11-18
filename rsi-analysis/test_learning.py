@@ -258,7 +258,7 @@ class LearningTests(unittest.TestCase):
                 return json.dumps({"tool": "submit_report", "args": {"stage_reviews": reviews, "findings": [], "open_questions": []}})
 
         with open_repository(source, kind="directory") as repo:
-            report = analyze(repo, Model(), 5, community=self.community, library=library)
+            report = analyze(repo, Model(), 5, community=self.community, library=library, legacy_fixed_rounds=True)
         self.assertEqual(report["review_status"], "complete")
         self.assertEqual(report["community_lookup"]["requests"], 3)
         self.assertEqual(report["coverage"][3]["methods"][0]["community_references"][0]["id"], "retain_pending_write")
