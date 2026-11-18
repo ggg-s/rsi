@@ -64,13 +64,13 @@ Stage kinds are `entry`, `handoff`, `completion`, and `cleanup`. Ingress has kin
 
 ## Tool protocol
 
-Return exactly one JSON object per round, with no Markdown. Use `{"tool":"tool_name","args":{...}}` or batch up to six independent inspections as `{"calls":[{"tool":"tool_name","args":{...}}, ...]}`. Results follow request order. `submit_plan` and `submit_report` are single actions. Reserve the last round for the report, and work within the given round budget.
+Return exactly one JSON object per round, with no Markdown. Use `{"tool":"tool_name","args":{...}}` or batch up to six independent inspections as `{"calls":[{"tool":"tool_name","args":{...}}, ...]}`. Results follow request order. `submit_plan`, `save_stage_review`, and `submit_report` are single actions. Reserve the last round for the report, and work within the given round budget.
 
 - Source inspection tools accept `repo`, default `target`. Use `upstream` or `baseline` only when listed in `snapshots`. Use current target or matching upstream reads for all stages, reviews, and findings. If attributing changed behavior to a version comparison, attach a separate `baseline_evidence` read citation to the finding and explain both sides. A baseline-only observation cannot establish target behavior.
 - With a comparison, `list_changes(contains="", offset=0)` pages through 40 changed paths. `read_change(path, offset=0)` returns up to 60 diff lines (each preview capped at 400 characters) with a next offset. Read the file on the relevant side for exact source and citations. Added or removed files exist on only one side.
 - `list_files` takes optional `contains` (string matched against paths).
 - `search_code` takes `query` (case-sensitive literal string) and optional `prefix` (tracked path or directory).
-- `find_definitions` takes a single Python method, function or class `symbol` and optional literal path `prefix`. Open the hit with `read_file(path, center=line)` and check the class and its dispatch.
+- `find_definitions` takes a single Python method, function or class `symbol` and optional literal path `prefix`. Set `read_matches` to 1 or 2 to get citeable source windows for those first hits in the same call. Scope by prefix when you know the file. Otherwise open the chosen hit with `read_file(path, center=line)`. Check the class and its dispatch.
 - `find_references` takes `symbol` and optional `prefix`. Confirm whole-word hits by reading their imports, callers or dispatch.
 - `read_file` prefers `path` and `center` (the 1-based line from a search hit). It reads up to 20 lines on either side. Alternatively give `start` and `end`; a long range returns the first 80 lines. Continue from `next_start` when needed. Use only the returned range for evidence. Each returned line begins with its actual source line number and a pipe. Use the printed numbers for every citation. Citations must use an actual `read_id` from a read and a range within the returned lines. File listings, search previews and community patterns cannot be cited as branch evidence.
 - `get_analysis_methods` takes `phase` and returns applicable local refinements and method revisions.
@@ -91,7 +91,7 @@ Return exactly one JSON object per round, with no Markdown. Use `{"tool":"tool_n
 
 `evidence` is an array of one to four `{"fix_id":"owner/repo#123","path":"src/file.py","quote":"-old changed line\n+new changed line"}` objects, quoting exact changed lines returned by `read_community_fix`. The quoted patch remains in this run's memory. The store retains the derived procedure and minimal source references.
 
-`submit_report` takes `stage_reviews`, `findings`, and `open_questions`. Use Simplified Chinese for descriptive fields. A stage review has this shape. `methods` contains one or more distinct IDs from `analysis_methods`. Outcomes are `risk_supported`, `risk_refuted`, or `unresolved`.
+When you have completed a meaningful stage check, use `save_stage_review` with the stage review below as its args. This validates and records it immediately. If the main question is still unresolved, state its `next_read`; pursue the one source read or community method that could settle it before opening another line of investigation. The final `submit_report` takes optional `stage_reviews`, plus `findings` and `open_questions`. Saved stage checks are reused unless you submit an update or revise that stage or scenario. Use Simplified Chinese for descriptive fields. A stage review has this shape. `methods` contains one or more distinct IDs from `analysis_methods`. Outcomes are `risk_supported`, `risk_refuted`, or `unresolved`.
 
 ```json
 {

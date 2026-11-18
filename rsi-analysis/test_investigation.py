@@ -30,12 +30,12 @@ class InvestigationTests(unittest.TestCase):
         self.sources = Sources(self.repo)
 
     def test_definition_and_read_windows_share_real_citations(self):
-        hits = run_tool({"tool": "find_definitions", "args": {"symbol": "callback"}}, self.sources)
+        hits = run_tool({"tool": "find_definitions", "args": {"symbol": "callback", "read_matches": 1}}, self.sources)
         self.assertEqual([h["line"] for h in hits["result"]["matches"]], [91])
         self.assertFalse(self.repo.find_definitions("call")["matches"])
         first = self.repo.read_file("worker.py", 1, 1000)
         self.assertEqual((first["end"], first["next_start"]), (80, 81))
-        read = self.repo.read_file("worker.py", center=91)
+        read = hits["result"]["reads"][0]
         self.assertEqual((read["start"], read["end"], read["next_start"]), (71, 92, None))
         cite = {"read_id": read["read_id"], "start": 91, "end": 91}
         self.assertEqual(self.sources.cite(cite)["code"], "async def callback():")
@@ -43,6 +43,31 @@ class InvestigationTests(unittest.TestCase):
             self.sources.cite({**cite, "start": 2})
         with self.assertRaises(ValueError):
             self.repo.read_file("worker.py", center=93)
+
+    def test_checkpoints_survive_invalid_final_replacement_and_expire_on_scenario_change(self):
+        read = self.repo.read_file("worker.py", center=1)
+        citation = {"read_id": read["read_id"], "start": 1, "end": 1}
+        stage = dict(id="S1", phase="scheduling", kind="handoff", status="mapped", name="scheduler",
+                     input="request", output="event", condition="enabled", checks=["queued?"], evidence=[citation])
+        review = dict(stage_id="S1", summary="fixture", evidence=[citation], methods=[
+            dict(method_id="ownership", question="held?", observation="found", countercheck="looked", outcome="risk_refuted")])
+        bad = dict(review, evidence=[dict(citation, end=80)])
+        final = action("submit_report", stage_reviews=[bad], findings=[], open_questions=[])
+        for scenario_changed in (False, True):
+            with self.subTest(scenario_changed=scenario_changed):
+                plan = action("submit_plan", scenario="fixture", stages=[stage], focus=["S1"])
+                replies = [plan, action("save_stage_review", **review)]
+                if scenario_changed:
+                    replies += [action("submit_plan", scenario="new fixture", stages=[stage], focus=["S1"])]
+                replies += [final]
+                actions = iter([*replies, final])
+                class Replay:
+                    def respond(self, messages):
+                        return next(actions)
+                report = analyze(self.repo, Replay(), len(replies), community=Community(enabled=False))
+                check = report["coverage"][1]
+                self.assertEqual(check["status"], "mapped_only" if scenario_changed else "reviewed")
+                self.assertIn("1..21", report["rejected_entries"][0]["reason"])
 
     def test_json_mode_on_the_wire(self):
         for endpoint, mode, expected in [

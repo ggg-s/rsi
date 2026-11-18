@@ -165,15 +165,19 @@ def numbered_read(read):
     return {**read, "lines": lines}
 
 
-def finish_last_submission(sources, plan, patterns, methods, stage_reviews, findings, open_questions):
+def finish_last_submission(sources, plan, patterns, methods, stage_reviews, findings, open_questions, *, saved=None):
     """Retain independently valid entries after the final correction opportunity."""
-    accepted = {"stage_reviews": [], "findings": [], "open_questions": []}
+    accepted = {"stage_reviews": list((saved or {}).values()), "findings": [], "open_questions": []}
     rejected = []
     report = finish(sources, plan, patterns, methods, **accepted)
     for field, entries, limit in (("stage_reviews", stage_reviews, 6), ("findings", findings, 5),
                                   ("open_questions", open_questions, 8)):
         for index, entry in enumerate(items(entries, field, maximum=limit)):
-            trial = {**accepted, field: [*accepted[field], entry]}
+            prior = accepted[field]
+            if field == "stage_reviews":
+                stage_id = review_stage_id(entry)
+                prior = [review for review in prior if review_stage_id(review) != stage_id]
+            trial = {**accepted, field: [*prior, entry]}
             try:
                 report = finish(sources, plan, patterns, methods, **trial)
             except (ValueError, TypeError, KeyError, AttributeError) as error:
@@ -184,6 +188,9 @@ def finish_last_submission(sources, plan, patterns, methods, stage_reviews, find
         report["review_status"] = "partial"
         report["rejected_entries"] = rejected
     return report
+
+
+SOURCE_TOOLS = ("list_files", "read_file", "search_code", "find_references", "find_definitions")
 
 
 def parse_action(reply):
@@ -199,8 +206,8 @@ def parse_action(reply):
     for call in calls:
         if not isinstance(call, dict) or not isinstance(call.get("tool"), str) or not isinstance(call.get("args"), dict):
             raise ValueError("Each action needs a tool name and an args object")
-        if "calls" in parsed and call["tool"] in ("submit_plan", "submit_report"):
-            raise ValueError("Submit a plan or report as a single action")
+        if "calls" in parsed and call["tool"] in ("submit_plan", "save_stage_review", "submit_report"):
+            raise ValueError("Submit a plan, stage review or report as a single action")
     return parsed
 
 
@@ -211,6 +218,18 @@ def next_focused_read(report):
             if method["outcome"] == "unresolved" and method.get("next_read"):
                 return method["next_read"]
     return None
+
+
+def review_stage_id(review):
+    value = review.get("stage_id") if isinstance(review, dict) else None
+    return value.strip() if isinstance(value, str) else None
+
+
+def merge_stage_reviews(saved, incoming):
+    """Combine new report entries with the checks already accepted this run."""
+    reviews = items(incoming, "stage_reviews", maximum=6)
+    updated = {review_stage_id(review) for review in reviews}
+    return [*reviews, *(review for stage, review in saved.items() if stage not in updated)]
 
 
 def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, previous_release=None, community=None, library=None):
@@ -262,6 +281,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         extra_tools.update(list_changes=comparison.list_changes, read_change=comparison.read_change)
     sources = Sources(repo, upstream, comparison.baseline if comparison else None)
     lifecycle = None
+    saved_reviews = {}
     changed_set = set(comparison.paths) if comparison else set()
     candidates = plan_paths(repo, changed_set)
     leads = contract_leads(repo, changed_set)
@@ -331,8 +351,14 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             if action == "submit_report":
                 if lifecycle is None:
                     raise ValueError("Submit a lifecycle plan before submitting a report")
-                validate = finish_last_submission if report_only else finish
-                report = validate(sources, report_plan(lifecycle), patterns, methods, **parsed["args"])
+                args = dict(parsed["args"])
+                incoming = args.pop("stage_reviews", [])
+                plan = report_plan(lifecycle)
+                if report_only:
+                    report = finish_last_submission(sources, plan, patterns, methods, incoming, saved=saved_reviews, **args)
+                else:
+                    reviews = merge_stage_reviews(saved_reviews, incoming)
+                    report = finish(sources, plan, patterns, methods, stage_reviews=reviews, **args)
                 if not report["findings"] and not followup_requested and max_turns - turn >= 2:
                     next_read = next_focused_read(report)
                     if next_read:
@@ -350,6 +376,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                     "first_plan_round": first_plan_round,
                     "followup_requested": followup_requested,
                     "extra_report_call": report_only,
+                    "saved_review_stages": list(saved_reviews),
                 }
                 report["method_updates"] = method_updates
                 report["community_lookup"] = {
@@ -366,15 +393,35 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                     report["changed_path_count"] = len(changed_set)
                 return report
             if action == "submit_plan":
-                lifecycle = lifecycle_plan(sources, previous=lifecycle, **parsed["args"])
+                revised = lifecycle_plan(sources, previous=lifecycle, **parsed["args"])
+                previous_stages = {stage["id"]: stage for stage in lifecycle["stages"]} if lifecycle else {}
+                saved_reviews = {stage["id"]: saved_reviews[stage["id"]] for stage in revised["stages"]
+                                 if stage["id"] in saved_reviews and stage == previous_stages.get(stage["id"])
+                                 and revised["scenario"] == lifecycle["scenario"]}
+                lifecycle = revised
                 if first_plan_round is None:
                     first_plan_round = turn
                 result = {"plan_accepted": True, "focus": lifecycle["focus"]}
                 mapped = {s["phase"]: s["status"] for s in lifecycle["stages"]}
+                for stage in lifecycle["stages"]:
+                    if stage["id"] in saved_reviews:
+                        mapped[stage["phase"]] = "reviewed"
                 result["phase_status"] = {p: mapped.get(p, "unresolved") for p in LIFECYCLE_PHASES}
                 if lifecycle["focus"]:
                     phase = next(s["phase"] for s in lifecycle["stages"] if s["id"] == lifecycle["focus"][0])
                     result["focus_guidance"] = {"phase": phase, **phase_context(phase)}
+            elif action == "save_stage_review":
+                if lifecycle is None:
+                    raise ValueError("Submit a lifecycle plan before saving a stage review")
+                review = parsed["args"]
+                rows = stage_coverage(sources, lifecycle, [review], methods, patterns)
+                stage_id = review_stage_id(review)
+                saved_reviews[stage_id] = review
+                row = rows[stage_id]
+                result = {"review_saved": stage_id, "outcomes": [
+                    {"method_id": m["method_id"], "outcome": m["outcome"], "next_read": m.get("next_read")}
+                    for m in row["methods"]
+                ]}
             else:
                 calls = items(parsed.get("calls", [parsed]), "calls", minimum=1, maximum=6)
                 result = {"results": [run_tool(call, sources, extra_tools) for call in calls]}
@@ -404,14 +451,26 @@ def run_tool(call, sources, extra_tools=None):
             raise ValueError("Expected an args object")
         if isinstance(name, str) and extra_tools and name in extra_tools:
             return {"tool": name, "result": extra_tools[name](**args)}
-        if name not in ("list_files", "read_file", "search_code", "find_references", "find_definitions"):
+        if name not in SOURCE_TOOLS:
             raise ValueError("Unknown inspection tool")
         args = dict(args)
         repo_name = args.pop("repo", "target")
         if repo_name not in sources.repositories:
             raise ValueError("Requested repository is unavailable")
         repo = sources.repositories[repo_name]
+        read_matches = args.pop("read_matches", 0) if name == "find_definitions" else 0
+        if type(read_matches) is not int or not 0 <= read_matches <= 2:
+            raise ValueError("read_matches must be an integer from 0 through 2")
         result = getattr(repo, name)(**args)
+        if read_matches:
+            result["reads"] = []
+            for match in result["matches"][:read_matches]:
+                try:
+                    read = repo.read_file(match["path"], center=match["line"])
+                except ValueError as error:
+                    result["reads"].append({"path": match["path"], "line": match["line"], "error": str(error)})
+                else:
+                    result["reads"].append(numbered_read(read))
         return {"tool": name, "repo": repo_name, "result": numbered_read(result) if name == "read_file" else result}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired) as error:
         return {"tool": name, "tool_error": str(error)}
