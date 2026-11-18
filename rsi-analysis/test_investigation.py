@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from community import Community
 from lifecycle import lifecycle_plan, report_plan
+from lifecycle_survey import ANCHORS
 from main import ChatModel, analyze, finish_last_submission, main, run_tool
 from repository import Sources, discover_vllm_sources, open_repository
 
@@ -208,6 +209,45 @@ class InvestigationTests(unittest.TestCase):
             (another / "__init__.py").touch()
             with self.assertRaisesRegex(ValueError, "Multiple vLLM source trees"):
                 discover_vllm_sources(root)
+
+    def test_blind_pair_reserves_each_phase_and_reuses_valid_survey_reviews(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            for role, package in (("target", "vllm_ascend"), ("upstream", "vllm")):
+                marker = root / role / package / "__init__.py"
+                marker.parent.mkdir(parents=True)
+                marker.touch()
+            for anchors in ANCHORS.values():
+                for role, path, name in anchors:
+                    file = root / role / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    with file.open("a") as stream:
+                        print(f"def {name}():\n    return request", file=stream)
+            seen = []
+            class Replay:
+                def respond(self, messages):
+                    payload = json.loads(messages[-1]["content"])
+                    if "phase" in payload:
+                        seen.append(payload["phase"])
+                        if payload["phase"] == "kv_transfer":
+                            return '{"status":"mapped","evidence":[99]}'
+                        return json.dumps(dict(status="mapped", name="handoff", input="request", output="event",
+                                               condition="fixture", check="preserved?", outcome="unresolved",
+                                               method_id=payload["suggested_method_ids"][0], observation="read source",
+                                               countercheck="inspect caller", evidence=[1]))
+                    self_outer.assertIsNone(payload["scenario"])
+                    self_outer.assertEqual(payload["rounds_remaining"], 6)
+                    return action("submit_report", findings=[], open_questions=[])
+            self_outer = self
+            with open_repository(root / "target", kind="directory") as target:
+                with open_repository(root / "upstream", name="upstream", kind="directory") as upstream:
+                    report = analyze(target, Replay(), 12, upstream=upstream, community=Community(enabled=False))
+        self.assertEqual(seen, list(ANCHORS))
+        self.assertEqual(report["lifecycle_survey"]["model_calls"], 6)
+        self.assertEqual(report["model_rounds"], 7)
+        self.assertEqual(report["lifecycle_survey"]["phases"]["kv_transfer"]["status"], "rejected")
+        self.assertEqual(sum(row["status"] == "reviewed" for row in report["coverage"]), 5)
+        self.assertEqual(report["review_status"], "partial")
 
     def test_last_report_has_one_correction_using_existing_reads(self):
         read = self.repo.read_file("worker.py", center=1)

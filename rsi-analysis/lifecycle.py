@@ -42,7 +42,7 @@ def items(value, name, minimum=0, maximum=8):
 def lifecycle_plan(sources, scenario, stages, focus, *, previous=None):
     by_phase = {s["phase"]: s for s in previous["stages"]} if previous else {}
     phases = set()
-    for stage in items(stages, "stages", minimum=1, maximum=6):
+    for stage in items(stages, "stages", minimum=0 if previous else 1, maximum=6):
         identifier = text_field(stage["id"], "stage id")
         if not re.fullmatch(r"S[1-9][0-9]?", identifier):
             raise ValueError("Use stage IDs such as S1 or S2")
