@@ -72,6 +72,35 @@ class InvestigationTests(unittest.TestCase):
             analyze(self.repo, model, 2, community=Community(enabled=False))
         self.assertEqual(model.calls, 4)
 
+    def test_offline_focus_offers_patterns_and_checks_method_attribution(self):
+        read = self.repo.read_file("worker.py", center=1)
+        evidence = [{"read_id": read["read_id"], "start": 1, "end": 1}]
+        stage = dict(id="S4", phase="kv_transfer", kind="handoff", status="mapped", name="load",
+                     input="blocks", output="ready", condition="enabled", checks=["Which blocks completed?"], evidence=evidence)
+        responses = []
+        def script():
+            yield action("submit_plan", scenario="fixture", stages=[stage], focus=["S4"])
+            guidance = responses[-1]["focus_guidance"]
+            self.assertIn("kv_load_partial_failure", [p["id"] for p in guidance["community_patterns"]])
+            self.assertEqual(responses[-1]["phase_status"]["decode"], "unresolved")
+            check = dict(method_id="producer_consumer", question="ready?", observation="status read",
+                         countercheck="checked IDs", outcome="risk_refuted", pattern_ids=["resume_epoch_metadata"])
+            review = dict(stage_id="S4", summary="fixture", evidence=evidence, methods=[check])
+            yield action("submit_report", stage_reviews=[review], findings=[], open_questions=[])
+            self.assertIn("unavailable for kv_transfer/producer_consumer", responses[-1]["tool_error"])
+            check["pattern_ids"] = ["kv_load_partial_failure"]
+            yield action("submit_report", stage_reviews=[review], findings=[], open_questions=[])
+        actions = script()
+        class Replay:
+            def respond(self, messages):
+                responses.append(json.loads(messages[-1]["content"]))
+                return next(actions)
+        report = analyze(self.repo, Replay(), 3, community=Community(enabled=False))
+        self.assertEqual(report["community_lookup"]["requests"], 0)
+        self.assertEqual(report["community_lookup"]["fixes_read"], [])
+        self.assertEqual([p["id"] for p in report["coverage"][3]["methods"][0]["community_references"]],
+                         ["kv_load_partial_failure"])
+
     def test_partial_plan_preserves_previous_phases(self):
         read = self.repo.read_file("worker.py", center=91)
         evidence = [{"read_id": read["read_id"], "start": 91, "end": 91}]

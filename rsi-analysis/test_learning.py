@@ -128,6 +128,16 @@ class LearningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "technical keywords"):
             self.community.search("kv_transfer", "repo:other/project release")
 
+    def test_public_query_mode_only_sends_predefined_search_terms(self):
+        self.community.public_queries = True
+        with patch.object(self.community, "get", return_value={"total_count": 0}) as get:
+            result = self.community.search("kv_transfer", "private_source_identifier")
+        query = get.call_args.args[1]["q"]
+        self.assertNotIn("private_source_identifier", query)
+        self.assertIn("KV load failure", query)
+        self.assertFalse(result["fixes"])
+        self.assertEqual(self.community.searches[0]["status"], "returned")
+
     def test_analysis_can_learn_then_apply_and_reuse_a_method(self):
         source = self.root / "source"
         source.mkdir()
@@ -168,12 +178,14 @@ class LearningTests(unittest.TestCase):
                     "methods": [{"method_id": "ownership", "question": "何时回收", "observation": "fixture",
                                  "countercheck": "fixture", "outcome": "risk_refuted"}],
                 } for stage in model.stages]
+                reviews[3]["methods"][0]["refinement_ids"] = ["retain_pending_write"]
                 return json.dumps({"tool": "submit_report", "args": {"stage_reviews": reviews, "findings": [], "open_questions": []}})
 
         with open_repository(source, kind="directory") as repo:
             report = analyze(repo, Model(), 5, community=self.community, library=library)
         self.assertEqual(report["review_status"], "complete")
         self.assertEqual(report["community_lookup"]["requests"], 3)
+        self.assertEqual(report["coverage"][3]["methods"][0]["community_references"][0]["id"], "retain_pending_write")
         self.assertEqual(report["method_updates"][0]["refinement_id"], "retain_pending_write")
         restarted = MethodLibrary(Path(__file__).with_name("methods.json"), self.library.store)
         self.assertEqual(restarted.get("kv_transfer")["methods"][1]["refinements"][0]["id"], "retain_pending_write")

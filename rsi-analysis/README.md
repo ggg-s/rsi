@@ -67,11 +67,11 @@ python3 rsi-analysis/main.py /path/to/vllm-ascend \
 1. **准备线索。** 程序固定源码版本，收集可能的入口、配置、调度、执行、数据传输和输出文件。程序也按五种方法抽样返回代码行，例如有效长度、释放、失败状态和跨 Rank 通信的位置。模型结合配置和调用者判断能否到达这些位置。
 2. **先提交一条可达路径。** 找到有源码依据的交接点后，就可提交一个环节和一个可证伪的问题。后续按环节增补或修订计划，最终报告固定列出六个环节，尚未涉及的阶段标为 `unresolved`。每个已定位的环节记录具体调用、输入、输出、启用条件、源码依据和检查问题。环节标识依次为 `ingress`、`scheduling`、`prefill`、`kv_transfer`、`decode`、`response_cleanup`。实际执行中的缓存命中、重复 Decode、阶段交叠和流式返回由模型按源码判断。取消、超时、失败和重试贯穿各环节。
 3. **选择路径和方法。** 模型可以从任意风险入口深入，向上追生产者、向下追消费者，也可以调整关注顺序。若怀疑 KV 部分加载失败，可以先查 Connector，再反查调度器何时放行，并顺查 Decode 是否使用无效 Block。若场景关闭远端传输，以源码证据将 KV 传输标为 `not_applicable`。缺上游源码的环节标为 `external` 或 `unresolved`。
-4. **执行并改进稳定性排查方法。** `methods.json` 提供五种基础方法。模型按当前环节读取已学细化，将方法转化为当前代码的问题。发现知识缺口时，按需查询社区修复、读补丁并提炼方法，再回到当前分支检查。跨环节追踪保持请求或资源身份一致。基础方法参考本地 `AI-Infra-Auto-Driven-SKILLS` 的审查流程、生产者与消费者契约、事故案例和功能组合检查。历史 `patterns.json` 保留为可选来源记录。
+4. **执行并改进稳定性排查方法。** `methods.json` 提供五种基础方法。模型按当前环节读取已学细化，将方法转化为当前代码的问题。发现知识缺口时，按需查询社区修复、读补丁并提炼方法，再回到当前分支检查。跨环节追踪保持请求或资源身份一致。基础方法参考本地 `AI-Infra-Auto-Driven-SKILLS` 的审查流程、生产者与消费者契约、事故案例和功能组合检查。历史 `patterns.json` 按环节和方法提供适用条件、读码步骤、反证和来源 PR。
 5. **定位并给出方案。** 每项 finding 记录从触发点到影响的事件链、已检查的保护条件，以及修复建议 `repair`。其中 `site` 引用读过的源码行，`anchor` 摘录建议改动处的现有语句，程序核对引文是否位于该行范围，`change` 说明修改，`rationale` 解释如何恢复不变量，`preserve` 说明需要保留的行为。旧版本引用可放入 `baseline_evidence`。当前故障链与修复位置须由目标版本或配套上游源码支撑。报告中的 `validation` 供后续硬件验证使用。
 6. **说明覆盖范围。** 报告写明生命周期 `lifecycle` 和各阶段 `coverage`。`reviewed` 表示已有详细检查及源码引用，记录所用方法、问题、观察、反证及结果。`mapped_only` 表示仅定位了阶段，`external`、`unresolved`、`not_applicable` 分别记录外部实现、尚未定位、当前场景不适用。`review_status=partial` 表示仍有未检查或未解决的环节。`complete` 表示六环节的源码检查已交代清楚，故障假设仍为 `runtime_unverified`。
 
-方法可在六个环节中复用，由模型根据线索选择。
+模型先看六个环节各自交付什么、由谁消费。计划被接受后，控制器返回六阶段的定位状态，以及首要环节适用的社区模式。模型可沿同一请求、Block 或 Token 的实际交接路径深挖，再回看覆盖缺口。下表中的方法可跨环节复用。
 
 | 方法 | 请求生命周期中的检查示例 |
 | --- | --- |
@@ -90,6 +90,8 @@ python3 rsi-analysis/main.py /path/to/vllm-ascend \
 ## 按环节学习社区经验
 
 社区查询默认启用。模型根据当前环节和具体风险决定是否查询。默认范围是 vLLM、vLLM-Ascend、SGLang 的已合并 PR，可重复传入 `--community-repo owner/repository` 改成需要的仓库集合。每次分析默认最多 12 个 GitHub HTTP 请求，通过 `--community-budget` 调整。一次搜索用一个请求，读取一个 PR 的元数据和一页变更文件用两个请求。GitHub 公共数据可匿名读取，配置 `RSI_GITHUB_TOKEN` 或 `GITHUB_TOKEN` 可使用认证额度。 [GitHub 搜索接口](https://docs.github.com/en/rest/search/search) · [PR 文件接口](https://docs.github.com/en/rest/pulls/pulls)
+
+离线时也可使用已有的社区经验。`community_lookup.local_patterns_offered` 记录控制器向模型提供过哪些模式。模型在阶段方法记录中引用实际用过的 `pattern_ids` 或 `refinement_ids`，校验通过的来源保存在 `coverage[].methods[].community_references`。在线搜索的环节和结果数在 `community_lookup.searches`，本轮读取的修复另见 `fixes_read`。对交付代码可加 `--community-public-queries`，此时发往 GitHub 搜索端点的关键词只取自预设的公共环节词表。
 
 模型使用以下工具完成学习。
 

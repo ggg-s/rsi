@@ -11,6 +11,21 @@ LIFECYCLE_PHASES = {
     "response_cleanup": "响应与清理",
 }
 
+# Reading prompts for a handoff. The model chooses the route and can use any method.
+PHASE_GUIDES = {
+    "ingress": ("请求进入调度前，身份、长度和结束条件由谁转换或校验？", ["producer_consumer", "state_transitions"]),
+    "scheduling": ("准入、抢占和恢复分别把哪些块和状态交给执行方？", ["state_transitions", "ownership"]),
+    "prefill": ("真实写入的 KV、有效长度和完成信号如何交给下游？", ["producer_consumer", "event_ordering"]),
+    "kv_transfer": ("谁把传输成功或部分失败映射回同一请求的块，何时允许消费？", ["participant_consistency", "producer_consumer", "event_ordering"]),
+    "decode": ("首个或后续解码步实际读哪一代 KV、哪个有效位置？", ["producer_consumer", "ownership"]),
+    "response_cleanup": ("最后输出、取消、迟到回调分别由谁收尾，何时允许资源复用？", ["state_transitions", "ownership", "event_ordering"]),
+}
+
+
+def phase_guide(phase):
+    question, methods = PHASE_GUIDES[phase]
+    return {"handoff_question": question, "suggested_method_ids": methods}
+
 
 def text_field(value, name):
     if not isinstance(value, str) or not value.strip() or len(value) > 4000:
@@ -81,8 +96,9 @@ def report_plan(plan):
     return {**plan, "stages": [phases[p] for p in LIFECYCLE_PHASES]}
 
 
-def stage_coverage(sources, lifecycle, stage_reviews, methods):
-    method_ids = {method["id"] for method in methods}
+def stage_coverage(sources, lifecycle, stage_reviews, methods, patterns=()):
+    by_method = {method["id"]: method for method in methods}
+    by_pattern = {pattern["id"]: pattern for pattern in patterns}
     coverage = {}
     for stage in lifecycle["stages"]:
         status = "mapped_only" if stage["status"] == "mapped" else stage["status"]
@@ -99,7 +115,7 @@ def stage_coverage(sources, lifecycle, stage_reviews, methods):
         used = set()
         for application in items(review["methods"], "review methods", minimum=1, maximum=len(methods)):
             method_id = text_field(application["method_id"], "method ID")
-            if method_id not in method_ids or method_id in used:
+            if method_id not in by_method or method_id in used:
                 raise ValueError("Use distinct IDs from the provided analysis methods")
             used.add(method_id)
             outcome = application["outcome"]
@@ -111,6 +127,21 @@ def stage_coverage(sources, lifecycle, stage_reviews, methods):
             })
             if outcome == "unresolved" and "next_read" in application:
                 applications[-1]["next_read"] = text_field(application["next_read"], "next decisive read")
+            phase = coverage[stage_id]["phase"]
+            references = []
+            for identifier in items(application.get("pattern_ids", []), "community pattern IDs"):
+                pattern = by_pattern.get(text_field(identifier, "pattern ID"))
+                if not pattern or phase not in pattern["phases"] or method_id not in pattern["method_ids"]:
+                    raise ValueError(f"Pattern {identifier} is unavailable for {phase}/{method_id}")
+                references.append({"kind": "pattern", "id": identifier, "sources": pattern["sources"]})
+            refinements = {r["id"]: r for r in by_method[method_id].get("refinements", []) if phase in r["phases"]}
+            for identifier in items(application.get("refinement_ids", []), "learned refinement IDs"):
+                refinement = refinements.get(text_field(identifier, "refinement ID"))
+                if not refinement:
+                    raise ValueError(f"Refinement {identifier} is unavailable for {phase}/{method_id}")
+                references.append({"kind": "refinement", "id": identifier, "sources": refinement["sources"]})
+            if references:
+                applications[-1]["community_references"] = references
         coverage[stage_id] = {
             "stage_id": stage_id, "phase": coverage[stage_id]["phase"], "status": "reviewed",
             "summary": text_field(review["summary"], "review summary"),

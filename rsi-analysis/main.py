@@ -15,7 +15,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
-from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, report_plan, stage_coverage, text_field
+from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from method_library import MethodLibrary
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
 from repository import Comparison, Sources, open_repository
@@ -66,7 +66,7 @@ class ChatModel:
 
 
 def finish(sources, lifecycle, patterns, methods, findings, open_questions, stage_reviews):
-    coverage = stage_coverage(sources, lifecycle, stage_reviews, methods)
+    coverage = stage_coverage(sources, lifecycle, stage_reviews, methods, patterns)
     by_pattern = {pattern["id"]: pattern for pattern in patterns}
     report = []
     for finding in items(findings, "findings", maximum=5):
@@ -195,6 +195,17 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
     methods = library.methods()
     community = community or Community()
     method_updates = []
+    offered_patterns = {}
+
+    def phase_context(phase):
+        if phase not in LIFECYCLE_PHASES:
+            raise ValueError("Use a phase from lifecycle_phases")
+        relevant = [p for p in patterns if phase in p["phases"]]
+        offered_patterns[phase] = [p["id"] for p in relevant]
+        return {**phase_guide(phase), "community_patterns": relevant}
+
+    def get_methods(phase):
+        return {**library.get(phase), **phase_context(phase)}
 
     def update_method(**arguments):
         result = library.update(community, **arguments)
@@ -209,7 +220,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
     extra_tools = {
         "search_community_fixes": community.search,
         "read_community_fix": community.read_fix,
-        "get_analysis_methods": library.get,
+        "get_analysis_methods": get_methods,
         "update_analysis_method": update_method,
     }
     method_summaries = copy.deepcopy(methods)
@@ -249,8 +260,10 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             "candidate_paths": candidates,
             "initial_reads": [numbered_read(read) for read in initial_reads(repo, candidates, leads, changed_set)],
             "lifecycle_phases": LIFECYCLE_PHASES,
+            "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
             "analysis_methods": method_summaries,
-            "community_lookup": {"enabled": community.enabled, "repositories": community.repositories, "request_budget": community.budget},
+            "community_lookup": {"enabled": community.enabled, "repositories": community.repositories,
+                                 "request_budget": community.budget, "public_queries": community.public_queries},
         })},
     ]
     turn = protocol_errors = protocol_retries = tool_errors = 0
@@ -316,6 +329,8 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 report["community_lookup"] = {
                     "enabled": community.enabled, "requests": community.requests,
                     "fixes_read": [fix["url"] for fix in community.fixes.values()],
+                    "local_patterns_offered": offered_patterns,
+                    "searches": community.searches,
                 }
                 report["analysis_mode"] = comparison.mode if comparison else "snapshot"
                 if comparison:
@@ -329,6 +344,11 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 if first_plan_round is None:
                     first_plan_round = turn
                 result = {"plan_accepted": True, "focus": lifecycle["focus"]}
+                mapped = {s["phase"]: s["status"] for s in lifecycle["stages"]}
+                result["phase_status"] = {p: mapped.get(p, "unresolved") for p in LIFECYCLE_PHASES}
+                if lifecycle["focus"]:
+                    phase = next(s["phase"] for s in lifecycle["stages"] if s["id"] == lifecycle["focus"][0])
+                    result["focus_guidance"] = {"phase": phase, **phase_context(phase)}
             else:
                 calls = items(parsed.get("calls", [parsed]), "calls", minimum=1, maximum=6)
                 result = {"results": [run_tool(call, sources, extra_tools) for call in calls]}
@@ -385,6 +405,7 @@ def main():
     parser.add_argument("--community", choices=("online", "off"), default="online", help="On-demand community fix lookup (default: online)")
     parser.add_argument("--community-repo", action="append", help="Searchable GitHub owner/repository (repeatable)")
     parser.add_argument("--community-budget", type=int, default=12, help="GitHub HTTP request budget per analysis (default: 12)")
+    parser.add_argument("--community-public-queries", action="store_true", help="Search GitHub with predefined public terms for each phase")
     parser.add_argument("--methods-store", type=Path, default=Path(__file__).with_name("learned_methods.json"), help="Local learned-method refinement store")
     parser.add_argument("--provider", default="chat", choices=("chat", "codex"), help="Model backend (default: chat)")
     parser.add_argument("--model-url", help="Full chat completions URL (or RSI_MODEL_URL)")
@@ -421,7 +442,8 @@ def run_analysis(args, repo, upstream):
         model = ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"), timeout=args.model_timeout or 90, json_mode=args.json_mode)
     scenario = text_field(args.scenario, "scenario") if args.scenario is not None else None
     library = MethodLibrary(Path(__file__).with_name("methods.json"), args.methods_store)
-    community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget, args.community == "online")
+    community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget,
+                          args.community == "online", public_queries=args.community_public_queries)
     report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, base=args.base,
                      previous_release=args.previous_release, community=community, library=library)
     report["model_provider"] = args.provider

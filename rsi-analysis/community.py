@@ -10,6 +10,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from lifecycle import LIFECYCLE_PHASES, items, text_field
 
 DEFAULT_REPOSITORIES = ["vllm-project/vllm", "vllm-project/vllm-ascend", "sgl-project/sglang"]
+PUBLIC_QUERIES = {
+    "ingress": "request parsing", "scheduling": "scheduler preemption", "prefill": "prefill cache",
+    "kv_transfer": "KV load failure", "decode": "decode padding", "response_cleanup": "abort cleanup",
+}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -18,13 +22,15 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Community:
-    def __init__(self, repositories=None, budget=12, enabled=True):
+    def __init__(self, repositories=None, budget=12, enabled=True, public_queries=False):
         self.repositories = repositories or DEFAULT_REPOSITORIES
         for repository in self.repositories:
             if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
                 raise ValueError("Community repositories must use owner/repository names")
         self.budget = budget
         self.enabled = enabled
+        self.public_queries = public_queries
+        self.searches = []
         self.requests = 0
         self.fixes = {}
         self.opener = build_opener(NoRedirect())
@@ -59,17 +65,20 @@ class Community:
             raise ValueError("Choose a repository from community_repositories")
         return value
 
-    def search(self, phase, query, repository=None):
+    def search(self, phase, query=None, repository=None):
         if phase not in LIFECYCLE_PHASES:
             raise ValueError("Use a phase from lifecycle_phases")
-        query = text_field(query, "community query")
+        query = PUBLIC_QUERIES[phase] if self.public_queries or query is None else text_field(query, "community query")
         if len(query) > 160 or re.search(r"[\r\n:]", query):
             raise ValueError("Use up to 160 characters of technical keywords without GitHub qualifiers")
         repositories = [self.repository(repository)] if repository else self.repositories
         terms = " ".join(f"repo:{name}" for name in repositories)
+        search = {"phase": phase, "repositories": repositories, "status": "unavailable"}
+        self.searches.append(search)
         result = self.get("/search/issues", {
             "q": f"{query} {terms} is:pr is:merged", "per_page": 5,
         })
+        search.update(status="returned", total=result.get("total_count", 0))
         return {
             "phase": phase, "incomplete": result.get("incomplete_results", False),
             "total": result.get("total_count", 0),
