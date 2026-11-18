@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from community import Community
 from lifecycle import LIFECYCLE_PHASES, lifecycle_plan, report_plan
-from lifecycle_survey import source_windows
+from lifecycle_survey import source_windows, survey_lifecycle
 from main import ChatModel, analyze, finish_last_submission, main, run_tool
 from repository import Sources, discover_vllm_sources, open_repository
 
@@ -108,6 +108,165 @@ class InvestigationTests(unittest.TestCase):
                 self.assertIn("SchedulerOutput(request=request)", excerpt)
                 self.assertNotIn("fake=True", excerpt)
                 self.assertNotIn("comment=True", excerpt)
+
+    def test_survey_follows_missing_handoffs_across_repositories_with_a_shared_budget(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            (root / "connector.py").write_text(
+                "class Connector:\n    def __init__(self):\n        self.pending = {}\n"
+                + "\n" * 40
+                + "def select(config):\n    if config.remote:\n        return RemoteConnector()\n"
+            )
+            (root / "engine").mkdir()
+            (root / "engine" / "scheduler.py").write_text(
+                "class Scheduler:\n    def schedule(self, request):\n"
+                + "        request.advance()\n" * 40
+                + "        if request.ready:\n            worker.submit(request.blocks)\n"
+            )
+            methods = json.loads(Path(__file__).with_name("methods.json").read_text())
+            seen = []
+            outer = self
+
+            class Replay:
+                def respond(self, messages):
+                    payload = json.loads(messages[-1]["content"])
+                    if "phase_guides" in payload:
+                        return json.dumps({"phase_reads": {phase: [
+                            {"repo": "target", "path": "connector.py", "symbol": "Connector.__init__"}
+                        ] for phase in LIFECYCLE_PHASES}})
+                    phase = payload["phase"]
+                    seen.append(phase)
+                    result = dict(status="mapped", name="候选交接", input="请求块", output="执行方",
+                                  condition="部署配置尚未提供", check="是否放行同一请求的有效块？",
+                                  method_id=payload["suggested_method_ids"][0], observation="入口未证明当前分支启用",
+                                  countercheck="检查注册和调用方", outcome="unresolved", evidence=[1])
+                    if "previous_assessment" not in payload:
+                        outer.assertTrue(payload["can_request_reads"])
+                        if phase == "scheduling":
+                            return json.dumps(dict(status="needs_evidence", reason="缺少实际调度交接", next_reads=[
+                                {"repo": "missing", "path": "bad.py"},
+                                {"repo": "upstream", "symbol": "Scheduler.schedule", "query": "worker.submit("},
+                                {"repo": "target", "query": "return RemoteConnector()"},
+                            ]))
+                        if phase in ("kv_transfer", "response_cleanup"):
+                            result.update(next_read_reason="确认具体启用条件", next_reads=[
+                                {"repo": "target", "query": "return RemoteConnector()"},
+                            ])
+                    else:
+                        outer.assertEqual(seen[:6], list(LIFECYCLE_PHASES))
+                        outer.assertFalse(payload["can_request_reads"])
+                        windows = payload["windows"]
+                        outer.assertEqual([row["number"] for row in windows], list(range(1, len(windows) + 1)))
+                        if phase == "scheduling":
+                            outer.assertEqual(len(payload["read_errors"]), 1)
+                            outer.assertIn("worker.submit(request.blocks)", "\n".join(windows[1]["lines"]))
+                            outer.assertNotEqual(windows[1]["anchor"]["kind"], "function_entry")
+                            result.update(evidence=[2, 3], observation="ready 守卫后交接请求块，remote 配置选择远端实现")
+                        else:
+                            result.update(evidence=[2], observation="注册选择 RemoteConnector，构造函数不是这条路径的实现")
+                    return json.dumps(result)
+
+            with open_repository(root, kind="directory") as target, \
+                    open_repository(root / "engine", name="upstream", kind="directory") as upstream:
+                plan, reviews, progress, reads, calls = survey_lifecycle(
+                    Sources(target, upstream), Replay(), methods, [],
+                    {"target": {"label": "plugin", "lifecycle_hints": {}},
+                     "upstream": {"label": "engine", "lifecycle_hints": {}}}, max_calls=9,
+                )
+                self.assertEqual(calls, 9)
+                self.assertEqual(seen, [*LIFECYCLE_PHASES, "scheduling", "kv_transfer"])
+                self.assertEqual(progress["scheduling"]["followup"]["status"], "assessed")
+                self.assertEqual(progress["response_cleanup"]["followup"]["status"], "deferred_budget")
+                self.assertEqual({row["repo"] for row in progress["scheduling"]["check"]["evidence"]},
+                                 {"target", "upstream"})
+                self.assertEqual(reviews["S2"]["evidence"][0]["read_id"], reads[6]["read_id"])
+                self.assertIn("远端实现", reviews["S2"]["summary"])
+                self.assertEqual(len(plan["stages"]), 6)
+
+    def test_survey_followup_preserves_valid_reviews_but_accepts_explicit_retractions(self):
+        methods = json.loads(Path(__file__).with_name("methods.json").read_text())
+        for mode in ("invalid_citation", "retracted", "duplicate", "read_error", "budget"):
+            with self.subTest(mode=mode):
+                attempts = []
+                class Replay:
+                    def respond(self, messages):
+                        payload = json.loads(messages[-1]["content"])
+                        if "phase_guides" in payload:
+                            return json.dumps({"phase_reads": {"kv_transfer": [
+                                {"repo": "target", "path": "worker.py", "query": "async def callback():"},
+                            ]}})
+                        attempts.append(payload)
+                        if "previous_assessment" in payload:
+                            if mode == "retracted":
+                                return json.dumps({"status": "unresolved", "reason": "调用属于另一条路径"})
+                            return json.dumps({"status": "mapped", "evidence": [99]})
+                        request = {"repo": "target", "path": "worker.py", "center": 1}
+                        if mode == "duplicate":
+                            request = {"repo": "target", "path": "worker.py", "query": "async def callback():"}
+                        if mode == "read_error":
+                            request = {"repo": "unknown", "symbol": "missing"}
+                        return json.dumps(dict(status="mapped", name="候选", input="请求", output="回调",
+                                               condition="待确认", check="由谁调用？", method_id="ownership",
+                                               observation="读到实现", countercheck="检查真实调用方", outcome="unresolved",
+                                               evidence=[1], next_reads=[request]))
+                plan, reviews, progress, reads, calls = survey_lifecycle(
+                    self.sources, Replay(), methods, [], {"target": {"label": "fixture", "lifecycle_hints": {}}},
+                    max_calls=7 if mode == "budget" else 8,
+                )
+                row = progress["kv_transfer"]
+                expected = dict(invalid_citation="rejected", retracted="assessed", duplicate="no_new_evidence",
+                                read_error="no_new_evidence", budget="deferred_budget")
+                if mode == "budget":
+                    self.assertFalse(attempts[0]["can_request_reads"])
+                    # A model ignoring can_request_reads must not trigger an unsolicited follow-up.
+                    self.assertEqual(row["followup"]["status"], "deferred_budget")
+                else:
+                    self.assertEqual(row["followup"]["status"], expected[mode])
+                if mode == "retracted":
+                    self.assertIsNone(plan)
+                    self.assertEqual(reviews, {})
+                    self.assertNotIn("check", row)
+                else:
+                    self.assertEqual(row["status"], "reviewed")
+                    self.assertIn("S4", reviews)
+                self.assertEqual(len(attempts), 2 if mode in ("invalid_citation", "retracted") else 1)
+
+    def test_survey_followups_leave_four_main_rounds_before_optional_community_work(self):
+        outer = self
+        for limit in (12, 16):
+            with self.subTest(max_turns=limit):
+                followed = []
+                class Replay:
+                    def respond(self, messages):
+                        payload = json.loads(messages[-1]["content"])
+                        if "phase_guides" in payload:
+                            return json.dumps({"phase_reads": {phase: [
+                                {"repo": "target", "path": "worker.py", "query": "async def callback():"},
+                            ] for phase in LIFECYCLE_PHASES}})
+                        if "phase" in payload:
+                            request = {"repo": "target", "path": "worker.py", "center": 1}
+                            phase = payload["phase"]
+                            if "previous_assessment" in payload:
+                                followed.append(phase)
+                            elif phase == "scheduling":
+                                return json.dumps(dict(status="needs_evidence", reason="缺少调用方", next_reads=[request]))
+                            return json.dumps(dict(status="mapped", name="候选路径", input="请求", output="回调",
+                                                   condition="待确认", check="调用顺序是否有保护？", method_id="ownership",
+                                                   observation="读到调用或入口", countercheck="还需查调用条件",
+                                                   outcome="unresolved", evidence=[2 if "previous_assessment" in payload else 1],
+                                                   next_reads=[] if "previous_assessment" in payload else [request]))
+                        outer.assertEqual(payload["rounds_remaining"], 4)
+                        return action("submit_report", findings=[], open_questions=[])
+                community = Community(enabled=True)
+                with patch.object(community, "search", side_effect=AssertionError("No fixed community budget")):
+                    report = analyze(self.repo, Replay(), limit, community=community)
+                self.assertEqual(followed[0], "scheduling")
+                self.assertEqual(len(followed), limit - 11)
+                self.assertEqual(report["lifecycle_survey"]["model_calls"], limit - 4)
+                self.assertEqual(report["model_rounds"], limit - 3)
+                self.assertEqual(report["analysis_stats"]["first_plan_round"], 2)
+                self.assertNotIn("community_followup", report)
+                self.assertEqual(report["coverage"][1]["status"], "reviewed")
 
     def test_checkpoints_survive_invalid_final_replacement_and_expire_on_scenario_change(self):
         read = self.repo.read_file("worker.py", center=1)

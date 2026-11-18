@@ -314,7 +314,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
     survey_progress, survey_reads, survey_calls = {}, [], 0
     if scenario is None and comparison is None and max_turns >= 12:
         lifecycle, saved_reviews, survey_progress, survey_reads, survey_calls = survey_lifecycle(
-            sources, model, methods, patterns, snapshots,
+            sources, model, methods, patterns, snapshots, max_calls=min(13, max_turns - 4),
         )
     survey_status = {
         phase: {key: value for key, value in row.items() if key not in ("path", "check")}
@@ -357,7 +357,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
     ]
     turn = survey_calls + community_calls
     protocol_errors = protocol_retries = tool_errors = 0
-    first_plan_round = next((row["round"] for row in survey_progress.values() if "round" in row), None)
+    first_plan_round = min((row["round"] for row in survey_progress.values() if "round" in row), default=None)
     followup_requested = False
     report_only = False
 
