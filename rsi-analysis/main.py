@@ -18,7 +18,7 @@ from community import Community, DEFAULT_REPOSITORIES
 from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from method_library import MethodLibrary
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
-from repository import Comparison, Sources, open_repository
+from repository import Comparison, Sources, discover_vllm_sources, open_repository
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -141,6 +141,16 @@ def finish(sources, lifecycle, patterns, methods, findings, open_questions, stag
     if not repos["target"].reads:
         raise ValueError("Read target source code before submitting a report")
     inspected = {name: sorted({read["path"] for read in repo.reads.values()}) for name, repo in repos.items()}
+    source_coverage = {}
+    for name in ("target", "upstream"):
+        if name in repos:
+            source_coverage[name] = {
+                "files_read": len(inspected[name]),
+                "reviewed_phases": [
+                    row["phase"] for row in coverage.values()
+                    if row["status"] == "reviewed" and any(evidence["repo"] == name for evidence in row["evidence"])
+                ],
+            }
     return {
         "commit": repos["target"].commit,
         "scope": "request_and_data_lifecycle",
@@ -148,9 +158,10 @@ def finish(sources, lifecycle, patterns, methods, findings, open_questions, stag
         "source_inputs": {name: repo.source_info for name, repo in repos.items()},
         "inspected_paths": inspected["target"],
         "inspected_sources": inspected,
+        "source_coverage": source_coverage,
         "lifecycle": lifecycle,
         "coverage": list(coverage.values()),
-        "review_status": "complete" if all(
+        "review_status": "complete" if all(source["reviewed_phases"] for source in source_coverage.values()) and all(
             row["status"] in ("reviewed", "not_applicable") and all(
                 method["outcome"] != "unresolved" for method in row.get("methods", [])
             ) for row in coverage.values()
@@ -289,6 +300,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         {"role": "system", "content": prompt},
         {"role": "user", "content": json.dumps({
             "scenario": scenario,
+            "scope": "joint_runtime" if upstream else "target_snapshot",
             "snapshots": {
                 name: {
                     "label": Path(snapshot.source_info["path"]).name,
@@ -359,6 +371,16 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                 else:
                     reviews = merge_stage_reviews(saved_reviews, incoming)
                     report = finish(sources, plan, patterns, methods, stage_reviews=reviews, **args)
+                if upstream and not followup_requested and max_turns - turn >= 2:
+                    repositories_without_review = [name for name, row in report["source_coverage"].items()
+                                                   if not row["reviewed_phases"]]
+                    if repositories_without_review:
+                        followup_requested = True
+                        messages.append({"role": "user", "content": json.dumps({
+                            "source_gap": repositories_without_review, "turns_remaining": max_turns - turn,
+                            "instruction": "Before reporting, inspect a relevant runtime boundary in the named source and cite it in a stage review. If you cannot resolve the boundary, record the gap.",
+                        })})
+                        continue
                 if not report["findings"] and not followup_requested and max_turns - turn >= 2:
                     next_read = next_focused_read(report)
                     if next_read:
@@ -369,6 +391,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                         })})
                         continue
                 report["candidate_paths"] = candidates
+                report["scenario_supplied"] = scenario is not None
                 report["model_rounds"] = turn + protocol_retries + int(report_only)
                 report["analysis_stats"] = {
                     "analysis_rounds": turn, "protocol_errors": protocol_errors,
@@ -437,7 +460,16 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             primary = next(stage for stage in lifecycle["stages"] if stage["id"] == lifecycle["focus"][0])
             result["focused_check"] = primary["checks"][0]
             if max_turns - turn <= 4:
-                result["next_step"] = "Use the remaining reads on the caller, consumer or guard that can settle this check. Reserve the last action for the report."
+                result["next_step"] = "Balance a decisive read for the focused check with unexamined lifecycle boundaries. Reserve the last action for the report."
+        if upstream and 2 <= turn < max_turns and not upstream.reads:
+            result["source_gap"] = (
+                "No upstream source has been read. In your next inspection batch, use repo=upstream to read an actual "
+                "caller, base implementation, request entry or decode path. Use snapshots.upstream.lifecycle_hints "
+                "or find_definitions with repo=both and read_matches=1."
+            )
+        if lifecycle and turn < max_turns:
+            mapped_phases = {s["phase"] for s in lifecycle["stages"] if s["status"] in ("mapped", "not_applicable")}
+            result["unmapped_phases"] = [phase for phase in LIFECYCLE_PHASES if phase not in mapped_phases]
         result["community_requests_remaining"] = max(0, community.budget - community.requests)
         messages.append({"role": "user", "content": json.dumps(result)})
     raise ValueError(f"No valid report within {max_turns} analysis rounds ({protocol_errors} protocol errors, {tool_errors} inspection errors).")
@@ -455,6 +487,14 @@ def run_tool(call, sources, extra_tools=None):
             raise ValueError("Unknown inspection tool")
         args = dict(args)
         repo_name = args.pop("repo", "target")
+        if repo_name == "both":
+            if "upstream" not in sources.repositories or name == "read_file":
+                raise ValueError("Use repo=both for searches when a paired upstream is available; read files by repository")
+            results = {
+                repo: run_tool({"tool": name, "args": {**args, "repo": repo}}, sources)
+                for repo in ("target", "upstream")
+            }
+            return {"tool": name, "repo": "both", "result": results}
         if repo_name not in sources.repositories:
             raise ValueError("Requested repository is unavailable")
         repo = sources.repositories[repo_name]
@@ -478,7 +518,7 @@ def run_tool(call, sources, extra_tools=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repository", help="Path to a local Git repository or extracted source directory")
+    parser.add_argument("repository", help="Local Git repository, extracted source tree, or bundle with vLLM and vLLM-Ascend")
     parser.add_argument("--ref", help="Git commit, branch, or tag (Git default: HEAD; omit for source exports)")
     parser.add_argument("--source-kind", choices=("auto", "directory"), default="auto", help="Force directory mode for an export inside another Git repository")
     comparison = parser.add_mutually_exclusive_group()
@@ -506,12 +546,22 @@ def main():
         parser.error("--community-budget must be non-negative")
     if args.model_timeout is not None and args.model_timeout <= 0:
         parser.error("--model-timeout must be positive")
-    if args.upstream_ref and not args.upstream:
-        parser.error("--upstream-ref requires --upstream")
     try:
         with ExitStack() as stack:
-            repo = stack.enter_context(open_repository(args.repository, args.ref, kind=args.source_kind))
-            upstream = stack.enter_context(open_repository(args.upstream, args.upstream_ref, name="upstream")) if args.upstream else None
+            pair = discover_vllm_sources(args.repository) if not args.upstream else None
+            target_path, upstream_path = pair or (args.repository, args.upstream)
+            target_kind, upstream_kind = args.source_kind, "auto"
+            if pair:
+                if not (target_path / ".git").exists():
+                    target_kind = "directory"
+                if not (upstream_path / ".git").exists():
+                    upstream_kind = "directory"
+            if args.upstream_ref and not upstream_path:
+                parser.error("--upstream-ref requires an explicit or discovered upstream")
+            repo = stack.enter_context(open_repository(target_path, args.ref, kind=target_kind))
+            upstream = None
+            if upstream_path:
+                upstream = stack.enter_context(open_repository(upstream_path, args.upstream_ref, name="upstream", kind=upstream_kind))
             return run_analysis(args, repo, upstream)
     except (OSError, ValueError, subprocess.TimeoutExpired, shutil.Error) as error:
         print(f"rsi-analysis: {error}", file=sys.stderr)

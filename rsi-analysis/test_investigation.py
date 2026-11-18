@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from community import Community
 from lifecycle import lifecycle_plan, report_plan
-from main import ChatModel, analyze, finish_last_submission, run_tool
-from repository import Sources, open_repository
+from main import ChatModel, analyze, finish_last_submission, main, run_tool
+from repository import Sources, discover_vllm_sources, open_repository
 
 
 def action(name, **args):
@@ -148,6 +148,66 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(len(set(s["id"] for s in final["stages"])), 6)
         with self.assertRaisesRegex(ValueError, "unique"):
             lifecycle_plan(self.sources, "example", [dict(second, id="S1")], [], previous=plan)
+
+    def test_unspecified_scenario_checks_joint_source_coverage(self):
+        read = self.repo.read_file("worker.py", center=1)
+        evidence = [{"read_id": read["read_id"], "start": 1, "end": 1}]
+        stage = dict(id="S1", phase="scheduling", kind="handoff", status="mapped", name="scheduler",
+                     input="request", output="event", condition="enabled", checks=["queued?"], evidence=evidence)
+        review = dict(stage_id="S1", summary="fixture", evidence=evidence, methods=[
+            dict(method_id="ownership", question="held?", observation="found", countercheck="looked", outcome="risk_refuted")])
+        responses = []
+        def script():
+            self.assertIsNone(responses[-1]["scenario"])
+            self.assertEqual(responses[-1]["scope"], "joint_runtime")
+            yield action("submit_plan", scenario="model-generated scope", stages=[stage], focus=["S1"])
+            yield action("submit_report", stage_reviews=[review], findings=[], open_questions=[])
+            self.assertEqual(responses[-1]["source_gap"], ["upstream"])
+            yield action("read_file", repo="upstream", path="server.py", center=1)
+            read_id = responses[-1]["results"][0]["result"]["read_id"]
+            review["evidence"] = [*evidence, {"read_id": read_id, "start": 1, "end": 1}]
+            self.assertNotIn("source_gap", responses[-1])
+            self.assertIn("decode", responses[-1]["unmapped_phases"])
+            yield action("submit_report", stage_reviews=[review], findings=[], open_questions=[])
+        actions = script()
+        class Replay:
+            def respond(self, messages):
+                responses.append(json.loads(messages[-1]["content"]))
+                return next(actions)
+        with tempfile.TemporaryDirectory() as base:
+            (Path(base) / "server.py").write_text("callback()\n")
+            with open_repository(base, name="upstream", kind="directory") as upstream:
+                report = analyze(self.repo, Replay(), 4, upstream=upstream, community=Community(enabled=False))
+        self.assertFalse(report["scenario_supplied"])
+        self.assertEqual(report["source_coverage"]["upstream"], {"files_read": 1, "reviewed_phases": ["scheduling"]})
+        self.assertEqual(report["review_status"], "partial")
+
+    def test_cli_discovers_vllm_pair_from_a_single_bundle_argument(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            for checkout, package in (("engine", "vllm"), ("plugin", "vllm_ascend")):
+                package_dir = root / checkout / package
+                package_dir.mkdir(parents=True)
+                (package_dir / "__init__.py").write_text("def step():\n    pass\n")
+            with patch("sys.argv", ["rsi-analysis", base]), patch("main.run_analysis") as runner:
+                def inspect(args, target, upstream):
+                    self.assertIsNone(args.scenario)
+                    self.assertIsNone(args.upstream)
+                    self.assertEqual(Path(target.source_info["path"]), (root / "plugin").resolve())
+                    self.assertEqual(Path(upstream.source_info["path"]), (root / "engine").resolve())
+                    result = run_tool({"tool": "find_definitions", "args": {
+                        "repo": "both", "symbol": "step", "read_matches": 1,
+                    }}, Sources(target, upstream))["result"]
+                    self.assertEqual({name: entry["result"]["reads"][0]["read_id"].split(":")[0]
+                                      for name, entry in result.items()}, {"target": "target", "upstream": "upstream"})
+                    return 0
+                runner.side_effect = inspect
+                self.assertEqual(main(), 0)
+            another = root / "old-engine" / "vllm"
+            another.mkdir(parents=True)
+            (another / "__init__.py").touch()
+            with self.assertRaisesRegex(ValueError, "Multiple vLLM source trees"):
+                discover_vllm_sources(root)
 
     def test_last_report_has_one_correction_using_existing_reads(self):
         read = self.repo.read_file("worker.py", center=1)

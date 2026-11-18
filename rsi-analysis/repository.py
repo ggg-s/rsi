@@ -12,6 +12,33 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 
+def discover_vllm_sources(directory):
+    """Find the local engine and Ascend plugin in a source bundle or beside a plugin root."""
+    root = Path(directory).resolve()
+
+    def contains_package(path, package):
+        package_path = path / package
+        marker = package_path / "__init__.py"
+        return not path.is_symlink() and not package_path.is_symlink() and not marker.is_symlink() and marker.is_file()
+
+    if contains_package(root, "vllm_ascend"):
+        plugins = [root]
+        candidates = root.parent.iterdir()
+    elif contains_package(root, "vllm"):
+        return None
+    else:
+        candidates = list(root.iterdir()) if root.is_dir() else []
+        plugins = [path for path in candidates if contains_package(path, "vllm_ascend")]
+    if not plugins:
+        return None
+    engines = [path for path in candidates if contains_package(path, "vllm")]
+    if not engines:
+        return None
+    if len(plugins) != 1 or len(engines) != 1 or plugins[0] == engines[0]:
+        raise ValueError("Multiple vLLM source trees match; choose the plugin path and pass its matching engine with --upstream")
+    return plugins[0], engines[0]
+
+
 @contextmanager
 def open_repository(path, revision=None, name="target", kind="auto"):
     source = Path(path).resolve()
