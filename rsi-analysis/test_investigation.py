@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from community import Community
-from lifecycle import lifecycle_plan, report_plan
-from lifecycle_survey import ANCHORS, source_windows
+from lifecycle import LIFECYCLE_PHASES, lifecycle_plan, report_plan
+from lifecycle_survey import source_windows
 from main import ChatModel, analyze, finish_last_submission, main, run_tool
 from repository import Sources, discover_vllm_sources, open_repository
 
@@ -74,8 +74,7 @@ class InvestigationTests(unittest.TestCase):
     def test_survey_window_centers_on_handoff_in_selected_implementation(self):
         with tempfile.TemporaryDirectory() as base:
             root = Path(base)
-            path = root / "vllm/v1/core/sched/scheduler.py"
-            path.parent.mkdir(parents=True)
+            path = root / "runner.py"
             path.write_text(
                 "class TestScheduler:\n"
                 "    def schedule(self):\n"
@@ -89,9 +88,17 @@ class InvestigationTests(unittest.TestCase):
                 "            scheduler_output = SchedulerOutput(request=request)\n"
                 "            return scheduler_output\n"
             )
+            (root / "runtime.rs").write_text("fn start(request: Request) {\n    worker.submit(request);\n}\n")
             with open_repository(root, name="upstream", kind="directory") as upstream:
-                windows = source_windows(Sources(self.repo, upstream), "scheduling")
-                window, = windows
+                windows, errors = source_windows(Sources(self.repo, upstream), [
+                    {"repo": "unknown", "path": "runner.py"},
+                    {"repo": "upstream", "path": "runner.py", "symbol": "Scheduler.schedule",
+                     "query": "scheduler_output = SchedulerOutput("},
+                    {"repo": "upstream", "path": "runtime.rs", "query": "worker.submit(request);"},
+                ])
+                window, rust = windows
+                self.assertEqual(len(errors), 1)
+                self.assertEqual(rust["anchor"]["line"], 2)
                 self.assertEqual(window["anchor"]["symbol"], "Scheduler.schedule")
                 self.assertEqual(window["anchor"]["line"], 69)
                 self.assertLessEqual(len(window["lines"]), 28)
@@ -270,23 +277,33 @@ class InvestigationTests(unittest.TestCase):
     def test_blind_pair_reserves_each_phase_and_reuses_valid_survey_reviews(self):
         with tempfile.TemporaryDirectory() as base:
             root = Path(base)
-            for role, package in (("target", "vllm_ascend"), ("upstream", "vllm")):
-                marker = root / role / package / "__init__.py"
-                marker.parent.mkdir(parents=True)
-                marker.touch()
-            fixture_anchors = {entry[:3] for anchors in ANCHORS.values() for entry in anchors}
-            for role, path, symbol in sorted(fixture_anchors):
-                file = root / role / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                with file.open("a") as stream:
-                    owner, name = symbol.rsplit(".", 1)
-                    print(f"class {owner}:\n    def {name}(self):\n        return request", file=stream)
+            files = dict(zip(LIFECYCLE_PHASES, ("http_server.py", "scheduler.py", "prefill.py",
+                                               "transfer.py", "decode.py", "cleanup.py")))
+            for directory in ("sglang", "companion"):
+                (root / directory).mkdir()
+                for path in files.values():
+                    (root / directory / path).write_text("def handoff(request):\n    return forward(request)\n")
             seen = []
+
+            def navigation(payload):
+                available = payload["snapshots"]
+                self.assertEqual(available["target"]["label"], "sglang")
+                self.assertIn("decode.py", available["target"]["file_sample"])
+                return json.dumps({"phase_reads": {
+                    phase: [{"repo": "upstream" if "upstream" in available and phase == "ingress" else "target",
+                             "path": path, "symbol": "handoff", "query": "return forward(request)"}]
+                    for phase, path in files.items()
+                }})
+
             class Replay:
                 def respond(self, messages):
                     payload = json.loads(messages[-1]["content"])
+                    if "phase_guides" in payload:
+                        return navigation(payload)
                     if "phase" in payload:
                         seen.append(payload["phase"])
+                        self_outer.assertEqual(payload["windows"][0]["path"], files[payload["phase"]])
+                        self_outer.assertEqual(payload["windows"][0]["anchor"]["kind"], "statement")
                         if payload["phase"] == "kv_transfer":
                             return '{"status":"mapped","evidence":[99]}'
                         return json.dumps(dict(status="mapped", name="handoff", input="request", output="event",
@@ -294,16 +311,22 @@ class InvestigationTests(unittest.TestCase):
                                                method_id=payload["suggested_method_ids"][0], observation="read source",
                                                countercheck="inspect caller", evidence=[1]))
                     self_outer.assertIsNone(payload["scenario"])
-                    self_outer.assertEqual(payload["rounds_remaining"], 6)
+                    self_outer.assertEqual(payload["rounds_remaining"], 5)
                     return action("submit_report", findings=[], open_questions=[])
             self_outer = self
-            with open_repository(root / "target", kind="directory") as target:
-                with open_repository(root / "upstream", name="upstream", kind="directory") as upstream:
+            with open_repository(root / "sglang", kind="directory") as target:
+                single = analyze(target, Replay(), 12, community=Community(enabled=False))
+                self.assertEqual(seen, list(LIFECYCLE_PHASES))
+                self.assertEqual(single["lifecycle_survey"]["model_calls"], 7)
+                self.assertEqual(single["source_coverage"]["target"]["reviewed_phases"],
+                                 [phase for phase in LIFECYCLE_PHASES if phase != "kv_transfer"])
+                seen.clear()
+                with open_repository(root / "companion", name="upstream", kind="directory") as upstream:
                     report = analyze(target, Replay(), 12, upstream=upstream, community=Community(enabled=False))
                     survey_order = seen.copy()
                     community_review = {}
 
-                    def recheck(model, community, phases, run_tool, cite):
+                    def recheck(model, community, phases, run_tool, cite, *, snapshots):
                         evidence = []
                         for snapshot in (target, upstream):
                             path = next(path for path in snapshot.files if not path.endswith("__init__.py"))
@@ -314,15 +337,16 @@ class InvestigationTests(unittest.TestCase):
 
                     class MissingEnvelope(Replay):
                         def respond(self, messages):
-                            if "phase" in json.loads(messages[-1]["content"]):
+                            payload = json.loads(messages[-1]["content"])
+                            if "phase" in payload or "phase_guides" in payload:
                                 return super().respond(messages)
                             return json.dumps({"findings": [], "stage_reviews": [], "open_questions": []})
 
                     with patch("main.investigate_community", side_effect=recheck):
                         recovered = analyze(target, MissingEnvelope(), 16, upstream=upstream, community=Community(enabled=True))
-        self.assertEqual(survey_order, list(ANCHORS))
-        self.assertEqual(report["lifecycle_survey"]["model_calls"], 6)
-        self.assertEqual(report["model_rounds"], 7)
+        self.assertEqual(survey_order, list(LIFECYCLE_PHASES))
+        self.assertEqual(report["lifecycle_survey"]["model_calls"], 7)
+        self.assertEqual(report["model_rounds"], 8)
         self.assertEqual(report["lifecycle_survey"]["phases"]["kv_transfer"]["status"], "rejected")
         initial_decode = report["lifecycle_survey"]["phases"]["decode"]
         self.assertEqual(initial_decode["path"]["phase"], "decode")

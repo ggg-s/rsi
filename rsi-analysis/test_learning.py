@@ -153,7 +153,7 @@ class LearningTests(unittest.TestCase):
                       "evidence": [{"repo": "target", "path": "cache.py", "start": 1, "end": 5}]},
         }}
         replies = iter([
-            {"doubt": 1, "topic": "async_completion"},
+            {"doubt": 1, "topic": "async_completion", "repositories": VLLM_REPOSITORIES},
             {"choices": [1], "reason": "Compares completion with release"},
             {"condition": "asynchronous write", "handoff": "same buffer", "sequence": "completion after cancel",
              "guard": "hold ownership until completion",
@@ -198,6 +198,7 @@ class LearningTests(unittest.TestCase):
                 sources = Sources(target, upstream)
                 record, windows, calls = investigate_community(
                     Replay(), self.community, survey, lambda call: run_tool(call, sources), sources.cite,
+                    snapshots={"target": {"label": "vllm-ascend"}, "upstream": {"label": "vllm"}},
                 )
         self.assertEqual(calls, 5)
         self.assertEqual(len(windows), 4)

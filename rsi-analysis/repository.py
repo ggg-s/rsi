@@ -234,19 +234,18 @@ class Repository:
             return None
         return python_definitions(tree, stub=path.endswith(".pyi"))
 
-    def read_definition_window(self, definition, landmarks, *, length):
+    def read_definition_window(self, definition, query, *, length):
         """Read around a handoff within a concrete Python implementation."""
         path = definition["path"]
         body_start, body_end = definition["body_line"], definition["end_line"]
-        lines = self._source_text(path).split("\n")
-        executable = [(number, text) for number, text in enumerate(lines[body_start - 1:body_end], body_start)
-                      if not text.lstrip().startswith("#")]
-        for landmark in landmarks:
-            focus = next((number for number, text in executable if landmark in text), None)
+        if query:
+            lines = self._source_text(path).split("\n")
+            focus = next((number for number, line in enumerate(lines[body_start - 1:body_end], body_start)
+                          if query in line and not line.lstrip().startswith("#")), None)
             if focus is not None:
                 start = max(body_start, min(focus - 10, body_end - length + 1))
                 read = self.read_file(path, start, min(body_end, start + length - 1))
-                return read, {"line": focus, "landmark": landmark}
+                return read, {"line": focus, "landmark": query}
         read = self.read_file(path, body_start, min(body_end, body_start + length - 1))
         return read, {"line": body_start, "landmark": None}
 

@@ -298,28 +298,39 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         comparison = Comparison(repo, base or previous_release, previous_release=bool(previous_release))
         extra_tools.update(list_changes=comparison.list_changes, read_change=comparison.read_change)
     sources = Sources(repo, upstream, comparison.baseline if comparison else None)
+    changed_set = set(comparison.paths) if comparison else set()
+    snapshots = {
+        name: {
+            "label": Path(snapshot.source_info["path"]).name,
+            "source_kind": snapshot.source_info["kind"],
+            "commit": snapshot.commit,
+            "tracked_files": len(snapshot.files),
+            "lifecycle_hints": lifecycle_hints(snapshot, changed_set if name == "target" else ()) if name != "baseline" else {},
+        }
+        for name, snapshot in sources.repositories.items()
+    }
     lifecycle = None
     saved_reviews = {}
     survey_progress, survey_reads, survey_calls = {}, [], 0
-    if (scenario is None and comparison is None and max_turns >= 12 and upstream
-            and "vllm_ascend/__init__.py" in repo.files and "vllm/__init__.py" in upstream.files):
-        lifecycle, saved_reviews, survey_progress, survey_reads, survey_calls = survey_lifecycle(sources, model, methods, patterns)
+    if scenario is None and comparison is None and max_turns >= 12:
+        lifecycle, saved_reviews, survey_progress, survey_reads, survey_calls = survey_lifecycle(
+            sources, model, methods, patterns, snapshots,
+        )
     survey_status = {
         phase: {key: value for key, value in row.items() if key not in ("path", "check")}
         for phase, row in survey_progress.items()
     }
     community_review, community_reads, community_calls = None, [], 0
     community_context = None
-    if survey_progress and community.enabled and max_turns - survey_calls >= 10:
+    if survey_progress and community.enabled and max_turns - survey_calls >= 9:
         community_review, community_reads, community_calls = investigate_community(
-            model, community, survey_progress, lambda call: run_tool(call, sources), sources.cite,
+            model, community, survey_progress, lambda call: run_tool(call, sources), sources.cite, snapshots=snapshots,
         )
         community_context = {key: community_review[key] for key in ("status", "doubt", "lesson", "reason")
                              if key in community_review}
         if "verification" in community_review:
             community_context["verification"] = {key: value for key, value in community_review["verification"].items()
                                                  if key != "evidence"}
-    changed_set = set(comparison.paths) if comparison else set()
     candidates = plan_paths(repo, changed_set)
     leads = contract_leads(repo, changed_set)
     messages = [
@@ -327,16 +338,7 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
         {"role": "user", "content": json.dumps({
             "scenario": scenario,
             "scope": "joint_runtime" if upstream else "target_snapshot",
-            "snapshots": {
-                name: {
-                    "label": Path(snapshot.source_info["path"]).name,
-                    "source_kind": snapshot.source_info["kind"],
-                    "commit": snapshot.commit,
-                    "tracked_files": len(snapshot.files),
-                    "lifecycle_hints": lifecycle_hints(snapshot, changed_set if name == "target" else ()) if name != "baseline" else {},
-                }
-                for name, snapshot in sources.repositories.items()
-            },
+            "snapshots": snapshots,
             "comparison": {**comparison.description, **comparison.list_changes()} if comparison else None,
             "contract_leads": leads,
             "rounds_remaining": max_turns - survey_calls - community_calls,
