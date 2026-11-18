@@ -10,11 +10,12 @@ import sys
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
-from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, stage_coverage, text_field
+from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, report_plan, stage_coverage, text_field
 from method_library import MethodLibrary
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
 from repository import Comparison, Sources, open_repository
@@ -26,7 +27,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class ChatModel:
-    def __init__(self, url, model, key, timeout=90):
+    def __init__(self, url, model, key, timeout=90, json_mode="auto"):
         if not url.startswith(("http://", "https://")):
             raise ValueError("Set RSI_MODEL_URL to the full HTTP(S) chat completions endpoint")
         if not model.strip():
@@ -34,13 +35,17 @@ class ChatModel:
         self.url = url
         self.model = model
         self.timeout = timeout
+        self.json_object = json_mode == "on" or (json_mode == "auto" and urlsplit(url).hostname == "api.deepseek.com")
         self.headers = {"Content-Type": "application/json"}
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
         self.opener = build_opener(NoRedirect())
 
     def respond(self, messages):
-        payload = json.dumps({"model": self.model, "messages": messages}).encode("utf-8")
+        body = {"model": self.model, "messages": messages}
+        if self.json_object:
+            body["response_format"] = {"type": "json_object"}
+        payload = json.dumps(body).encode("utf-8")
         request = Request(self.url, data=payload, headers=self.headers, method="POST")
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
@@ -156,6 +161,33 @@ def numbered_read(read):
     return {**read, "lines": lines}
 
 
+def parse_action(reply):
+    parsed = json.loads(reply)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected one JSON action object")
+    if "calls" in parsed:
+        if "tool" in parsed:
+            raise ValueError("Choose a single tool or a calls array")
+        calls = items(parsed["calls"], "calls", minimum=1, maximum=6)
+    else:
+        calls = [parsed]
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("tool"), str) or not isinstance(call.get("args"), dict):
+            raise ValueError("Each action needs a tool name and an args object")
+        if "calls" in parsed and call["tool"] in ("submit_plan", "submit_report"):
+            raise ValueError("Submit a plan or report as a single action")
+    return parsed
+
+
+def next_focused_read(report):
+    by_stage = {row["stage_id"]: row for row in report["coverage"]}
+    for stage_id in report["lifecycle"]["focus"]:
+        for method in by_stage[stage_id].get("methods", []):
+            if method["outcome"] == "unresolved" and method.get("next_read"):
+                return method["next_read"]
+    return None
+
+
 def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, previous_release=None, community=None, library=None):
     prompt = Path(__file__).with_name("analyze.md").read_text(encoding="utf-8")
     patterns = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf-8"))
@@ -221,20 +253,49 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
             "community_lookup": {"enabled": community.enabled, "repositories": community.repositories, "request_budget": community.budget},
         })},
     ]
-    for turn in range(1, max_turns + 1):
+    turn = protocol_errors = protocol_retries = tool_errors = 0
+    first_plan_round = None
+    followup_requested = False
+    while turn < max_turns:
         reply = model.respond(messages)
         messages.append({"role": "assistant", "content": reply})
         try:
-            parsed = json.loads(reply)
-            if not isinstance(parsed, dict):
-                raise ValueError("Expected a JSON object")
+            parsed = parse_action(reply)
+        except ValueError as error:
+            protocol_errors += 1
+            if protocol_retries < 2:
+                protocol_retries += 1
+            else:
+                turn += 1
+            messages.append({"role": "user", "content": json.dumps({
+                "protocol_error": str(error), "instruction": "Return exactly one JSON action. No prose or Markdown.",
+                "turns_remaining": max_turns - turn,
+            })})
+            continue
+        turn += 1
+        try:
             action = parsed.get("tool")
             if action == "submit_report":
                 if lifecycle is None:
                     raise ValueError("Submit a lifecycle plan before submitting a report")
-                report = finish(sources, lifecycle, patterns, methods, **parsed["args"])
+                report = finish(sources, report_plan(lifecycle), patterns, methods, **parsed["args"])
+                if not report["findings"] and not followup_requested and max_turns - turn >= 2:
+                    next_read = next_focused_read(report)
+                    if next_read:
+                        followup_requested = True
+                        messages.append({"role": "user", "content": json.dumps({
+                            "follow_up": next_read, "turns_remaining": max_turns - turn,
+                            "instruction": "Try this decisive read in the supplied sources, then update your report. If the necessary evidence is external, state the dependency and submit.",
+                        })})
+                        continue
                 report["candidate_paths"] = candidates
-                report["model_rounds"] = turn
+                report["model_rounds"] = turn + protocol_retries
+                report["analysis_stats"] = {
+                    "analysis_rounds": turn, "protocol_errors": protocol_errors,
+                    "protocol_retries": protocol_retries, "inspection_errors": tool_errors,
+                    "first_plan_round": first_plan_round,
+                    "followup_requested": followup_requested,
+                }
                 report["method_updates"] = method_updates
                 report["community_lookup"] = {
                     "enabled": community.enabled, "requests": community.requests,
@@ -248,17 +309,27 @@ def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, 
                     report["changed_path_count"] = len(changed_set)
                 return report
             if action == "submit_plan":
-                lifecycle = lifecycle_plan(sources, **parsed["args"])
+                lifecycle = lifecycle_plan(sources, previous=lifecycle, **parsed["args"])
+                if first_plan_round is None:
+                    first_plan_round = turn
                 result = {"plan_accepted": True, "focus": lifecycle["focus"]}
             else:
                 calls = items(parsed.get("calls", [parsed]), "calls", minimum=1, maximum=6)
                 result = {"results": [run_tool(call, sources, extra_tools) for call in calls]}
+                tool_errors += sum("tool_error" in entry for entry in result["results"])
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             result = {"tool_error": str(error)}
         result["turns_remaining"] = max_turns - turn
+        if lifecycle is None and turn >= 2:
+            result["next_step"] = "Submit a partial plan for the first evidenced path as soon as possible; other phases can wait."
+        elif lifecycle and lifecycle["focus"] and turn < max_turns - 1:
+            primary = next(stage for stage in lifecycle["stages"] if stage["id"] == lifecycle["focus"][0])
+            result["focused_check"] = primary["checks"][0]
+            if max_turns - turn <= 4:
+                result["next_step"] = "Use the remaining reads on the caller, consumer or guard that can settle this check. Reserve the last action for the report."
         result["community_requests_remaining"] = max(0, community.budget - community.requests)
         messages.append({"role": "user", "content": json.dumps(result)})
-    raise ValueError(f"No valid report within {max_turns} model turns. Inspect a smaller repository or increase --max-turns.")
+    raise ValueError(f"No valid report within {max_turns} analysis rounds ({protocol_errors} protocol errors, {tool_errors} inspection errors).")
 
 
 def run_tool(call, sources, extra_tools=None):
@@ -269,7 +340,7 @@ def run_tool(call, sources, extra_tools=None):
             raise ValueError("Expected an args object")
         if isinstance(name, str) and extra_tools and name in extra_tools:
             return {"tool": name, "result": extra_tools[name](**args)}
-        if name not in ("list_files", "read_file", "search_code", "find_references"):
+        if name not in ("list_files", "read_file", "search_code", "find_references", "find_definitions"):
             raise ValueError("Unknown inspection tool")
         args = dict(args)
         repo_name = args.pop("repo", "target")
@@ -300,6 +371,8 @@ def main():
     parser.add_argument("--provider", default="chat", choices=("chat", "codex"), help="Model backend (default: chat)")
     parser.add_argument("--model-url", help="Full chat completions URL (or RSI_MODEL_URL)")
     parser.add_argument("--model", help="Override the selected provider's model name")
+    parser.add_argument("--json-mode", choices=("auto", "on", "off"), default="auto",
+                        help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
     parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; Codex default: 180)")
     parser.add_argument("--max-turns", type=int, default=16, help="Model round budget (default: 16)")
     args = parser.parse_args()
@@ -327,7 +400,7 @@ def run_analysis(args, repo, upstream):
     else:
         model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
         model_name = args.model or os.getenv("RSI_MODEL", "")
-        model = ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"), timeout=args.model_timeout or 90)
+        model = ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"), timeout=args.model_timeout or 90, json_mode=args.json_mode)
     scenario = text_field(args.scenario, "scenario") if args.scenario is not None else None
     library = MethodLibrary(Path(__file__).with_name("methods.json"), args.methods_store)
     community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget, args.community == "online")

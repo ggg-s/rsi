@@ -1,0 +1,125 @@
+"""Exercise investigation decisions with scripted JSON and local Git fixtures only."""
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from community import Community
+from lifecycle import lifecycle_plan, report_plan
+from main import ChatModel, analyze, run_tool
+from repository import Sources, open_repository
+
+
+def action(name, **args):
+    return json.dumps({"tool": name, "args": args})
+
+
+class InvestigationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        # Earlier call sites can hide a definition in reference search samples.
+        (path / "worker.py").write_text("callback()\n" * 90 + "async def callback():\n    pass\n")
+        opened = open_repository(path, kind="directory")
+        self.repo = opened.__enter__()
+        self.addCleanup(opened.__exit__, None, None, None)
+        self.sources = Sources(self.repo)
+
+    def test_definition_and_read_windows_share_real_citations(self):
+        hits = run_tool({"tool": "find_definitions", "args": {"symbol": "callback"}}, self.sources)
+        self.assertEqual([h["line"] for h in hits["result"]["matches"]], [91])
+        self.assertFalse(self.repo.find_definitions("call")["matches"])
+        first = self.repo.read_file("worker.py", 1, 1000)
+        self.assertEqual((first["end"], first["next_start"]), (80, 81))
+        read = self.repo.read_file("worker.py", center=91)
+        self.assertEqual((read["start"], read["end"], read["next_start"]), (71, 92, None))
+        cite = {"read_id": read["read_id"], "start": 91, "end": 91}
+        self.assertEqual(self.sources.cite(cite)["code"], "async def callback():")
+        with self.assertRaises(ValueError):
+            self.sources.cite({**cite, "start": 2})
+        with self.assertRaises(ValueError):
+            self.repo.read_file("worker.py", center=93)
+
+    def test_json_mode_on_the_wire(self):
+        for endpoint, mode, expected in [
+            ("https://api.deepseek.com/chat/completions", "auto", True),
+            ("http://local.test/v1/chat/completions", "auto", False),
+            ("http://local.test/v1/chat/completions", "on", True),
+            ("https://api.deepseek.com/chat/completions", "off", False),
+        ]:
+            with self.subTest(endpoint=endpoint, mode=mode):
+                client = ChatModel(endpoint, "fixture", None, json_mode=mode)
+                response = io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
+                with patch.object(client.opener, "open", return_value=response) as send:
+                    self.assertEqual(client.respond([]), "{}")
+                payload = json.loads(send.call_args.args[0].data)
+                self.assertEqual(payload.get("response_format"), {"type": "json_object"} if expected else None)
+
+    def test_bad_protocol_has_a_hard_cap(self):
+        class Invalid:
+            calls = 0
+
+            def respond(self, messages):
+                self.calls += 1
+                return '{"calls":[{}]}'
+
+        model = Invalid()
+        with self.assertRaisesRegex(ValueError, "4 protocol errors"):
+            analyze(self.repo, model, 2, community=Community(enabled=False))
+        self.assertEqual(model.calls, 4)
+
+    def test_partial_plan_preserves_previous_phases(self):
+        read = self.repo.read_file("worker.py", center=91)
+        evidence = [{"read_id": read["read_id"], "start": 91, "end": 91}]
+        stage = dict(id="S1", phase="decode", kind="handoff", status="mapped", name="decoder",
+                     input="request", output="token", condition="callback enabled", evidence=evidence, checks=["Who calls it?"])
+        plan = lifecycle_plan(self.sources, "example", [stage], ["S1"])
+        second = dict(stage, id="S2", phase="response_cleanup", kind="cleanup")
+        revised = lifecycle_plan(self.sources, "example", [second], ["S2", "S1"], previous=plan)
+        final = report_plan(revised)
+        self.assertEqual([s["id"] for s in final["stages"] if s["status"] == "mapped"], ["S1", "S2"])
+        self.assertEqual(len(set(s["id"] for s in final["stages"])), 6)
+        with self.assertRaisesRegex(ValueError, "unique"):
+            lifecycle_plan(self.sources, "example", [dict(second, id="S1")], [], previous=plan)
+
+    def test_focus_survives_protocol_retry_and_drives_one_decisive_read(self):
+        responses = []
+        def replay():
+            yield "bad JSON"
+            yield action("read_file", path="worker.py", center=1)
+            read = responses[-1]["results"][0]["result"]
+            citation = {"read_id": read["read_id"], "start": 1, "end": 1}
+            stage = dict(id="S2", phase="scheduling", kind="handoff", status="mapped", name="callback",
+                         input="request", output="notification", condition="pending", checks=["Who handles completion?"], evidence=[citation])
+            yield action("submit_plan", scenario="offline fixture", stages=[stage], focus=["S2"])
+            review = dict(stage_id="S2", summary="Call site inspected", evidence=[citation], methods=[
+                dict(method_id="event_ordering", question="Who handles completion?", observation="Call site found",
+                     countercheck="Look for completion handler", outcome="unresolved", next_read="callback declaration in worker.py")])
+            yield action("submit_report", stage_reviews=[review], findings=[], open_questions=["Which handler runs?"])
+            self.assertEqual(responses[-1]["follow_up"], "callback declaration in worker.py")
+            yield action("find_definitions", symbol="callback")
+            line = responses[-1]["results"][0]["result"]["matches"][0]["line"]
+            yield action("read_file", path="worker.py", center=line)
+            result = responses[-1]["results"][0]["result"]
+            review["evidence"].append({"read_id": result["read_id"], "start": line, "end": line+1})
+            review["methods"][0]["next_read"] = "Deployment registration is outside the snapshot"
+            yield action("submit_report", stage_reviews=[review], findings=[], open_questions=["Which registration is active?"])
+
+        actions = replay()
+        class Script:
+            def respond(self, messages):
+                responses.append(json.loads(messages[-1]["content"]))
+                return next(actions)
+
+        report = analyze(self.repo, Script(), 6, community=Community(enabled=False))
+        self.assertEqual((report["model_rounds"], report["analysis_stats"]["analysis_rounds"]), (7, 6))
+        self.assertEqual(report["analysis_stats"]["first_plan_round"], 2)
+        self.assertEqual(report["analysis_stats"]["protocol_errors"], 1)
+        self.assertTrue(report["analysis_stats"]["followup_requested"])
+        self.assertEqual(report["review_status"], "partial")
+        self.assertEqual(len(report["coverage"]), 6)
+        self.assertEqual(report["findings"], [])

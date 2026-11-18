@@ -124,6 +124,18 @@ class Repository:
         paths = [f":(top,literal){prefix}"] if prefix else []
         match_options = ["-w"] if whole_word else []
         hits = self.grep(query, ["-F", *match_options], paths, per_file=3)
+        return self._search_results(hits)
+
+    def find_definitions(self, symbol, prefix=""):
+        """Find Python declarations even when earlier calls exhaust the reference sample."""
+        if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol):
+            raise ValueError("Use a single Python function, method or class name")
+        pattern = rf"^[[:space:]]*((async[[:space:]]+)?def|class)[[:space:]]+{symbol}([[:space:]]|\(|:|\[)"
+        paths = [f":(top,literal){prefix}"] if prefix else []
+        return self._search_results(self.grep(pattern, ["-E"], paths, per_file=30))
+
+    @staticmethod
+    def _search_results(hits):
         matches = []
         for hit in hits:
             if len(matches) == 30:
@@ -164,11 +176,16 @@ class Repository:
             preview = output[match.start(3):min(match.start(3) + 240, match.end(3))]
             yield {"path": path, "line": int(match[2]), "preview": preview.decode("utf-8", errors="replace")}
 
-    def read_file(self, path, start, end):
+    def read_file(self, path, start=None, end=None, *, center=None):
         if path not in self.files:
             raise ValueError("Path is not a regular tracked file in the selected commit")
-        if type(start) is not int or type(end) is not int or not (1 <= start <= end < start + 80):
-            raise ValueError("Specify 1-based inclusive line numbers, at most 80 lines per read")
+        if center is not None:
+            if start is not None or end is not None or type(center) is not int or center < 1:
+                raise ValueError("Use either a positive center line or an inclusive start/end range")
+            start, end = max(1, center - 20), center + 20
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+            raise ValueError("Specify a positive center line, or 1-based inclusive start/end")
+        end = min(end, start + 79)
         ref = f"{self.commit}:{path}"
         if int(self.git("cat-file", "-s", ref)) > 2 * 1024 * 1024:
             raise ValueError("File exceeds the 2 MiB source read limit")
@@ -178,8 +195,15 @@ class Repository:
         lines = blob.decode("utf-8", errors="replace").split("\n")
         if lines[-1] == "":
             lines.pop()
-        if start > len(lines):
-            raise ValueError(f"Start is past the last line ({len(lines)})")
+        if (center or start) > len(lines):
+            raise ValueError(f"Requested line is past the last line ({len(lines)})")
+        if center is not None:
+            end = min(end, len(lines))
+            while start < end and sum(map(len, lines[start - 1:end])) > 16000:
+                if center - start >= end - center:
+                    start += 1
+                else:
+                    end -= 1
         selected = lines[start - 1:end]
         if sum(len(line) for line in selected) > 16000:
             raise ValueError("Selected range is too long; read a smaller range")
@@ -191,7 +215,8 @@ class Repository:
             "lines": selected,
         }
         self.reads[read_id] = source
-        return {"read_id": read_id, "repo": self.name, "file_lines": len(lines), **source}
+        next_start = source["end"] + 1 if source["end"] < len(lines) else None
+        return {"read_id": read_id, "repo": self.name, "file_lines": len(lines), "next_start": next_start, **source}
 
     def cite(self, reference):
         if not isinstance(reference, dict) or set(reference) != {"read_id", "start", "end"}:

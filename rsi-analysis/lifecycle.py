@@ -24,34 +24,37 @@ def items(value, name, minimum=0, maximum=8):
     return value
 
 
-def lifecycle_plan(sources, scenario, stages, focus):
-    mapped = {}
+def lifecycle_plan(sources, scenario, stages, focus, *, previous=None):
+    by_phase = {s["phase"]: s for s in previous["stages"]} if previous else {}
     phases = set()
-    for stage in items(stages, "stages", minimum=6, maximum=6):
+    for stage in items(stages, "stages", minimum=1, maximum=6):
         identifier = text_field(stage["id"], "stage id")
-        if not re.fullmatch(r"S[1-9][0-9]?", identifier) or identifier in mapped:
-            raise ValueError("Use unique stage IDs such as S1 or S2")
+        if not re.fullmatch(r"S[1-9][0-9]?", identifier):
+            raise ValueError("Use stage IDs such as S1 or S2")
         kind, status = stage["kind"], stage["status"]
         phase = text_field(stage["phase"], "phase")
         if phase not in LIFECYCLE_PHASES or phase in phases:
-            raise ValueError("Each lifecycle phase must appear exactly once")
+            raise ValueError("Use distinct, known lifecycle phases")
         phases.add(phase)
         if kind not in ("entry", "handoff", "completion", "cleanup"):
             raise ValueError(f"Invalid stage kind for {identifier}")
+        if (phase == "ingress" and kind != "entry") or (phase == "response_cleanup" and kind not in ("completion", "cleanup")):
+            raise ValueError("Ingress must be an entry and response/cleanup must be a completion or cleanup")
         if status not in ("mapped", "external", "unresolved", "not_applicable"):
             raise ValueError(f"Invalid mapping status for {identifier}")
         minimum = 1 if status in ("mapped", "not_applicable") else 0
         evidence = items(stage["evidence"], "stage evidence", minimum=minimum, maximum=3)
         checks = items(stage["checks"], "checks", minimum=int(status == "mapped"), maximum=4)
-        mapped[identifier] = {
+        by_phase[phase] = {
             "id": identifier, "phase": phase, "kind": kind, "status": status,
             **{name: text_field(stage[name], name) for name in ("name", "input", "output", "condition")},
             "evidence": [sources.cite(reference) for reference in evidence],
             "checks": [text_field(check, "check") for check in checks],
         }
-    ordered = sorted(mapped.values(), key=lambda stage: list(LIFECYCLE_PHASES).index(stage["phase"]))
-    if ordered[0]["kind"] != "entry" or ordered[-1]["kind"] not in ("completion", "cleanup"):
-        raise ValueError("Ingress must be an entry and response/cleanup must be a completion or cleanup")
+    ordered = [by_phase[p] for p in LIFECYCLE_PHASES if p in by_phase]
+    mapped = {stage["id"]: stage for stage in ordered}
+    if len(mapped) != len(ordered):
+        raise ValueError("Stage IDs must be unique across the accumulated plan")
 
     priority = []
     for stage_id in items(focus, "focus", maximum=6):
@@ -60,6 +63,22 @@ def lifecycle_plan(sources, scenario, stages, focus):
             raise ValueError("Focus must contain distinct mapped stage IDs")
         priority.append(stage_id)
     return {"scenario": text_field(scenario, "scenario"), "stages": ordered, "focus": priority}
+
+
+def report_plan(plan):
+    """Account for untouched phases without claiming evidence for them."""
+    phases = {stage["phase"]: stage for stage in plan["stages"]}
+    used = {stage["id"] for stage in phases.values()}
+    unused = (f"S{i}" for i in range(1, 100) if f"S{i}" not in used)
+    for phase, label in LIFECYCLE_PHASES.items():
+        if phase not in phases:
+            kind = {"ingress": "entry", "response_cleanup": "cleanup"}.get(phase, "handoff")
+            phases[phase] = {
+                "id": next(unused), "phase": phase, "kind": kind, "name": label,
+                "status": "unresolved", "condition": "本轮未建立此环节的源码路径",
+                "input": "未知", "output": "未知", "checks": [], "evidence": [],
+            }
+    return {**plan, "stages": [phases[p] for p in LIFECYCLE_PHASES]}
 
 
 def stage_coverage(sources, lifecycle, stage_reviews, methods):
@@ -90,6 +109,8 @@ def stage_coverage(sources, lifecycle, stage_reviews, methods):
                 "method_id": method_id, "outcome": outcome,
                 **{key: text_field(application[key], key) for key in ("question", "observation", "countercheck")},
             })
+            if outcome == "unresolved" and "next_read" in application:
+                applications[-1]["next_read"] = text_field(application["next_read"], "next decisive read")
         coverage[stage_id] = {
             "stage_id": stage_id, "phase": coverage[stage_id]["phase"], "status": "reviewed",
             "summary": text_field(review["summary"], "review summary"),
