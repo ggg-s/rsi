@@ -26,13 +26,14 @@ ANCHORS = {
         ("target", "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py", "build_connector_meta"),
     ),
     "decode": (
-        ("target", "vllm_ascend/worker/model_runner_v1.py", "execute_model"),
+        ("upstream", "vllm/v1/engine/core.py", "self.model_executor.sample_tokens(grammar_output)"),
+        ("target", "vllm_ascend/worker/worker.py", "return self.model_runner.sample_tokens(grammar_output)"),
         ("target", "vllm_ascend/worker/model_runner_v1.py", "sample_tokens"),
-        ("upstream", "vllm/v1/worker/gpu_model_runner.py", "sample_tokens"),
     ),
     "response_cleanup": (
-        ("upstream", "vllm/v1/engine/output_processor.py", "process_outputs"),
-        ("upstream", "vllm/v1/core/sched/scheduler.py", "finish_requests"),
+        ("upstream", "vllm/v1/engine/async_llm.py", "processed_outputs = output_processor.process_outputs("),
+        ("upstream", "vllm/v1/engine/core.py", "self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)"),
+        ("upstream", "vllm/v1/core/sched/scheduler.py", "self._free_request(request, delay_free_blocks=delay_free_blocks)"),
     ),
 }
 
@@ -44,8 +45,10 @@ Return a single JSON object with the following fields.
 "condition":"activation and assumptions","check":"one concrete invariant question",
 "method_id":"one of the suggested method IDs","observation":"what the code demonstrates",
 "countercheck":"guard checked or exact evidence still needed","outcome":"unresolved","evidence":[1]}
-Evidence is a list of 1 to 3 window numbers as shown in the input. Use risk_refuted or risk_supported
-only when the supplied code settles the concrete question. If these windows cannot locate even a
+Evidence is a list of 1 to 3 window numbers as shown in the input. A concrete candidate handoff can be
+mapped with outcome unresolved if live configuration or another edge is missing. In that case state
+the exact condition or edge that needs confirmation. Use risk_refuted or risk_supported only when
+the supplied code settles the concrete question. If these windows cannot locate even a
 candidate handoff, return {"status":"unresolved","reason":"missing caller or config"} instead.
 Write descriptive fields in simplified Chinese. Output JSON only."""
 
@@ -56,11 +59,14 @@ def source_windows(sources, phase):
         repo = sources.repositories[name]
         if path not in repo.files:
             continue
-        matches = repo.find_definitions(symbol, prefix=path)["matches"]
+        is_definition = symbol.isidentifier()
+        locate = repo.find_definitions if is_definition else repo.search_code
+        matches = locate(symbol, prefix=path)["matches"]
         if matches:
             line = matches[0]["line"]
+            start = line if is_definition else max(1, line - 12)
             try:
-                read = repo.read_file(path, line, line + 27)
+                read = repo.read_file(path, start, start + 27)
             except ValueError:
                 continue
             windows.append({

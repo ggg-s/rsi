@@ -222,7 +222,8 @@ class InvestigationTests(unittest.TestCase):
                     file = root / role / path
                     file.parent.mkdir(parents=True, exist_ok=True)
                     with file.open("a") as stream:
-                        print(f"def {name}():\n    return request", file=stream)
+                        line = f"def {name}():\n    return request" if name.isidentifier() else name
+                        print(line, file=stream)
             seen = []
             class Replay:
                 def respond(self, messages):
