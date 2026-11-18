@@ -1,0 +1,99 @@
+"""Validate the lifecycle map and report which stages were actually reviewed."""
+
+import re
+
+LIFECYCLE_PHASES = {
+    "ingress": "请求接入",
+    "scheduling": "调度",
+    "prefill": "Prefill",
+    "kv_transfer": "KV 传输",
+    "decode": "Decode",
+    "response_cleanup": "响应与清理",
+}
+
+
+def text_field(value, name):
+    if not isinstance(value, str) or not value.strip() or len(value) > 4000:
+        raise ValueError(f"{name} must be non-empty text up to 4000 characters")
+    return value.strip()
+
+
+def items(value, name, minimum=0, maximum=8):
+    if not isinstance(value, list) or not minimum <= len(value) <= maximum:
+        raise ValueError(f"{name} must be an array with {minimum} to {maximum} entries")
+    return value
+
+
+def lifecycle_plan(sources, scenario, stages, focus):
+    mapped = {}
+    phases = set()
+    for stage in items(stages, "stages", minimum=6, maximum=6):
+        identifier = text_field(stage["id"], "stage id")
+        if not re.fullmatch(r"S[1-9][0-9]?", identifier) or identifier in mapped:
+            raise ValueError("Use unique stage IDs such as S1 or S2")
+        kind, status = stage["kind"], stage["status"]
+        phase = text_field(stage["phase"], "phase")
+        if phase not in LIFECYCLE_PHASES or phase in phases:
+            raise ValueError("Each lifecycle phase must appear exactly once")
+        phases.add(phase)
+        if kind not in ("entry", "handoff", "completion", "cleanup"):
+            raise ValueError(f"Invalid stage kind for {identifier}")
+        if status not in ("mapped", "external", "unresolved", "not_applicable"):
+            raise ValueError(f"Invalid mapping status for {identifier}")
+        minimum = 1 if status in ("mapped", "not_applicable") else 0
+        evidence = items(stage["evidence"], "stage evidence", minimum=minimum, maximum=3)
+        checks = items(stage["checks"], "checks", minimum=int(status == "mapped"), maximum=4)
+        mapped[identifier] = {
+            "id": identifier, "phase": phase, "kind": kind, "status": status,
+            **{name: text_field(stage[name], name) for name in ("name", "input", "output", "condition")},
+            "evidence": [sources.cite(reference) for reference in evidence],
+            "checks": [text_field(check, "check") for check in checks],
+        }
+    ordered = sorted(mapped.values(), key=lambda stage: list(LIFECYCLE_PHASES).index(stage["phase"]))
+    if ordered[0]["kind"] != "entry" or ordered[-1]["kind"] not in ("completion", "cleanup"):
+        raise ValueError("Ingress must be an entry and response/cleanup must be a completion or cleanup")
+
+    priority = []
+    for stage_id in items(focus, "focus", maximum=6):
+        stage_id = text_field(stage_id, "focus stage")
+        if stage_id not in mapped or mapped[stage_id]["status"] != "mapped" or stage_id in priority:
+            raise ValueError("Focus must contain distinct mapped stage IDs")
+        priority.append(stage_id)
+    return {"scenario": text_field(scenario, "scenario"), "stages": ordered, "focus": priority}
+
+
+def stage_coverage(sources, lifecycle, stage_reviews, methods):
+    method_ids = {method["id"] for method in methods}
+    coverage = {}
+    for stage in lifecycle["stages"]:
+        status = "mapped_only" if stage["status"] == "mapped" else stage["status"]
+        coverage[stage["id"]] = {
+            "stage_id": stage["id"], "phase": stage["phase"], "status": status,
+            "reason": stage["condition"] if status in ("external", "unresolved", "not_applicable") else "尚未提交详细检查证据",
+        }
+    for review in items(stage_reviews, "stage_reviews", maximum=len(coverage)):
+        stage_id = text_field(review["stage_id"], "review stage ID")
+        if stage_id not in coverage or coverage[stage_id]["status"] != "mapped_only":
+            raise ValueError("A stage review requires a mapped stage and can appear only once")
+        evidence = items(review["evidence"], "review evidence", minimum=1, maximum=4)
+        applications = []
+        used = set()
+        for application in items(review["methods"], "review methods", minimum=1, maximum=len(methods)):
+            method_id = text_field(application["method_id"], "method ID")
+            if method_id not in method_ids or method_id in used:
+                raise ValueError("Use distinct IDs from the provided analysis methods")
+            used.add(method_id)
+            outcome = application["outcome"]
+            if outcome not in ("risk_supported", "risk_refuted", "unresolved"):
+                raise ValueError("Method outcome must be risk_supported, risk_refuted or unresolved")
+            applications.append({
+                "method_id": method_id, "outcome": outcome,
+                **{key: text_field(application[key], key) for key in ("question", "observation", "countercheck")},
+            })
+        coverage[stage_id] = {
+            "stage_id": stage_id, "phase": coverage[stage_id]["phase"], "status": "reviewed",
+            "summary": text_field(review["summary"], "review summary"),
+            "methods": applications,
+            "evidence": [sources.cite(reference) for reference in evidence],
+        }
+    return coverage

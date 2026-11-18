@@ -1,0 +1,103 @@
+# RSI 分析 Agent
+
+从本地 Git 仓库或解压后的源码目录分析「请求接入 → 调度 → Prefill → KV 传输 → Decode → 响应与清理」六个环节。大模型决定具体路径、排查顺序、方法选择和深入程度，给出触发条件、首次出错的代码位置、下游影响和修复建议。输入可以只有一个推理引擎版本的源码。
+
+## 运行
+
+需要 Python 3.9+、Git，以及支持 OpenAI 兼容 Chat Completions 的模型服务。填写服务的完整接口地址和模型名，通过当前 shell 的 `RSI_API_KEY` 环境变量提供密钥。无需认证的本地服务可以省略密钥。程序把源码片段与工具结果发给选定的模型服务。
+
+```sh
+export RSI_MODEL_URL='https://your-provider.example/v1/chat/completions'
+export RSI_MODEL='your-model'
+python3 rsi-analysis/main.py /path/to/repository --ref my-branch > analysis.json
+```
+
+地址和模型也可以通过 `--model-url` 和 `--model` 提供。已登录的 Codex CLI 可通过 `--provider codex` 显式启用。
+
+## 离线源码输入
+
+本地 Git 仓库通过 `--ref` 选择已有分支、标签或 Commit，默认读取 `HEAD` 的已提交文件。Git 历史读取和代码搜索均在本地执行。`--base` 要求本地已有相应历史。
+
+ZIP/TAR 下载后，先解压，再将源码根目录交给程序。目录模式分析当前文件内容，并在临时目录构造 Git 快照。报告的 `source_inputs` 标明输入类型、原始目录、内容树哈希和快照 Commit。目录快照的 Commit 由程序生成，原始上游 Commit 需要通过下载记录确认。
+
+```sh
+python3 rsi-analysis/main.py /data/offline/vllm-ascend-my-branch \
+  --source-kind directory \
+  --scenario 'Ascend，P/D 分离，异步调度，关注 KV 传输失败与取消' \
+  > /data/reports/analysis.json
+```
+
+普通源码目录可自动识别，`--source-kind directory` 可明确选择目录模式，包括源码放在另一个 Git 仓库内的情况。目录模式省略 `--ref`、`--base` 和 `--previous-release`。
+
+也可通过 `--upstream /data/offline/vllm-matching-source` 提供配套的上游源码目录，省略 `--upstream-ref`。上游是 Git 仓库时，可以显式指定配套版本。缺少上游实现的环节会记录覆盖缺口。
+
+目录快照跳过 `.git`、Python 缓存、虚拟环境、`node_modules` 和符号链接或其他非普通文件。跳过的路径记录在 `source_inputs.<repo>.excluded_paths`。输出报告应放在源码目录外，避免下次分析把报告一并纳入源码快照。
+
+完全断网时，将模型接口配置为已启动的本地服务，例如 `RSI_MODEL_URL=http://127.0.0.1:8000/v1/chat/completions`，填写该服务实际提供的 `RSI_MODEL`，并加上 `--community off`。使用远程模型接口时，源码片段将经网络发送给该服务。
+
+## 分析推理引擎新版本
+
+只有发布版源码时，直接传入目录或指定本地标签。若知道先前使用的版本，可以用 `--previous-release` 比较两个标签各自的源码，即使两个发布分支已经分叉。以下标签名为占位符。
+
+```sh
+python3 rsi-analysis/main.py /data/engine --ref NEW_TAG > snapshot.json
+python3 rsi-analysis/main.py /data/engine --ref NEW_TAG --previous-release OLD_TAG > upgrade.json
+```
+
+无需提供故障描述。`--scenario` 是可选的部署背景，例如启用的后端、P/D 拓扑或已知症状。缺少背景时，模型从当前版本的配置和注册代码选择可达路径，在报告中注明假设。单版本分析只能定位当前源码中的风险，引入版本需要另行取证。
+
+## 分析 vLLM-Ascend 分支
+
+vLLM 的 API Server 负责接收请求和返回流式响应，Engine Core 负责调度，Ascend 通过平台插件接入。实际生效的 runner、补丁、通信和 KV 路径由目标版本和配置决定。 [vLLM 进程架构](https://docs.vllm.ai/en/latest/design/arch_overview/) · [插件加载机制](https://docs.vllm.ai/en/stable/design/plugin_system/)
+
+同时传入 vLLM-Ascend 分支和与它匹配的 vLLM 版本，可以追踪跨仓库的交接。`--scenario` 可写入已知的部署配置。`--base` 可指定对比基线，程序比较共同祖先与目标 Commit。两种比较模式都允许模型按目录检索变更文件、分段阅读差异和旧版源码，再沿目标版本的调用链追踪影响。
+
+```sh
+python3 rsi-analysis/main.py /path/to/vllm-ascend \
+  --ref my-branch --base origin/main \
+  --upstream /path/to/vllm --upstream-ref matching-vllm-commit \
+  --scenario 'P/D 分离，异步调度，启用 KV Pool，关注取消和部分装载失败' \
+  > analysis.json
+```
+
+将 `matching-vllm-commit` 替换为该 Ascend 分支实际配套的 Commit 或版本标签。只传插件仓库时，上游源码缺失的入口或响应阶段可标为 `external`。
+
+## 分析流程
+
+1. **准备线索。** 程序固定源码版本，收集可能的入口、配置、调度、执行、数据传输和输出文件。程序也按五种方法抽样返回代码行，例如有效长度、释放、失败状态和跨 Rank 通信的位置。模型结合配置和调用者判断能否到达这些位置。
+2. **建立六环节覆盖图。** 每个环节记录具体调用、输入、输出、启用条件、源码依据和检查问题。环节标识依次为 `ingress`、`scheduling`、`prefill`、`kv_transfer`、`decode`、`response_cleanup`。实际执行中的缓存命中、重复 Decode、阶段交叠和流式返回由模型按源码判断。取消、超时、失败和重试贯穿各环节。
+3. **选择路径和方法。** 模型可以从任意风险入口深入，向上追生产者、向下追消费者，也可以调整关注顺序。若怀疑 KV 部分加载失败，可以先查 Connector，再反查调度器何时放行，并顺查 Decode 是否使用无效 Block。若场景关闭远端传输，以源码证据将 KV 传输标为 `not_applicable`。缺上游源码的环节标为 `external` 或 `unresolved`。
+4. **执行并改进稳定性排查方法。** `methods.json` 提供五种基础方法。模型按当前环节读取已学细化，将方法转化为当前代码的问题。发现知识缺口时，按需查询社区修复、读补丁并提炼方法，再回到当前分支检查。跨环节追踪保持请求或资源身份一致。基础方法参考本地 `AI-Infra-Auto-Driven-SKILLS` 的审查流程、生产者与消费者契约、事故案例和功能组合检查。历史 `patterns.json` 保留为可选来源记录。
+5. **定位并给出方案。** 每项 finding 记录从触发点到影响的事件链、已检查的保护条件，以及修复建议 `repair`。其中 `site` 引用读过的源码行，`anchor` 摘录建议改动处的现有语句，程序核对引文是否位于该行范围，`change` 说明修改，`rationale` 解释如何恢复不变量，`preserve` 说明需要保留的行为。旧版本引用可放入 `baseline_evidence`。当前故障链与修复位置须由目标版本或配套上游源码支撑。报告中的 `validation` 供后续硬件验证使用。
+6. **说明覆盖范围。** 报告写明生命周期 `lifecycle` 和各阶段 `coverage`。`reviewed` 表示已有详细检查及源码引用，记录所用方法、问题、观察、反证及结果。`mapped_only` 表示仅定位了阶段，`external`、`unresolved`、`not_applicable` 分别记录外部实现、尚未定位、当前场景不适用。`review_status=partial` 表示仍有未检查或未解决的环节。`complete` 表示六环节的源码检查已交代清楚，故障假设仍为 `runtime_unverified`。
+
+方法可在六个环节中复用，由模型根据线索选择。
+
+| 方法 | 请求生命周期中的检查示例 |
+| --- | --- |
+| 反查生产者与消费者契约 | 请求转换是否丢字段，Prefill 产出的 KV 是否符合传输和 Decode 的布局 |
+| 核对资源身份与所有权 | 缓存、请求和后台任务是否持有同一 Block，完成或取消后由谁回收 |
+| 重建事件先后与可见性 | Prefill 完成、传输完成、Decode 读取及缓冲区复用之间如何保证顺序 |
+| 核对状态交接与失败恢复 | 调度抢占、部分失败、旧回调和响应终止是否保留正确状态与回收出口 |
+| 比较参与方分支与共享状态 | P/D 两端及各 Rank 的布局、调用顺序和分支条件是否一致 |
+
+默认最多 16 轮，每轮可以批量请求最多 6 项工具操作。可用 `--max-turns` 调整。`--model-timeout` 可调整每次模型调用的秒数，默认 Chat Completions 为 90 秒，Codex 为 180 秒。API Key 只用于请求认证。
+
+## 按环节学习社区经验
+
+社区查询默认启用。模型根据当前环节和具体风险决定是否查询。默认范围是 vLLM、vLLM-Ascend、SGLang 的已合并 PR，可重复传入 `--community-repo owner/repository` 改成需要的仓库集合。每次分析默认最多 12 个 GitHub HTTP 请求，通过 `--community-budget` 调整。一次搜索用一个请求，读取一个 PR 的元数据和一页变更文件用两个请求。GitHub 公共数据可匿名读取，配置 `RSI_GITHUB_TOKEN` 或 `GITHUB_TOKEN` 可使用认证额度。 [GitHub 搜索接口](https://docs.github.com/en/rest/search/search) · [PR 文件接口](https://docs.github.com/en/rest/pulls/pulls)
+
+模型使用以下工具完成学习。
+
+- `get_analysis_methods(phase)` 读取当前环节适用的方法细化和版本号。
+- `search_community_fixes(phase, query, repository)` 根据环节和技术线索搜索已合并 PR。
+- `read_community_fix(repository, number, paths, page)` 读取说明、合并 Commit 和选定的补丁。文件列表按页读取，返回结果标记补丁是否完整。
+- `update_analysis_method(method_id, expected_revision, refinement, evidence)` 为现有方法添加或修订一个可迁移的排查步骤。程序核对本轮读到的补丁原文，并将方法细化写入本地。
+
+例如，排查 KV 传输的取消路径时，模型可搜索异步装载和资源回收的历史修复。阅读后把“追取消处理、追完成通知、核对最后回收者”提炼为所有权或状态交接方法的细化。随后检查本次分支是否有同样的交接风险。
+
+本地默认保存到 `learned_methods.json`，可用 `--methods-store /path/to/learned_methods.json` 更换位置或让多个分析共享。条目按方法及失效机制归并，包含适用环节、前提、读代码步骤、反证、小例子和来源 URL/合并 Commit/文件路径。PR 正文和补丁仅保留在本次运行内存中。保存状态 `source_reviewed` 表示已读修复依据，方法迁移效果仍需评估。
+
+更新采用文件锁和原子替换，并检查方法版本。并发修改同一方法会让模型重新读取后再合并。重复提交相同内容保持幂等。方法库旁的 `.lock` 文件用于协调写入。报告中的 `method_updates` 记录本轮修订，`community_lookup` 记录查询次数及读过的来源链接。
+
+GitHub 无法访问或额度耗尽时，工具返回原因，模型可继续使用已有方法和本地源码。当前分支的故障结论仍须引用本轮的源码证据。

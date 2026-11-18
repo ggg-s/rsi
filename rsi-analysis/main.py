@@ -1,0 +1,343 @@
+"""Investigate request reliability in a local Git repository or source directory."""
+
+import argparse
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from codex_model import CodexModel
+from community import Community, DEFAULT_REPOSITORIES
+from lifecycle import LIFECYCLE_PHASES, items, lifecycle_plan, stage_coverage, text_field
+from method_library import MethodLibrary
+from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
+from repository import Comparison, Sources, open_repository
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class ChatModel:
+    def __init__(self, url, model, key, timeout=90):
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("Set RSI_MODEL_URL to the full HTTP(S) chat completions endpoint")
+        if not model.strip():
+            raise ValueError("Set RSI_MODEL to the model name")
+        self.url = url
+        self.model = model
+        self.timeout = timeout
+        self.headers = {"Content-Type": "application/json"}
+        if key:
+            self.headers["Authorization"] = f"Bearer {key}"
+        self.opener = build_opener(NoRedirect())
+
+    def respond(self, messages):
+        payload = json.dumps({"model": self.model, "messages": messages}).encode("utf-8")
+        request = Request(self.url, data=payload, headers=self.headers, method="POST")
+        try:
+            with self.opener.open(request, timeout=self.timeout) as response:
+                body = response.read(2 * 1024 * 1024 + 1)
+        except HTTPError as error:
+            raise ValueError(f"Model endpoint returned HTTP {error.code}") from error
+        except (URLError, TimeoutError) as error:
+            raise ValueError("Model endpoint was unreachable or timed out") from error
+        if len(body) > 2 * 1024 * 1024:
+            raise ValueError("Model response exceeded 2 MiB")
+        try:
+            content = json.loads(body)["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            raise ValueError("Model endpoint returned an invalid chat response") from error
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Model endpoint did not return a text response")
+        return content
+
+
+def finish(sources, lifecycle, patterns, methods, findings, open_questions, stage_reviews):
+    coverage = stage_coverage(sources, lifecycle, stage_reviews, methods)
+    by_pattern = {pattern["id"]: pattern for pattern in patterns}
+    report = []
+    for finding in items(findings, "findings", maximum=5):
+        fields = ("title", "resource", "invariant", "configuration", "impact")
+        normalized = {name: text_field(finding[name], name) for name in fields}
+        stage_id = text_field(finding["stage_id"], "finding stage ID")
+        if stage_id not in coverage or coverage[stage_id]["status"] != "reviewed":
+            raise ValueError("A finding must reference a reviewed stage")
+        normalized["stage_id"] = stage_id
+        applied = {method["method_id"] for method in coverage[stage_id]["methods"]}
+        selected_methods = items(finding["method_ids"], "finding methods", minimum=1, maximum=len(methods))
+        if any(not isinstance(method_id, str) or method_id not in applied for method_id in selected_methods):
+            raise ValueError("Finding methods must have been applied in its stage review")
+        supported = {method["method_id"] for method in coverage[stage_id]["methods"] if method["outcome"] == "risk_supported"}
+        if not supported.intersection(selected_methods):
+            raise ValueError("A finding requires at least one supporting method outcome at its stage")
+        normalized["method_ids"] = selected_methods
+        normalized["patterns"] = []
+        for pattern_id in items(finding.get("pattern_ids", []), "pattern IDs", maximum=len(by_pattern)):
+            pattern_id = text_field(pattern_id, "pattern ID")
+            if pattern_id not in by_pattern:
+                raise ValueError(f"Unknown community pattern {pattern_id}")
+            normalized["patterns"].append({"id": pattern_id, "sources": by_pattern[pattern_id]["sources"]})
+        trigger = finding["trigger"]
+        normalized["trigger"] = {
+            "entrypoint": text_field(trigger["entrypoint"], "entrypoint"),
+            "evidence": sources.cite(trigger["evidence"]),
+        }
+        normalized["events"] = [
+            {
+                "actor": text_field(event["actor"], "actor"),
+                "action": text_field(event["action"], "action"),
+                "evidence": sources.cite(event["evidence"]),
+            }
+            for event in items(finding["events"], "events", minimum=2)
+        ]
+        normalized["guard_checks"] = [
+            {
+                "observation": text_field(check["observation"], "observation"),
+                "evidence": sources.cite(check["evidence"]),
+            }
+            for check in items(finding["guard_checks"], "guard_checks", minimum=1)
+        ]
+        repair = finding["repair"]
+        site = sources.cite(repair["site"])
+        anchor = text_field(repair["anchor"], "repair anchor")
+        if anchor not in [line.strip() for line in site["code"].splitlines()]:
+            raise ValueError("Repair anchor must quote a whole source line within repair.site; check the numbered read")
+        normalized["repair"] = {
+            **{key: text_field(repair[key], key) for key in ("change", "rationale", "preserve")},
+            "site": site, "anchor": anchor,
+        }
+        if "baseline_evidence" in finding:
+            baseline = sources.repositories.get("baseline")
+            if baseline is None:
+                raise ValueError("Baseline evidence requires a comparison")
+            normalized["baseline_evidence"] = baseline.cite(finding["baseline_evidence"])
+        validation = finding["validation"]
+        normalized["validation"] = {
+            name: text_field(validation[name], name)
+            for name in ("scenario", "observation", "expected")
+        }
+        normalized["status"] = "runtime_unverified"
+        report.append(normalized)
+
+    questions = [text_field(question, "open question") for question in items(open_questions, "open_questions")]
+    repos = sources.repositories
+    if not repos["target"].reads:
+        raise ValueError("Read target source code before submitting a report")
+    inspected = {name: sorted({read["path"] for read in repo.reads.values()}) for name, repo in repos.items()}
+    return {
+        "commit": repos["target"].commit,
+        "scope": "request_and_data_lifecycle",
+        "snapshots": {name: repo.commit for name, repo in repos.items()},
+        "source_inputs": {name: repo.source_info for name, repo in repos.items()},
+        "inspected_paths": inspected["target"],
+        "inspected_sources": inspected,
+        "lifecycle": lifecycle,
+        "coverage": list(coverage.values()),
+        "review_status": "complete" if all(
+            row["status"] in ("reviewed", "not_applicable") and all(
+                method["outcome"] != "unresolved" for method in row.get("methods", [])
+            ) for row in coverage.values()
+        ) else "partial",
+        "findings": report,
+        "open_questions": questions,
+    }
+
+
+def numbered_read(read):
+    lines = [f"{number} | {line}" for number, line in enumerate(read["lines"], read["start"])]
+    return {**read, "lines": lines}
+
+
+def analyze(repo, model, max_turns, *, upstream=None, scenario=None, base=None, previous_release=None, community=None, library=None):
+    prompt = Path(__file__).with_name("analyze.md").read_text(encoding="utf-8")
+    patterns = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf-8"))
+    library = library or MethodLibrary(Path(__file__).with_name("methods.json"), Path(__file__).with_name("learned_methods.json"))
+    methods = library.methods()
+    community = community or Community()
+    method_updates = []
+
+    def update_method(**arguments):
+        result = library.update(community, **arguments)
+        methods[:] = library.methods()
+        updated = result["method"]
+        method_updates.append({
+            "method_id": updated["id"], "refinement_id": arguments["refinement"]["id"],
+            "revision": updated["revision"], "changed": result["changed"],
+        })
+        return result
+
+    extra_tools = {
+        "search_community_fixes": community.search,
+        "read_community_fix": community.read_fix,
+        "get_analysis_methods": library.get,
+        "update_analysis_method": update_method,
+    }
+    method_summaries = copy.deepcopy(methods)
+    for method in method_summaries:
+        method["refinements"] = [
+            {key: entry[key] for key in ("id", "phases", "when")}
+            for entry in method["refinements"]
+        ]
+    if base and previous_release:
+        raise ValueError("Choose either --base or --previous-release")
+    comparison = None
+    if base or previous_release:
+        comparison = Comparison(repo, base or previous_release, previous_release=bool(previous_release))
+        extra_tools.update(list_changes=comparison.list_changes, read_change=comparison.read_change)
+    sources = Sources(repo, upstream, comparison.baseline if comparison else None)
+    lifecycle = None
+    changed_set = set(comparison.paths) if comparison else set()
+    candidates = plan_paths(repo, changed_set)
+    leads = contract_leads(repo, changed_set)
+    messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": json.dumps({
+            "scenario": scenario,
+            "snapshots": {
+                name: {
+                    "label": Path(snapshot.source_info["path"]).name,
+                    "source_kind": snapshot.source_info["kind"],
+                    "commit": snapshot.commit,
+                    "tracked_files": len(snapshot.files),
+                    "lifecycle_hints": lifecycle_hints(snapshot, changed_set if name == "target" else ()) if name != "baseline" else {},
+                }
+                for name, snapshot in sources.repositories.items()
+            },
+            "comparison": {**comparison.description, **comparison.list_changes()} if comparison else None,
+            "contract_leads": leads,
+            "rounds_remaining": max_turns,
+            "candidate_paths": candidates,
+            "initial_reads": [numbered_read(read) for read in initial_reads(repo, candidates, leads, changed_set)],
+            "lifecycle_phases": LIFECYCLE_PHASES,
+            "analysis_methods": method_summaries,
+            "community_lookup": {"enabled": community.enabled, "repositories": community.repositories, "request_budget": community.budget},
+        })},
+    ]
+    for turn in range(1, max_turns + 1):
+        reply = model.respond(messages)
+        messages.append({"role": "assistant", "content": reply})
+        try:
+            parsed = json.loads(reply)
+            if not isinstance(parsed, dict):
+                raise ValueError("Expected a JSON object")
+            action = parsed.get("tool")
+            if action == "submit_report":
+                if lifecycle is None:
+                    raise ValueError("Submit a lifecycle plan before submitting a report")
+                report = finish(sources, lifecycle, patterns, methods, **parsed["args"])
+                report["candidate_paths"] = candidates
+                report["model_rounds"] = turn
+                report["method_updates"] = method_updates
+                report["community_lookup"] = {
+                    "enabled": community.enabled, "requests": community.requests,
+                    "fixes_read": [fix["url"] for fix in community.fixes.values()],
+                }
+                report["analysis_mode"] = comparison.mode if comparison else "snapshot"
+                if comparison:
+                    report["comparison"] = comparison.description
+                    if base:
+                        report["merge_base"] = comparison.baseline.commit
+                    report["changed_path_count"] = len(changed_set)
+                return report
+            if action == "submit_plan":
+                lifecycle = lifecycle_plan(sources, **parsed["args"])
+                result = {"plan_accepted": True, "focus": lifecycle["focus"]}
+            else:
+                calls = items(parsed.get("calls", [parsed]), "calls", minimum=1, maximum=6)
+                result = {"results": [run_tool(call, sources, extra_tools) for call in calls]}
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            result = {"tool_error": str(error)}
+        result["turns_remaining"] = max_turns - turn
+        result["community_requests_remaining"] = max(0, community.budget - community.requests)
+        messages.append({"role": "user", "content": json.dumps(result)})
+    raise ValueError(f"No valid report within {max_turns} model turns. Inspect a smaller repository or increase --max-turns.")
+
+
+def run_tool(call, sources, extra_tools=None):
+    name = None
+    try:
+        name, args = call["tool"], call["args"]
+        if not isinstance(args, dict):
+            raise ValueError("Expected an args object")
+        if isinstance(name, str) and extra_tools and name in extra_tools:
+            return {"tool": name, "result": extra_tools[name](**args)}
+        if name not in ("list_files", "read_file", "search_code", "find_references"):
+            raise ValueError("Unknown inspection tool")
+        args = dict(args)
+        repo_name = args.pop("repo", "target")
+        if repo_name not in sources.repositories:
+            raise ValueError("Requested repository is unavailable")
+        repo = sources.repositories[repo_name]
+        result = getattr(repo, name)(**args)
+        return {"tool": name, "repo": repo_name, "result": numbered_read(result) if name == "read_file" else result}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired) as error:
+        return {"tool": name, "tool_error": str(error)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repository", help="Path to a local Git repository or extracted source directory")
+    parser.add_argument("--ref", help="Git commit, branch, or tag (Git default: HEAD; omit for source exports)")
+    parser.add_argument("--source-kind", choices=("auto", "directory"), default="auto", help="Force directory mode for an export inside another Git repository")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--base", help="Inspect branch changes from the common ancestor with this Git ref")
+    comparison.add_argument("--previous-release", help="Compare directly to this local Git tag or commit, including divergent releases")
+    parser.add_argument("--upstream", help="Matching upstream Git repository or extracted source directory")
+    parser.add_argument("--upstream-ref", help="Matching upstream Git ref (omit for exports; Git default: HEAD)")
+    parser.add_argument("--scenario", help="Deployment settings or behavior to investigate")
+    parser.add_argument("--community", choices=("online", "off"), default="online", help="On-demand community fix lookup (default: online)")
+    parser.add_argument("--community-repo", action="append", help="Searchable GitHub owner/repository (repeatable)")
+    parser.add_argument("--community-budget", type=int, default=12, help="GitHub HTTP request budget per analysis (default: 12)")
+    parser.add_argument("--methods-store", type=Path, default=Path(__file__).with_name("learned_methods.json"), help="Local learned-method refinement store")
+    parser.add_argument("--provider", default="chat", choices=("chat", "codex"), help="Model backend (default: chat)")
+    parser.add_argument("--model-url", help="Full chat completions URL (or RSI_MODEL_URL)")
+    parser.add_argument("--model", help="Override the selected provider's model name")
+    parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; Codex default: 180)")
+    parser.add_argument("--max-turns", type=int, default=16, help="Model round budget (default: 16)")
+    args = parser.parse_args()
+    if args.max_turns < 2:
+        parser.error("--max-turns must be at least 2")
+    if args.community_budget < 0:
+        parser.error("--community-budget must be non-negative")
+    if args.model_timeout is not None and args.model_timeout <= 0:
+        parser.error("--model-timeout must be positive")
+    if args.upstream_ref and not args.upstream:
+        parser.error("--upstream-ref requires --upstream")
+    try:
+        with ExitStack() as stack:
+            repo = stack.enter_context(open_repository(args.repository, args.ref, kind=args.source_kind))
+            upstream = stack.enter_context(open_repository(args.upstream, args.upstream_ref, name="upstream")) if args.upstream else None
+            return run_analysis(args, repo, upstream)
+    except (OSError, ValueError, subprocess.TimeoutExpired, shutil.Error) as error:
+        print(f"rsi-analysis: {error}", file=sys.stderr)
+        return 1
+
+
+def run_analysis(args, repo, upstream):
+    if args.provider == "codex":
+        model = CodexModel(args.model, timeout=args.model_timeout or 180)
+    else:
+        model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
+        model_name = args.model or os.getenv("RSI_MODEL", "")
+        model = ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"), timeout=args.model_timeout or 90)
+    scenario = text_field(args.scenario, "scenario") if args.scenario is not None else None
+    library = MethodLibrary(Path(__file__).with_name("methods.json"), args.methods_store)
+    community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget, args.community == "online")
+    report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, base=args.base,
+                     previous_release=args.previous_release, community=community, library=library)
+    report["model_provider"] = args.provider
+    output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    sys.stdout.buffer.write(output.encode("utf-8", errors="backslashreplace"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

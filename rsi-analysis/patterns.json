@@ -1,0 +1,34 @@
+[
+  {
+    "id": "release_after_processed_tokens",
+    "applies_when": "Async scheduling or pipelining can advance token accounting ahead of device execution, and a windowed cache recycles blocks.",
+    "invariant": "A block is recyclable only after its last reader or writer has finished using that storage.",
+    "inspect": "Trace schedule-time and processed-token counters separately. Follow eviction through the free list to the next allocation and check which counter sets the eviction boundary.",
+    "disconfirm": "The eviction boundary is based on processed state, or a separate completion dependency holds the block until the old access ends.",
+    "sources": ["https://github.com/vllm-project/vllm/pull/47728", "https://github.com/vllm-project/vllm-ascend/pull/13518"]
+  },
+  {
+    "id": "kv_load_partial_failure",
+    "applies_when": "A KV connector loads remote blocks and its backend can report failure for individual blocks.",
+    "invariant": "The scheduler only makes a request ready to consume blocks whose required data is valid, or invokes the matching failure policy.",
+    "inspect": "Follow the backend return codes and exact failed block IDs through synchronous and asynchronous completion into the scheduler. Inspect partial success and whether the selected policy fails or recomputes.",
+    "disconfirm": "Failed IDs are mapped consistently to the active request and the failure policy runs before downstream use.",
+    "sources": ["https://github.com/vllm-project/vllm-ascend/pull/9701"]
+  },
+  {
+    "id": "resume_epoch_metadata",
+    "applies_when": "After preemption, worker or connector state can resume from a full request snapshot and later consume incremental block metadata.",
+    "invariant": "Once resume restores the full state, each later delta is applied once to the restored generation.",
+    "inspect": "Follow preemption markers and block tables through the resume path and the first subsequent update. Check who consumes the marker in each supported runner mode.",
+    "disconfirm": "The resume marker is consumed at the correct boundary and later updates extend the restored state without resetting it.",
+    "sources": ["https://github.com/vllm-project/vllm-ascend/pull/19693"]
+  },
+  {
+    "id": "request_conversion_metadata",
+    "applies_when": "An API or compatibility layer translates typed messages into an internal conversation representation.",
+    "invariant": "Conversion preserves or derives the semantic fields required by the downstream parser for each supported message type.",
+    "inspect": "Inspect each relevant union variant at the conversion boundary, especially forwarded reasoning and tool results. Compare equivalent supported entrypoints and trace the fields to the consumer.",
+    "disconfirm": "The required fields are supplied by the converter or normalized before the parser consumes them.",
+    "sources": ["https://github.com/vllm-project/vllm/pull/35540"]
+  }
+]

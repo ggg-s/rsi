@@ -1,0 +1,183 @@
+"""Regression checks for source-backed, concurrent methodology learning."""
+
+import io
+import json
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
+
+from community import Community
+from lifecycle import LIFECYCLE_PHASES
+from main import analyze
+from method_library import MethodLibrary
+from repository import open_repository
+
+
+PATCH = "@@ -1,2 +1,2 @@\n-release(block)\n+defer_release(block, done)"
+REPOSITORY = "vllm-project/vllm"
+
+
+def github_response(request, timeout):
+    location = urlparse(request.full_url)
+    if location.path == "/search/issues":
+        query = parse_qs(location.query)["q"][0]
+        if "is:merged" not in query or "repo:" + REPOSITORY not in query:
+            raise AssertionError("Search omitted its repository or merge scope")
+        body = {"total_count": 1, "items": [{
+            "number": 123, "title": "Retain pending writes", "body": "Fix async release",
+            "repository_url": "https://api.github.com/repos/" + REPOSITORY,
+            "html_url": "https://github.com/" + REPOSITORY + "/pull/123",
+        }]}
+    elif location.path.endswith("/files"):
+        body = [{"filename": "cache.py", "status": "modified", "patch": PATCH}]
+    else:
+        body = {
+            "title": "Retain pending writes", "body": "Defer release while a write is pending",
+            "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "a" * 40,
+            "base": {"sha": "b" * 40}, "head": {"sha": "c" * 40}, "changed_files": 1,
+        }
+    return io.BytesIO(json.dumps(body).encode())
+
+
+def refinement(identifier="retain_pending_write"):
+    return {
+        "id": identifier, "phases": ["kv_transfer", "response_cleanup"],
+        "when": "后台写入和回收会交叠",
+        "steps": ["追写入的完成通知", "检查完成前能否进入可分配列表"],
+        "countercheck": "延迟回收或引用计数可阻断提前复用",
+        "example": "旧写入完成前，新的请求不能取得同一块存储",
+    }
+
+
+class LearningTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="rsi-learning-test-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve()
+        self.library = MethodLibrary(Path(__file__).with_name("methods.json"), self.root / "learned.json")
+        self.community = Community([REPOSITORY], budget=20)
+        self.transport = patch.object(self.community.opener, "open", side_effect=github_response)
+        self.transport.start()
+        self.addCleanup(self.transport.stop)
+        self.evidence = [{"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": PATCH}]
+
+    def method(self, identifier="ownership"):
+        return next(method for method in self.library.methods() if method["id"] == identifier)
+
+    def test_merged_patch_required_and_only_method_is_persisted(self):
+        arguments = dict(
+            method_id="ownership", expected_revision=self.method()["revision"],
+            refinement=refinement(), evidence=self.evidence,
+        )
+        with self.assertRaisesRegex(ValueError, "patch returned"):
+            self.library.update(self.community, **arguments)
+        self.assertFalse(self.library.store.exists())
+        result = self.community.search("kv_transfer", "async release", REPOSITORY)
+        self.assertEqual(result["fixes"][0]["number"], 123)
+        self.community.read_fix(REPOSITORY, 123, ["cache.py"])
+        with self.assertRaisesRegex(ValueError, "patch returned"):
+            self.community.cite({"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": "+defer"})
+        saved = self.library.update(self.community, **arguments)
+        self.assertTrue(saved["changed"])
+        self.assertFalse(self.library.update(self.community, **arguments)["changed"])
+        text = self.library.store.read_text()
+        self.assertNotIn(PATCH, text)
+        self.assertNotIn("Fix async release", text)
+        self.assertIn("source_reviewed", text)
+        self.assertEqual(self.library.load()[0]["sources"][0]["merge_commit"], "a" * 40)
+        self.assertEqual(list(self.root.glob("*.json")), [self.library.store])
+        self.assertTrue(self.library.get("kv_transfer")["methods"][1]["refinements"])
+        self.assertFalse(self.library.get("prefill")["methods"][1]["refinements"])
+
+    def test_concurrent_updates_preserve_both_methods_and_stale_writes_fail(self):
+        self.community.read_fix(REPOSITORY, 123)
+        revisions = {name: self.method(name)["revision"] for name in ("ownership", "event_ordering")}
+
+        def update(name):
+            return self.library.update(
+                self.community, name, revisions[name], refinement(name + "_pending_write"), self.evidence,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(update, revisions))
+        self.assertTrue(all(result["saved"] for result in results))
+        self.assertEqual(len(self.library.load()), 2)
+        with self.assertRaisesRegex(ValueError, "changed since"):
+            self.library.update(self.community, "ownership", revisions["ownership"], refinement("another_mechanism"), self.evidence)
+        changed = refinement("ownership_pending_write")
+        changed["countercheck"] = "检查实际的回收事件和引用计数"
+        self.library.update(self.community, "ownership", self.method()["revision"], changed, self.evidence)
+        self.assertEqual(len(self.library.load()), 2)
+
+    def test_budget_offline_and_unmerged_fix(self):
+        self.community.budget = 1
+        self.community.search("kv_transfer", "release")
+        with self.assertRaisesRegex(ValueError, "budget exhausted"):
+            self.community.read_fix(REPOSITORY, 123)
+        self.community.enabled = False
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            self.community.search("kv_transfer", "release")
+        self.community.enabled = True
+        self.community.budget = 20
+        with patch.object(self.community, "get", return_value={"merged_at": None}):
+            with self.assertRaisesRegex(ValueError, "not merged"):
+                self.community.read_fix(REPOSITORY, 123)
+        with self.assertRaisesRegex(ValueError, "technical keywords"):
+            self.community.search("kv_transfer", "repo:other/project release")
+
+    def test_analysis_can_learn_then_apply_and_reuse_a_method(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "app.py").write_text("def release(block):\n    return block\n")
+        library = self.library
+
+        class Model:
+            def respond(model, messages):
+                seed = json.loads(messages[1]["content"])
+                turn = (len(messages) - 2) // 2
+                if turn == 0:
+                    model.old_revision = next(method["revision"] for method in seed["analysis_methods"] if method["id"] == "ownership")
+                    return json.dumps({"calls": [
+                        {"tool": "read_file", "args": {"path": "app.py", "start": 1, "end": 2}},
+                        {"tool": "search_community_fixes", "args": {"phase": "kv_transfer", "query": "async release"}},
+                    ]})
+                if turn == 1:
+                    response = json.loads(messages[-1]["content"])["results"]
+                    model.citation = {"read_id": response[0]["result"]["read_id"], "start": 1, "end": 2}
+                    return json.dumps({"tool": "read_community_fix", "args": {"repository": REPOSITORY, "number": 123}})
+                if turn == 2:
+                    return json.dumps({"tool": "update_analysis_method", "args": {
+                        "method_id": "ownership", "expected_revision": model.old_revision,
+                        "refinement": refinement(), "evidence": [{"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": PATCH}],
+                    }})
+                if turn == 3:
+                    if not json.loads(messages[-1]["content"])["results"][0]["result"]["saved"]:
+                        raise AssertionError("Method not saved")
+                    model.stages = [{
+                        "id": f"S{i}", "phase": phase, "name": label,
+                        "kind": "entry" if i == 1 else "completion" if i == 6 else "handoff",
+                        "status": "mapped", "input": "fixture", "output": "fixture", "condition": "fixture",
+                        "checks": ["核对资源身份"], "evidence": [model.citation],
+                    } for i, (phase, label) in enumerate(LIFECYCLE_PHASES.items(), 1)]
+                    return json.dumps({"tool": "submit_plan", "args": {"scenario": "fixture", "stages": model.stages, "focus": ["S4"]}})
+                reviews = [{
+                    "stage_id": stage["id"], "summary": "检查当前分支的资源交接", "evidence": [model.citation],
+                    "methods": [{"method_id": "ownership", "question": "何时回收", "observation": "fixture",
+                                 "countercheck": "fixture", "outcome": "risk_refuted"}],
+                } for stage in model.stages]
+                return json.dumps({"tool": "submit_report", "args": {"stage_reviews": reviews, "findings": [], "open_questions": []}})
+
+        with open_repository(source, kind="directory") as repo:
+            report = analyze(repo, Model(), 5, community=self.community, library=library)
+        self.assertEqual(report["review_status"], "complete")
+        self.assertEqual(report["community_lookup"]["requests"], 3)
+        self.assertEqual(report["method_updates"][0]["refinement_id"], "retain_pending_write")
+        restarted = MethodLibrary(Path(__file__).with_name("methods.json"), self.library.store)
+        self.assertEqual(restarted.get("kv_transfer")["methods"][1]["refinements"][0]["id"], "retain_pending_write")
+
+
+if __name__ == "__main__":
+    unittest.main()

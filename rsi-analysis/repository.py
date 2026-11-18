@@ -1,0 +1,246 @@
+"""Read-only tools over a pinned Git snapshot."""
+
+import os
+import re
+import shutil
+import stat
+import subprocess
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+@contextmanager
+def open_repository(path, revision=None, name="target", kind="auto"):
+    source = Path(path).resolve()
+    if not source.is_dir():
+        raise ValueError(f"Source directory does not exist: {source}")
+    # Ask Git instead of assuming .git is a directory; linked worktrees use a file.
+    probe = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "--show-prefix"], capture_output=True, timeout=20,
+    )
+    bare = source.joinpath("HEAD").is_file() and source.joinpath("objects").is_dir()
+    if kind != "directory" and (probe.returncode == 0 or bare):
+        repo = Repository(source, revision or "HEAD", name)
+        yield repo
+        return
+    if revision is not None:
+        raise ValueError("A source export has no Git refs. Omit --ref/--upstream-ref and use its directory snapshot.")
+    if kind != "directory" and source.joinpath(".git").exists():
+        raise ValueError("Git metadata exists but cannot be read; restore it or pass a clean source export")
+
+    skipped = []
+    excluded_directories = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".venv", "venv", "node_modules"}
+    with TemporaryDirectory(prefix="rsi-source-") as directory:
+        snapshot = Path(directory)
+        for current, directories, files in os.walk(source, followlinks=False):
+            parent = Path(current)
+            for entry in list(directories):
+                candidate = parent / entry
+                if entry in excluded_directories or candidate.is_symlink() or candidate == snapshot:
+                    skipped.append(str(candidate.relative_to(source)))
+                    directories.remove(entry)
+            relative = parent.relative_to(source)
+            destination = snapshot / relative
+            destination.mkdir(parents=True, exist_ok=True)
+            for entry in files:
+                candidate = parent / entry
+                if entry == ".git" or not stat.S_ISREG(candidate.lstat().st_mode):
+                    skipped.append(str(candidate.relative_to(source)))
+                    continue
+                shutil.copy2(candidate, destination / entry)
+
+        environment = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT"):
+            environment.pop(variable, None)
+
+        def git(*args, input=None):
+            result = subprocess.run(
+                ["git", "-C", directory, "-c", "core.hooksPath=" + os.devnull, *args],
+                input=input, capture_output=True, env=environment, timeout=60,
+            )
+            if result.returncode:
+                raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
+            return result.stdout.decode("ascii").strip()
+
+        git("init", "-q", "--template=")
+        # Exported tracked files can match .gitignore; include their current contents.
+        git("add", "--all", "--force", "--", ".")
+        tree = git("write-tree")
+        environment.update({
+            "GIT_AUTHOR_NAME": "RSI Snapshot", "GIT_COMMITTER_NAME": "RSI Snapshot",
+            "GIT_AUTHOR_EMAIL": "snapshot@rsi.invalid", "GIT_COMMITTER_EMAIL": "snapshot@rsi.invalid",
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+        })
+        commit = git("commit-tree", tree, input=b"RSI source directory snapshot\n")
+        repo = Repository(directory, commit, name)
+        repo.source_info = {
+            "kind": "directory", "path": str(source), "snapshot_commit": commit,
+            "content_tree": tree, "excluded_paths": sorted(skipped),
+        }
+        yield repo
+
+
+class Repository:
+    def __init__(self, path, revision, name="target"):
+        self.name = name
+        self.path = str(Path(path).resolve())
+        if self.git("rev-parse", "--is-bare-repository").strip() == b"false":
+            root = self.git("rev-parse", "--show-toplevel").removesuffix(b"\n")
+            self.path = root.decode("utf-8", errors="surrogateescape")
+        self.commit = self.git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+        self.commit = self.commit.decode("ascii").strip()
+        self.source_info = {"kind": "git", "path": self.path, "ref": revision, "commit": self.commit}
+        self.files = set()
+        for entry in self.git("ls-tree", "-rz", "--full-tree", self.commit).split(b"\0"):
+            metadata, _, name = entry.partition(b"\t")
+            if metadata.startswith(b"100"):
+                self.files.add(name.decode("utf-8", errors="surrogateescape"))
+        self.reads = {}
+
+    def git(self, *args, allowed=(0,)):
+        result = subprocess.run(
+            ["git", "--no-pager", "--no-replace-objects", "-C", self.path, *args],
+            capture_output=True,
+            timeout=20,
+        )
+        if result.returncode not in allowed:
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(detail or f"git {args[0]} failed ({result.returncode})")
+        return result.stdout
+
+    def list_files(self, contains=""):
+        needle = contains.casefold()
+        paths = sorted(path for path in self.files if needle in path.casefold())
+        return {"paths": paths[:50], "total": len(paths)}
+
+    def search_code(self, query, prefix="", *, whole_word=False):
+        if not query.strip() or len(query) > 160 or "\n" in query or "\r" in query:
+            raise ValueError("Query must be a non-empty single line of at most 160 characters")
+        # Use a literal pathspec and literal search to keep source text from becoming Git options.
+        paths = [f":(top,literal){prefix}"] if prefix else []
+        match_options = ["-w"] if whole_word else []
+        hits = self.grep(query, ["-F", *match_options], paths, per_file=3)
+        matches = []
+        for hit in hits:
+            if len(matches) == 30:
+                return {"matches": matches, "truncated": True}
+            matches.append(hit)
+        return {"matches": matches, "truncated": False}
+
+    def find_references(self, symbol, prefix=""):
+        return self.search_code(symbol, prefix, whole_word=True)
+
+    def grep(self, query, options, paths, *, per_file):
+        output = self.git(
+            "grep", "-I", "-n", "-z", "--no-color", "--full-name", "--no-textconv",
+            "-m", str(per_file), *options, "-e", query, self.commit, "--", *paths, allowed=(0, 1),
+        )
+        for match in re.finditer(rb"([^\x00]+)\x00([0-9]+)\x00([^\n]*)\n", output):
+            full_path, line, text = match.groups()
+            path = full_path.split(b":", 1)[1].decode("utf-8", errors="surrogateescape")
+            if path not in self.files:
+                continue
+            yield {"path": path, "line": int(line), "preview": text[:240].decode("utf-8", errors="replace")}
+
+    def read_file(self, path, start, end):
+        if path not in self.files:
+            raise ValueError("Path is not a regular tracked file in the selected commit")
+        if type(start) is not int or type(end) is not int or not (1 <= start <= end < start + 80):
+            raise ValueError("Specify 1-based inclusive line numbers, at most 80 lines per read")
+        ref = f"{self.commit}:{path}"
+        if int(self.git("cat-file", "-s", ref)) > 2 * 1024 * 1024:
+            raise ValueError("File exceeds the 2 MiB source read limit")
+        blob = self.git("cat-file", "blob", ref)
+        if b"\0" in blob:
+            raise ValueError("Path contains binary data")
+        lines = blob.decode("utf-8", errors="replace").split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        if start > len(lines):
+            raise ValueError(f"Start is past the last line ({len(lines)})")
+        selected = lines[start - 1:end]
+        if sum(len(line) for line in selected) > 16000:
+            raise ValueError("Selected range is too long; read a smaller range")
+        read_id = f"{self.name}:R{len(self.reads) + 1}"
+        source = {
+            "path": path,
+            "start": start,
+            "end": start + len(selected) - 1,
+            "lines": selected,
+        }
+        self.reads[read_id] = source
+        return {"read_id": read_id, "repo": self.name, "file_lines": len(lines), **source}
+
+    def cite(self, reference):
+        if not isinstance(reference, dict) or set(reference) != {"read_id", "start", "end"}:
+            raise ValueError("Evidence must contain exactly read_id, start and end")
+        read_id, start, end = reference["read_id"], reference["start"], reference["end"]
+        if not isinstance(read_id, str) or read_id not in self.reads:
+            raise ValueError("Evidence must use a read_id returned by read_file")
+        source = self.reads[read_id]
+        if type(start) is not int or type(end) is not int or not (source["start"] <= start <= end <= source["end"]):
+            raise ValueError(f"Evidence range is outside {read_id}")
+        offset = start - source["start"]
+        lines = source["lines"][offset:offset + end - start + 1]
+        return {
+            "repo": self.name, "commit": self.commit, "path": source["path"],
+            "start": start, "end": end, "code": "\n".join(lines),
+        }
+
+
+class Comparison:
+    def __init__(self, target, revision, *, previous_release=False):
+        if target.source_info["kind"] != "git":
+            raise ValueError("Comparisons require a Git repository with history")
+        self.target = target
+        self.mode = "release_to_release" if previous_release else "branch_from_merge_base"
+        requested = target.git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").decode("ascii").strip()
+        base = requested if previous_release else target.git("merge-base", requested, target.commit).decode("ascii").strip()
+        self.baseline = Repository(target.path, base, "baseline")
+        self.description = {"mode": self.mode, "requested_ref": revision, "requested_commit": requested,
+                            "baseline_commit": base, "target_commit": target.commit}
+        if not previous_release:
+            self.description["merge_base"] = base
+        paths = target.git("diff", "--no-renames", "--name-only", "-z", base, target.commit, "--")
+        self.paths = [path.decode("utf-8", errors="surrogateescape") for path in paths.split(b"\0") if path]
+
+    def list_changes(self, contains="", offset=0):
+        if not isinstance(contains, str) or type(offset) is not int or offset < 0:
+            raise ValueError("Use a path substring and a non-negative offset")
+        matches = [path for path in self.paths if contains.casefold() in path.casefold()]
+        return {"changed_paths": matches[offset:offset + 40], "count": len(matches)}
+
+    def read_change(self, path, offset=0):
+        if path not in self.paths or type(offset) is not int or offset < 0:
+            raise ValueError("Use a changed path and a non-negative diff line offset")
+        if path not in self.target.files and path not in self.baseline.files:
+            raise ValueError("No regular source file on either side")
+        for repo in (self.baseline, self.target):
+            if path in repo.files and int(repo.git("cat-file", "-s", f"{repo.commit}:{path}")) > 2 * 1024 * 1024:
+                raise ValueError("File exceeds the 2 MiB diff limit")
+        patch = self.target.git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+                                self.baseline.commit, self.target.commit, "--", f":(top,literal){path}")
+        lines = patch.decode("utf-8", errors="replace").splitlines()
+        window = lines[offset:offset + 60]
+        return {"path": path, "offset": offset, "lines": [line[:400] for line in window],
+                "total_lines": len(lines), "next_offset": offset + 60 if offset + 60 < len(lines) else None}
+
+
+class Sources:
+    def __init__(self, target, upstream=None, baseline=None):
+        self.repositories = {target.name: target}
+        if upstream is not None:
+            self.repositories[upstream.name] = upstream
+        if baseline is not None:
+            self.repositories[baseline.name] = baseline
+
+    def cite(self, reference):
+        if not isinstance(reference, dict) or not isinstance(reference.get("read_id"), str):
+            raise ValueError("Evidence must contain a valid read_id")
+        repo_name, _, _ = reference["read_id"].partition(":")
+        if repo_name not in self.repositories:
+            raise ValueError("Evidence must reference a loaded repository")
+        if repo_name == "baseline":
+            raise ValueError("Current behavior requires target or matching upstream evidence")
+        return self.repositories[repo_name].cite(reference)
