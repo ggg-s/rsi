@@ -110,3 +110,5 @@ GitHub 无法访问或额度耗尽时，工具返回原因，模型可继续使�
 模型服务拒绝请求（例如 HTTP 402 余额不足）时，报告以 `interruption_reason=model_service_error` 和 `model_error.http_status` 保留实际原因及 checkpoint，不把它解释成分析没有进展。
 
 发送模型请求时，重叠源码按仓库、路径、行号合并到 `source_text`，其它位置保留读点和范围。优先发送当前项目刚请求的源码，源码正文每轮最多 24000 字符；未装入的范围明确标为 `partial` 或 `on_demand`，可用 `get_evidence` 取回，不能据此判断源码不存在。完整证据仍保留在控制器和 checkpoint。请求不再重复回放已有工具结果和完整记录，中文 JSON 使用原文。报告 `model_usage.current_run` 保存服务实际返回的用量；没有返回用量时为空，不用字符数冒充 token 数。
+
+官方 DeepSeek 接口的调查模式通过原生 `investigation_step` 函数提交同样的 `updates/calls/finish` 对象，避免让文本 JSON 过滤器处理工具调用；模型和默认思考设置不变。其它兼容服务及 `--json-mode off` 保留文本协议。源码引文和判定仍经过同一控制器校验。阶段分配放在末条用户消息的 `work_item`，静态系统指令和范围前缀保持稳定，便于服务复用缓存。

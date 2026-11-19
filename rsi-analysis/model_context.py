@@ -3,6 +3,48 @@
 import json
 
 
+INVESTIGATION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "investigation_step",
+        "description": "Submit the next investigation action: complete records, source requests, or final review.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "updates": {"type": "object", "properties": {
+                    "issues": {"type": "array", "items": {"type": "object"}},
+                    "coverage": {"type": "array", "items": {"type": "object"}},
+                }, "additionalProperties": False},
+                "calls": {"type": "array", "maxItems": 6, "items": {
+                    "type": "object", "properties": {
+                        "tool": {"type": "string", "enum": [
+                            "list_files", "read_file", "search_code", "find_references", "find_definitions",
+                            "get_evidence", "list_changes", "read_change", "get_analysis_methods",
+                            "search_community_fixes", "read_community_fix", "update_analysis_method"]},
+                        "args": {"type": "object", "properties": {
+                            "repo": {"type": "string", "enum": ["target", "upstream", "both"]},
+                            **{key: {"type": "string"} for key in (
+                                "path", "query", "prefix", "symbol", "contains", "read_id", "phase",
+                                "repository", "topic", "method_id", "expected_revision")},
+                            **{key: {"type": "integer", "minimum": 1} for key in (
+                                "start", "end", "center", "number", "page")},
+                            "offset": {"type": "integer", "minimum": 0},
+                            "read_matches": {"type": "integer", "enum": [0, 1, 2]},
+                            "whole_word": {"type": "boolean"},
+                            "paths": {"type": "array", "items": {"type": "string"}},
+                            "refinement": {"type": "object"},
+                            "evidence": {"type": "array", "items": {"type": "object"}},
+                        }, "additionalProperties": False}},
+                    "required": ["tool", "args"], "additionalProperties": False}},
+                "finish": {"type": "object", "properties": {
+                    "coverage_review": {"type": "array", "items": {"type": "object"}}},
+                    "required": ["coverage_review"], "additionalProperties": False},
+            }, "additionalProperties": False,
+        },
+    },
+}
+
+
 def compact_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 

@@ -135,6 +135,7 @@ class ConvergenceTests(unittest.TestCase):
         self.assertTrue(all(not any(message["role"] == "assistant" for message in messages)
                             for messages in captured))
         self.assertTrue(all("Current controller assignment" in messages[0]["content"] for messages in captured))
+        self.assertEqual(len({messages[0]["content"] for messages in captured}), 1)
         self.assertEqual(result["investigation_status"], "interrupted")
 
     def test_shared_guard_and_initial_hypothesis_reach_another_work_item(self):

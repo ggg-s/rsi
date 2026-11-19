@@ -16,11 +16,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
 from community_followup import investigate_community
-from convergence import ModelServiceError, evidence_excerpt, investigate
+from convergence import ModelServiceError, decode_action, evidence_excerpt, investigate
 from lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
-from model_context import compact_messages
+from model_context import INVESTIGATION_TOOL, compact_messages
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
 from repository import Comparison, Sources, discover_vllm_sources, open_repository
 
@@ -40,6 +40,7 @@ class ChatModel:
         self.model = model
         self.timeout = timeout
         self.json_object = json_mode == "on" or (json_mode == "auto" and urlsplit(url).hostname == "api.deepseek.com")
+        self.native_investigation = self.json_object and urlsplit(url).hostname == "api.deepseek.com"
         self.headers = {"Content-Type": "application/json"}
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
@@ -52,7 +53,13 @@ class ChatModel:
         messages, self.last_context_stats = compact_messages(messages)
         self.last_usage = {}
         body = {"model": self.model, "messages": messages}
-        if self.json_object:
+        native = self.native_investigation and "included_source_characters" in self.last_context_stats
+        if native:
+            messages[0] = {**messages[0], "content": messages[0]["content"] +
+                "\nTransport: invoke investigation_step with the reply object as its JSON arguments. Put source requests inside its calls array; do not invoke source tools as native functions. All original record and evidence checks still apply."}
+            body.update(tools=[INVESTIGATION_TOOL], tool_choice="auto")
+            self.last_context_stats["sent_characters"] = sum(len(message["content"]) for message in messages)
+        elif self.json_object:
             body["response_format"] = {"type": "json_object"}
         payload = json.dumps(body).encode("utf-8")
         request = Request(self.url, data=payload, headers=self.headers, method="POST")
@@ -67,7 +74,10 @@ class ChatModel:
             raise ValueError("Model response exceeded 2 MiB")
         try:
             response = json.loads(body)
-            content = response["choices"][0]["message"]["content"]
+            message = response["choices"][0]["message"]
+            if not isinstance(message, dict):
+                raise TypeError("Expected a message object")
+            content = message.get("content")
         except (ValueError, KeyError, IndexError, TypeError) as error:
             raise ValueError("Model endpoint returned an invalid chat response") from error
         usage = response.get("usage", {})
@@ -76,6 +86,20 @@ class ChatModel:
                                if type(value) is int and value >= 0}
             for key, value in self.last_usage.items():
                 self.usage_totals[key] = self.usage_totals.get(key, 0) + value
+        if native and message.get("tool_calls"):
+            actions = []
+            for call in items(message["tool_calls"], "native tool calls", minimum=1, maximum=6):
+                if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                    raise ValueError("Native tool calls need a function object")
+                function = call.get("function", {})
+                if call.get("type") != "function" or function.get("name") != "investigation_step":
+                    raise ValueError("Use investigation_step for native tool calls")
+                arguments = function.get("arguments")
+                if not isinstance(arguments, str):
+                    raise ValueError("Native function arguments must be a JSON string")
+                action = decode_action(arguments)
+                actions.append(json.dumps(action, ensure_ascii=False))
+            return "\n".join(actions)
         # JSON-mode providers can return blank content after successful transport.
         # Let the controller handle it with the same bounded retry as malformed JSON.
         if content is None or isinstance(content, str) and not content.strip():

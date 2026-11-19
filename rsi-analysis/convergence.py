@@ -429,8 +429,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             payload["resolution_check"] = {
                 "initial_question": selected.get("initial_question"),
                 "instruction": "Reconcile this exact hypothesis with shared_evidence from every phase and issue before further searching. If a verified guard or implementation rules it out, return refuted now with a whole behavior-line anchor. If still open, explain why the strongest counterevidence does not rule it out and name the single remaining distinguishing edge. Close the original hypothesis before registering a different mechanism; do not move the goalposts."}
-        assignment = json.dumps(focus, ensure_ascii=True)
-        messages = [{"role": "system", "content": prompt + "\nCurrent controller assignment: " + assignment +
+        messages = [{"role": "system", "content": prompt + "\nCurrent controller assignment is work_item in the latest user message. " +
                      "\nPrioritize this item in your next reads and updates. Other issue and coverage records are background data. Choose source locations yourself."},
                     {"role": "user", "content": json.dumps(context, ensure_ascii=True)}]
         for previous in history:

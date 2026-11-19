@@ -74,3 +74,29 @@ class ModelContextTests(unittest.TestCase):
         self.assertEqual(payload["source_text"][0]["lines"], lines)
         self.assertEqual(payload["source_text"][1]["lines"], ["1 | upstream_guard()"])
 
+    def test_native_investigation_keeps_actions_and_usage_without_json_text_filter(self):
+        client = ChatModel("https://api.deepseek.com/chat/completions", "fixture", None)
+        action = {"calls": [{"tool": "list_files", "args": {"repo": "target"}}]}
+        body = {"choices": [{"message": {"content": None, "tool_calls": [{
+            "type": "function", "function": {"name": "investigation_step", "arguments": json.dumps(action)}}]}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 5}}
+        with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(body).encode())) as send:
+            result = json.loads(client.respond(self.messages({"work_item": {"id": "I1"}})))
+        self.assertEqual(result["calls"], action["calls"])
+        self.assertEqual(client.usage_totals["prompt_tokens"], 120)
+        request = json.loads(send.call_args.args[0].data)
+        self.assertEqual(request["tools"][0]["function"]["name"], "investigation_step")
+        self.assertEqual(request["tool_choice"], "auto")
+        self.assertNotIn("response_format", request)
+        self.assertNotIn("thinking", request)
+
+    def test_native_transport_rejects_unknown_function_instead_of_guessing_action(self):
+        client = ChatModel("https://api.deepseek.com/chat/completions", "fixture", None)
+        body = {"choices": [{"message": {"content": None, "tool_calls": [{
+            "type": "function", "function": {"name": "different_function", "arguments": "{}"}}]}}],
+            "usage": {"total_tokens": 5}}
+        with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(body).encode())):
+            with self.assertRaisesRegex(ValueError, "investigation_step"):
+                client.respond(self.messages({"work_item": {"id": "I1"}}))
+        self.assertEqual(client.usage_totals["total_tokens"], 5)
+
