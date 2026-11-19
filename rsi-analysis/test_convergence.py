@@ -121,3 +121,18 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(len(action["calls"]), 1)
         with self.assertRaises(ValueError):
             decode_action('{"calls":[]} trailing prose')
+
+    def test_each_new_phase_receives_its_own_dialogue_context(self):
+        captured = []
+        class Replay:
+            def respond(self, messages):
+                captured.append(messages)
+                return json.dumps({"calls": [{"tool": "list_files", "args": {}}]})
+        with open_repository(self.source, kind="directory") as repo:
+            result = analyze(repo, Replay(), 6, community=self.community)
+        self.assertEqual([json.loads(messages[-1]["content"])["work_item"]["id"]
+                          for messages in captured], list(LIFECYCLE_PHASES))
+        self.assertTrue(all(not any(message["role"] == "assistant" for message in messages)
+                            for messages in captured))
+        self.assertTrue(all("Current controller assignment" in messages[0]["content"] for messages in captured))
+        self.assertEqual(result["investigation_status"], "interrupted")

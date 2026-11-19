@@ -172,7 +172,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     repositories = sources.repositories
     fingerprints = {name: repo.commit for name, repo in repositories.items()}
     scope = {key: context.get(key) for key in ("scenario", "scope", "comparison")}
-    history = deque(maxlen=2)
+    histories = {}
     feedback = {}
     total_calls = calls = errors = 0
     tool_history = {}
@@ -267,11 +267,15 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         if repeated_rounds >= 6:
             return result("interrupted", reason="no_new_state_or_tool_requests")
         focus = rotation.choose(issues, coverage)
+        work_key = (focus["kind"], focus.get("id"))
+        history = histories.setdefault(work_key, deque(maxlen=2))
         payload = {**state_summary(issues, coverage), "feedback": feedback, "work_item": focus}
         selected = coverage.get(focus.get("id"), {}) if focus["kind"] == "phase" else issues.get(focus.get("id"), {})
         payload["work_evidence"] = [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
                                     for ref in selected.get("evidence", [])]
-        messages = [{"role": "system", "content": prompt},
+        assignment = json.dumps(focus, ensure_ascii=True)
+        messages = [{"role": "system", "content": prompt + "\nCurrent controller assignment: " + assignment +
+                     "\nPrioritize this item in your next reads and updates. Other issue and coverage records are background data. Choose source locations yourself."},
                     {"role": "user", "content": json.dumps(context, ensure_ascii=True)}]
         for previous in history:
             messages.extend(previous)
