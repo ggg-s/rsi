@@ -34,6 +34,16 @@ use get_evidence to recover a relevant window instead of assuming it has not bee
 retains the current item's latest tool results even after rotation or invalid replies. work_reads
 restores its eight most recent source windows independently of dialogue truncation. Previously cited
 source stays in shared_evidence when an observation is replaced.
+recent_source shares the six most recently retrieved source windows across ALL work items, including
+windows nobody has cited yet. Cached reads and get_evidence retrievals also enter the requesting item's
+work_reads. These are verified source excerpts, not conclusions.
+
+When work_item.mode is assess, evaluate the just-returned source on this same item before rotating.
+Submit a complete issue or coverage update. Decide supported/refuted only if the actual evidence
+justifies it; otherwise retain open, explain the strongest counterevidence and the exact missing
+discriminating edge in observation and next_read. Do not defer an already justified decision in order
+to inspect an unrelated branch. This opportunity is bounded; further reads do not reserve endless
+assessment turns. A source read alone is not proof that the initial hypothesis is true or false.
 
 Before repeating a lookup, reconcile the initial_question with this shared source. If another phase
 has already found the guard, implementation or cleanup you were looking for, use it in the issue's

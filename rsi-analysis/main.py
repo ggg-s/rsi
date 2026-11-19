@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
 from community_followup import investigate_community
-from convergence import evidence_excerpt, investigate
+from convergence import ModelServiceError, evidence_excerpt, investigate
 from lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
@@ -54,7 +54,7 @@ class ChatModel:
             with self.opener.open(request, timeout=self.timeout) as response:
                 body = response.read(2 * 1024 * 1024 + 1)
         except HTTPError as error:
-            raise ValueError(f"Model endpoint returned HTTP {error.code}") from error
+            raise ModelServiceError(error.code) from error
         except (URLError, TimeoutError) as error:
             raise ValueError("Model endpoint was unreachable or timed out") from error
         if len(body) > 2 * 1024 * 1024:

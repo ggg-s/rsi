@@ -18,6 +18,40 @@ SOURCE_READS = ("read_file", "find_definitions", "find_references", "search_code
 RECOVERABLE = (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired)
 
 
+class ModelServiceError(ValueError):
+    """A rejected model request; keep its HTTP cause in interrupted reports."""
+
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Model endpoint returned HTTP {status}")
+
+
+def observed_reads(sources, value):
+    """Collect only verified source windows, including cached and recovered reads."""
+    found = []
+
+    def visit(node):
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+        elif isinstance(node, dict):
+            if {"read_id", "start", "end", "lines"} <= node.keys():
+                ref = {key: node[key] for key in ("read_id", "start", "end")}
+                try:
+                    sources.cite(ref)
+                except (ValueError, TypeError, KeyError):
+                    pass
+                else:
+                    if ref not in found:
+                        found.append(ref)
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    visit(child)
+
+    visit(value)
+    return found
+
+
 class WorkRotation:
     """Alternate pending phases and issues while the model chooses source locations."""
 
@@ -250,6 +284,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     work_history = []
     evidence_history, observations, item_feedback = {}, {}, {}
     repair_focus, repair_streak = None, 0
+    assessment_focus, recent_reads = None, []
 
     if resume:
         with checkpoint.open(encoding="utf-8") as file:
@@ -278,6 +313,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         item_feedback = prior.get("item_feedback", {})
         repair_focus = prior.get("repair_focus")
         repair_streak = prior.get("repair_streak", 0)
+        assessment_focus = prior.get("assessment_focus")
+        recent_reads = prior.get("recent_reads", [])
         feedback["resumed"] = True
 
     def persist():
@@ -287,6 +324,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "rotation": rotation.snapshot(), "work_history": work_history,
                 "evidence_history": evidence_history, "observations": observations,
                 "item_feedback": item_feedback, "repair_focus": repair_focus, "repair_streak": repair_streak,
+                "assessment_focus": assessment_focus, "recent_reads": recent_reads,
                 "reads": {name: [[rid, row["path"], row["start"], row["end"]] for rid, row in repo.reads.items()]
                           for name, repo in repositories.items()}})
 
@@ -310,6 +348,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "model_rounds": total_calls,
             "analysis_stats": {"current_run_model_calls": calls, "controller_errors": errors,
                                "current_run_repair_calls": sum(row.get("mode") == "repair"
+                                   for row in (work_history[-calls:] if calls else [])),
+                               "current_run_assessment_calls": sum(row.get("mode") == "assess"
                                    for row in (work_history[-calls:] if calls else []))},
             "work_history": work_history,
             "investigation_status": status,
@@ -346,10 +386,19 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             return result("interrupted", reason="time_limit")
         if repeated_rounds >= 6:
             return result("interrupted", reason="no_new_state_or_tool_requests")
+        if assessment_focus is not None:
+            pending_rows = coverage if assessment_focus["kind"] == "phase" else issues
+            if pending_rows.get(assessment_focus.get("id"), {}).get("status", "open") != "open":
+                assessment_focus = None
         if repair_focus is not None:
             focus = {**repair_focus, "mode": "repair",
                      "instruction": "Correct the rejected response for this same work item. Preserve its hypothesis and source facts. Use the exact validation errors and valid read ranges; do not replace a failed decision with a new suspicion. Read only if evidence is actually missing."}
             repair_focus = None
+        elif assessment_focus is not None:
+            focus = {**assessment_focus, "mode": "assess", "assessment": True,
+                     "instruction": "Assess the source just returned for this item before rotating. Submit its complete updated record: decide if the evidence settles the original question; otherwise explain the strongest counterevidence and the exact remaining edge. Further reads are allowed when genuinely needed. Do not turn absence of a decision into a new hypothesis."}
+            assessment_focus = None
+            repair_streak = 0
         else:
             focus = rotation.choose(issues, coverage)
             repair_streak = 0
@@ -359,9 +408,16 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         payload = {**state_summary(issues, coverage), "feedback": {
             **feedback, **item_feedback.get(memory_key, {})}, "work_item": focus,
             **evidence_context(sources, issues, coverage, evidence_history),
+            "recent_source": [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
+                              for ref in recent_reads],
             "work_observations": observations.get(memory_key, [])}
-        work_reads = list(dict.fromkeys(rid for entry in work_history
-            if (entry["kind"], entry.get("id")) == work_key for rid in entry.get("read_ids", [])))
+        work_reads = []
+        for entry in work_history:
+            if (entry["kind"], entry.get("id")) == work_key:
+                for rid in entry.get("observed_read_ids", entry.get("read_ids", [])):
+                    if rid in work_reads:
+                        work_reads.remove(rid)
+                    work_reads.append(rid)
         payload["work_reads"] = [evidence_excerpt(sources, rid,
             repositories[rid.partition(":")[0]].reads[rid]["start"],
             repositories[rid.partition(":")[0]].reads[rid]["end"]) for rid in work_reads[-8:]]
@@ -389,6 +445,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         except KeyboardInterrupt:
             persist()
             return result("interrupted", reason="operator_interrupt")
+        except ModelServiceError as error:
+            errors += 1
+            if error.status in (400, 401, 402, 403, 404, 413, 422):
+                persist()
+                return {**result("interrupted", reason="model_service_error"),
+                        "model_error": {"http_status": error.status, "message": str(error)}}
+            item_feedback[memory_key] = {"error": str(error),
+                "instruction": "Continue from the saved evidence and investigation state."}
+            repeated_rounds += 1
+            persist()
+            continue
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
             errors += 1
             feedback = {**item_feedback.get(memory_key, {}), "error": str(error)[:500],
@@ -437,10 +504,16 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             if not (entry.get("kind") == field and entry.get("id") == key)]
                         # A correction can arrive from another phase. Do not replay
                         # an obsolete rejected record when its old owner rotates back.
-                        for pending in item_feedback.values():
+                        for owner, pending in item_feedback.items():
                             if "update_errors" in pending:
+                                old_errors = pending["update_errors"]
                                 pending["update_errors"] = [entry for entry in pending["update_errors"]
                                     if not (entry.get("kind") == field and entry.get("id") == key)]
+                                if old_errors != pending["update_errors"]:
+                                    # The source transcript is stored separately. Obsolete
+                                    # assistant records must not undo a later correction.
+                                    kind, _, identifier = owner.partition(":")
+                                    histories.get((kind, identifier or None), deque()).clear()
                     except (ValueError, TypeError, KeyError) as error:
                         errors += 1
                         previous_id = (raw.get("id") or raw.get("phase")) if isinstance(raw, dict) else None
@@ -471,6 +544,18 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 recent = observations.setdefault(memory_key, [])
                 recent.append(feedback["results"])
                 del recent[:-2]
+                read_refs = observed_reads(sources, feedback["results"])
+                work_entry["observed_read_ids"] = list(dict.fromkeys(ref["read_id"] for ref in read_refs))
+                for ref in read_refs:
+                    recent_reads = [old for old in recent_reads if old["read_id"] != ref["read_id"]]
+                    recent_reads.append(ref)
+                del recent_reads[:-6]
+                # One bounded assessment after source retrieval. Its own reads
+                # cannot recursively claim another assessment slot.
+                if (read_refs and focus["kind"] in ("phase", "issue")
+                        and not focus.get("assessment") and assessment_focus is None):
+                    assessment_focus = {key: value for key, value in focus.items()
+                                        if key in ("kind", "id")}
             if "finish" in action:
                 if calls_requested or feedback.get("update_errors"):
                     raise ValueError("Review the latest reads and correct update errors before completing")
@@ -488,11 +573,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         repeated_rounds = 0 if changed else repeated_rounds + 1
         if repeated_rounds >= 2:
             feedback["progress_hint"] = "Choose a new source location or record the exact external blocker. Repeating identical reads does not advance the investigation."
-        history.append([{"role": "assistant", "content": reply[:24000]},
-                        {"role": "user", "content": json.dumps(feedback, ensure_ascii=True)}])
+        if feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"):
+            history.clear()
+        else:
+            history.append([{"role": "assistant", "content": reply[:24000]},
+                            {"role": "user", "content": json.dumps(feedback, ensure_ascii=True)}])
         item_feedback[memory_key] = {key: value for key, value in feedback.items() if key != "results"}
         if (feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors")) and repair_streak < 2:
             repair_focus = {key: value for key, value in focus.items() if key != "mode"}
             repair_streak += 1
+        elif feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"):
+            # An assessment must not extend a failed item's repair allowance.
+            assessment_focus = None
         feedback = {}
         persist()

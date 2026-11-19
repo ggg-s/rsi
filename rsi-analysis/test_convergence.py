@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from community import Community
-from convergence import WorkRotation, decode_action
+from convergence import ModelServiceError, WorkRotation, decode_action
 from lifecycle import LIFECYCLE_PHASES
 from main import analyze
 from repository import open_repository
@@ -174,7 +174,7 @@ class ConvergenceTests(unittest.TestCase):
         self.assertTrue(any(x["anchor"] == "return reject(request.key)"
                             for x in rejected["available_behavior_lines"]))
         self.assertNotIn("update_errors", prompts[3]["feedback"])
-        self.assertEqual(prompts[3]["work_item"]["id"], "prefill")
+        self.assertEqual(prompts[3]["work_item"]["id"], "scheduling")
         self.assertEqual(report["issue_summary"]["refuted"], 1)
 
     def test_repair_retries_yield_without_erasing_pending_records_or_source(self):
@@ -242,7 +242,8 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(prompts[1]["work_item"]["id"], "ingress")
         self.assertEqual(prompts[1]["work_item"]["mode"], "repair")
         self.assertEqual(prompts[1]["feedback"]["tool_errors"][0]["call"]["args"]["start"], 0)
-        self.assertEqual(prompts[2]["work_item"]["id"], "scheduling")
+        self.assertEqual(prompts[2]["work_item"]["id"], "ingress")
+        self.assertEqual(prompts[2]["work_item"]["mode"], "assess")
         self.assertNotIn("tool_errors", prompts[2]["feedback"])
 
     def test_correction_from_another_phase_removes_obsolete_rejected_record(self):
@@ -259,3 +260,77 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(prompts[-1]["work_item"]["id"], "ingress")
         self.assertEqual(prompts[-1]["feedback"].get("update_errors", []), [])
         self.assertEqual(report["issue_summary"]["refuted"], 1)
+
+    def test_uncited_source_is_assessed_then_shared_with_next_phase(self):
+        checked = {"phase": "ingress", "status": "checked", "boundaries": ["cancel before submit"],
+                   "observation": "Cancelled requests return before submit", "evidence": [self.citation]}
+        report, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"updates": {"coverage": [checked]}},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ]), 3)
+        self.assertEqual(prompts[1]["work_item"]["mode"], "assess")
+        self.assertEqual(prompts[1]["work_item"]["id"], "ingress")
+        self.assertEqual(prompts[1]["shared_evidence"], [])
+        self.assertIn("return reject(request.key)", json.dumps(prompts[1]["recent_source"]))
+        self.assertEqual(prompts[2]["work_item"]["id"], "scheduling")
+        self.assertIn("return reject(request.key)", json.dumps(prompts[2]["recent_source"]))
+        self.assertEqual(report["analysis_stats"]["current_run_assessment_calls"], 1)
+
+    def test_recovered_source_enters_requesting_item_without_recursive_assessments(self):
+        get = {"tool": "get_evidence", "args": self.citation}
+        _, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"calls": [get]},
+            {"calls": [get]},
+            {"calls": [get]},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ]), 5)
+        self.assertEqual([(p["work_item"]["id"], p["work_item"].get("mode")) for p in prompts],
+                         [("ingress", None), ("ingress", "assess"), ("scheduling", None),
+                          ("scheduling", "assess"), ("prefill", None)])
+        self.assertEqual(prompts[3]["work_reads"][0]["read_id"], "target:R1")
+        self.assertIn("return reject(request.key)", json.dumps(prompts[3]["work_reads"]))
+
+    def test_assessment_and_uncited_source_survive_checkpoint_resume(self):
+        checkpoint = self.root / "assess.json"
+        self.run_agent(iter([{
+            "calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}],
+        }]), 1, checkpoint=checkpoint)
+        _, prompts = self.run_agent(iter([{"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}}]),
+                                    1, checkpoint=checkpoint, resume=True)
+        self.assertEqual(prompts[0]["work_item"]["mode"], "assess")
+        self.assertIn("return reject(request.key)", json.dumps(prompts[0]["recent_source"]))
+
+    def test_model_service_rejection_preserves_state_and_reports_actual_cause(self):
+        class Unfunded:
+            def respond(self, messages):
+                raise ModelServiceError(402)
+        checkpoint = self.root / "unfunded.json"
+        with open_repository(self.source, kind="directory") as repo:
+            report = analyze(repo, Unfunded(), community=self.community, checkpoint=checkpoint)
+        self.assertEqual(report["model_rounds"], 1)
+        self.assertEqual(report["interruption_reason"], "model_service_error")
+        self.assertEqual(report["model_error"]["http_status"], 402)
+        self.assertTrue(checkpoint.is_file())
+
+    def test_corrected_record_is_not_replayed_through_old_assistant_dialogue(self):
+        captured = []
+        bad = {**self.issue("I1", "ingress", "open"), "status": "undecided"}
+        listing = {"calls": [{"tool": "list_files", "args": {}}]}
+        replies = iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}],
+             "updates": {"issues": [bad]}},
+            listing, listing,
+            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},
+            *[listing for _ in range(5)],
+        ])
+        class Replay:
+            def respond(self, messages):
+                captured.append(messages)
+                return json.dumps(next(replies))
+        with open_repository(self.source, kind="directory") as repo:
+            analyze(repo, Replay(), 9, community=self.community)
+        self.assertIn("undecided", captured[1][-1]["content"])
+        self.assertEqual(json.loads(captured[-1][-1]["content"])["work_item"]["id"], "ingress")
+        self.assertFalse(any("undecided" in message["content"] for message in captured[-1]))
