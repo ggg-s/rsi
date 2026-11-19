@@ -193,6 +193,33 @@ def checked_record(sources, raw, *, issue):
     return row
 
 
+def require_original_scope(row):
+    """A terminal answer must resolve the registered hypothesis, not a variant.
+
+    Scope fields are identifiers here, not prose to classify semantically. Put
+    elaborations in observations/edges and register changed conditions separately.
+    """
+    if row.get("status") not in ("supported", "refuted"):
+        return
+    changed = [name for name in ("question", "resource", "configuration")
+               if " ".join(row[name].split()) !=
+               " ".join(row.get("initial_" + name, row[name]).split())]
+    if row.get("status") == "supported" and " ".join(row["call_chain"]["configuration"].split()) != \
+            " ".join(row.get("initial_configuration", row["configuration"]).split()):
+        changed.append("call_chain.configuration")
+    if changed:
+        raise ValueError("Terminal issue changed original scope: " + ", ".join(changed) +
+                         ". Copy initial_question/resource/configuration verbatim (also into call_chain.configuration); "
+                         "resolve that original hypothesis first. Put elaboration in observation and register "
+                         "a different configuration or mechanism under a separate issue ID.")
+
+
+def bind_issue_scope(row, previous):
+    for name in ("question", "resource", "configuration"):
+        row["initial_" + name] = previous.get("initial_" + name, previous.get(name, row[name]))
+    require_original_scope(row)
+
+
 def state_summary(issues, coverage):
     def summary(row):
         result = {key: row[key] for key in ("status", "observation", "id", "phase", "question",
@@ -394,6 +421,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     repair_focus, repair_streak = None, 0
     assessment_focus = None
     seen_observations = {}
+    scope_reviews = []
 
     if resume:
         with checkpoint.open(encoding="utf-8") as file:
@@ -412,7 +440,23 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     raise ValueError("Checkpoint initial source window no longer matches")
         for field, state in (("issues", issues), ("coverage", coverage)):
             for identifier, raw in prior[field].items():
-                state[identifier] = checked_record(sources, raw, issue=field == "issues")
+                row = checked_record(sources, raw, issue=field == "issues")
+                if field == "issues":
+                    try:
+                        require_original_scope(row)
+                    except ValueError as error:
+                        # Preserve the model's old verdict as a rejected record.
+                        # Reopening for review is not an automatic refutation.
+                        scope_reviews.append((identifier, raw, error))
+                        raw = {**raw, "status": "open", "next_read":
+                            "Reassess the original registered scope using the saved evidence; "
+                            "read more only if that original hypothesis has a missing edge."}
+                        for name in ("question", "resource", "configuration"):
+                            raw[name] = row["initial_" + name]
+                        for name in ("decision", "anchor", "call_chain", "countercheck", "blocker"):
+                            raw.pop(name, None)
+                        row = checked_record(sources, raw, issue=True)
+                state[identifier] = row
                 saved[field][identifier] = raw
         total_calls = prior["model_calls"]
         rotation = WorkRotation(prior.get("rotation"))
@@ -437,6 +481,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 restored.append(messages)
             histories[(kind, identifier or None)] = restored
         seen_observations = {key: set(values) for key, values in prior.get("seen_observations", {}).items()}
+        for identifier, raw, error in scope_reviews:
+            pending = item_feedback.setdefault("issue:" + identifier, {})
+            entries = pending.setdefault("update_errors", [])
+            entries[:] = [entry for entry in entries if entry.get("id") != identifier]
+            entries.append({"id": identifier, "kind": "issues", **correction_record(sources, raw, error)})
+            if repair_focus is None:
+                repair_focus = {"kind": "issue", "id": identifier, "assessment": True}
         feedback["resumed"] = True
 
     def persist():
@@ -610,8 +661,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             if previous.get("status") in ("supported", "refuted") and row["status"] == "open":
                                 if not row.get("reopen_reason") or not raw.get("countercheck"):
                                     raise ValueError("Reopening a decided hypothesis needs reopen_reason and an explicit countercheck under the original scope")
-                            for name in ("question", "resource", "configuration"):
-                                row["initial_" + name] = previous.get("initial_" + name, row[name])
+                            bind_issue_scope(row, previous)
                             if previous.get("countercheck") and "countercheck" not in row:
                                 row["countercheck"] = previous["countercheck"]
                                 if row["countercheck"]["outcome"] == "refutes" and row["status"] != "refuted":

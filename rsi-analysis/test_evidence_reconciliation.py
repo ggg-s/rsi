@@ -116,10 +116,81 @@ class ReconciliationTests(unittest.TestCase):
             {'calls': [{'tool': 'read_file', 'args': {'path': 'engine.py', 'start': 1, 'end': 4}}]},
             {'updates': {'coverage': [self.coverage('ingress'), guard], 'issues': [original]}},
             {'updates': {'issues': [changed]}},
-        ]), 3)
+            {'updates': {'issues': [self.issue('H1', 'ingress', 'refuted')]}},
+        ]), 4)
         self.assertIn('return reject(request.key)', json.dumps(prompts[2]['evidence_updates']))
+        self.assertIn('changed original scope', prompts[3]['feedback']['update_errors'][0]['error'])
         self.assertEqual(report['issues'][0]['initial_resource'], original['resource'])
         self.assertEqual(report['issues'][0]['initial_configuration'], original['configuration'])
+        self.assertEqual(report['issue_summary']['refuted'], 1)
+
+    def supported(self, key, configuration='default'):
+        row = {**self.issue(key, 'ingress', 'supported'), 'configuration': configuration,
+               'decision': 'Submission violates the hypothetical fixture contract',
+               'call_chain': {'resource': 'request.key', 'configuration': configuration, 'edges': {
+                   name: {'identity': 'request.key', 'observation': 'Fixture handoff',
+                          'evidence': self.citation, 'anchor': 'submit(request.key)'}
+                   for name in ('activation', 'producer', 'handoff', 'consumer', 'guard')}}}
+        return row
+
+    def test_other_configuration_cannot_support_the_original_hypothesis(self):
+        report, prompts = self.run_agent(iter([
+            {'calls': [{'tool': 'read_file', 'args': {'path': 'engine.py', 'start': 1, 'end': 4}}]},
+            {'updates': {'issues': [self.issue('H1', 'ingress', 'open')],
+                         'coverage': [self.coverage('ingress')]}},
+            {'updates': {'issues': [self.supported('H1', 'manual reset')]}},
+            {'updates': {'issues': [self.issue('H1', 'ingress', 'refuted'),
+                                    self.supported('H2', 'manual reset')]}},
+        ]), 4)
+        self.assertIn('changed original scope', prompts[3]['feedback']['update_errors'][0]['error'])
+        self.assertEqual({r['id']: r['status'] for r in report['issues']},
+                         {'H1': 'refuted', 'H2': 'supported'})
+        self.assertEqual(report['pending_corrections'], [])
+
+    def test_changing_open_scope_does_not_redefine_the_final_question(self):
+        changed = {**self.issue('H1', 'ingress', 'open'), 'configuration': 'manual reset'}
+        report, _ = self.run_agent(iter([
+            {'calls': [{'tool': 'read_file', 'args': {'path': 'engine.py', 'start': 1, 'end': 4}}]},
+            {'updates': {'issues': [self.issue('H1', 'ingress', 'open')],
+                         'coverage': [self.coverage('ingress')]}},
+            {'updates': {'issues': [changed]}},
+            {'updates': {'issues': [self.supported('H1', 'manual reset')]}},
+        ]), 4)
+        self.assertEqual(report['issue_summary']['supported'], 0)
+        self.assertEqual(report['issues'][0]['initial_configuration'], 'default')
+        self.assertIn('changed original scope', report['pending_corrections'][0]['error'])
+
+    def test_call_chain_cannot_hide_a_different_activation_configuration(self):
+        changed = self.supported('H1')
+        changed['call_chain']['configuration'] = 'manual reset'
+        report, _ = self.run_agent(iter([
+            {'calls': [{'tool': 'read_file', 'args': {'path': 'engine.py', 'start': 1, 'end': 4}}]},
+            {'updates': {'issues': [changed], 'coverage': [self.coverage('ingress')]}},
+        ]), 2)
+        self.assertEqual(report['issue_summary']['supported'], 0)
+        self.assertIn('call_chain.configuration', report['pending_corrections'][0]['error'])
+
+    def test_legacy_checkpoint_verdict_with_changed_scope_requires_review(self):
+        checkpoint = self.root / 'legacy.json'
+        self.run_agent(iter([
+            {'calls': [{'tool': 'read_file', 'args': {'path': 'engine.py', 'start': 1, 'end': 4}}]},
+            {'updates': {'issues': [self.issue('H1', 'ingress', 'refuted')],
+                         'coverage': [self.coverage('ingress')]}},
+        ]), 2, checkpoint=checkpoint)
+        old = json.loads(checkpoint.read_text())
+        old['issues']['H1']['configuration'] = 'manual reset'
+        checkpoint.write_text(json.dumps(old))
+        report, _ = self.run_agent(iter([]), 0, checkpoint=checkpoint, resume=True)
+        self.assertEqual(report['analysis_stats']['current_run_model_calls'], 0)
+        self.assertEqual(report['issue_summary']['refuted'], 0)
+        self.assertEqual(report['issues'][0]['status'], 'open')
+        self.assertEqual(report['issues'][0]['configuration'], 'default')
+        self.assertEqual(report['pending_corrections'][0]['record']['configuration'], 'manual reset')
+        corrected, _ = self.run_agent(iter([
+            {'updates': {'issues': [self.issue('H1', 'ingress', 'refuted')]}},
+        ]), 1, checkpoint=checkpoint, resume=True)
+        self.assertEqual(corrected['issue_summary']['refuted'], 1)
+        self.assertEqual(corrected['pending_corrections'], [])
 
     def test_a_cutoff_reports_rejected_verdict_instead_of_hiding_it(self):
         raw = self.issue('H1', 'ingress', 'refuted')

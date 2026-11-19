@@ -62,6 +62,11 @@ update the assigned phase. When an assessed issue stays open, include counterche
 Use outcome does_not_refute when source establishes why a guard is insufficient; use refutes only
 with status refuted. Explain the single remaining discriminating edge in next_read. Keep the original
 question, resource and configuration in scope; additional independent mechanisms need separate IDs.
+For a terminal issue, copy initial_question, initial_resource and initial_configuration verbatim into
+question, resource and configuration. The supported call_chain.configuration must use that same
+initial_configuration. Put clarifications in observation and edge observations. A guard that rules
+out the initial configuration requires a decision about that configuration, even if another setup
+can fail. Register the other setup separately; it cannot establish support for the original issue.
 
 Before repeating a lookup, reconcile the initial_question with this shared source. If another phase
 has already found the guard, implementation or cleanup you were looking for, use it in the issue's

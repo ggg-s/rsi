@@ -12,7 +12,8 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from convergence import checked_record, evidence_context, evidence_excerpt, focus_evidence, record_evidence, state_summary
+from convergence import (bind_issue_scope, checked_record, decode_action, evidence_context, evidence_excerpt,
+                         focus_evidence, record_evidence, require_original_scope, state_summary)
 from model_context import compact_messages
 from repository import Repository, Sources
 
@@ -72,8 +73,12 @@ def review(directory, archive_path, baseline_ref):
     for raw in initial['issues'].values():
         before[raw['id']] = old['checked_record'](sources, raw, issue=True)
         after[raw['id']] = checked_record(sources, raw, issue=True)
-    replies = {row['turn']: json.loads(row['response']) for row in
-               map(json.loads, (directory / 'responses.jsonl').read_text().splitlines())}
+    replies, invalid_replies = {}, []
+    for row in map(json.loads, (directory / 'responses.jsonl').read_text().splitlines()):
+        try:
+            replies[row['turn']] = decode_action(row['response'])
+        except (ValueError, TypeError, KeyError) as error:
+            invalid_replies.append({'turn': row['turn'], 'error': str(error)})
     history = checkpoint['work_history'][-report['analysis_stats']['current_run_model_calls']:]
     for turn, work in enumerate(history, 1):
         action = replies.get(turn, {})
@@ -84,6 +89,8 @@ def review(directory, archive_path, baseline_ref):
                 for name, validator, state in (('before', old['checked_record'], before), ('after', checked_record, after)):
                     try:
                         row = validator(sources, raw, issue=field == 'issues')
+                        if name == 'after' and field == 'issues':
+                            bind_issue_scope(row, state.get(row['id'], {}))
                     except (ValueError, TypeError, KeyError) as error:
                         outcome[name] = {'accepted': False, 'error': str(error)}
                     else:
@@ -94,6 +101,14 @@ def review(directory, archive_path, baseline_ref):
         for rid in work.get('read_ids', []):
             sources.repositories[rid.partition(':')[0]].activate(rid)
     issues = {key: checked_record(sources, row, issue=True) for key, row in checkpoint['issues'].items()}
+    scope_reviews = []
+    for identifier, row in issues.items():
+        try:
+            require_original_scope(row)
+        except ValueError as error:
+            scope_reviews.append({'id': identifier, 'recorded_status': row['status'], 'error': str(error),
+                                  'initial_configuration': row['initial_configuration'],
+                                  'recorded_configuration': row['configuration']})
     coverage = {key: checked_record(sources, row, issue=False) for key, row in checkpoint['coverage'].items()}
     shared = evidence_context(sources, issues, coverage, checkpoint['evidence_history'])
     context_cases = []
@@ -125,14 +140,23 @@ def review(directory, archive_path, baseline_ref):
     missing = [row['call'] for row in assessments if not any(
         update['id'] == row['id'] and update['kind'] == ('issues' if row['kind'] == 'issue' else 'coverage')
         for update in row['updated'])]
+    accepted_terminals = []
+    for row in after.values():
+        try:
+            require_original_scope(row)
+        except ValueError:
+            continue
+        if row['status'] in ('refuted', 'supported'):
+            accepted_terminals.append(row['id'])
     return {'mode': 'offline_fixed_reply_record_validation', 'model_requests': 0,
             'baseline_ref': baseline_ref, 'snapshots': archive['snapshots'],
+            'invalid_replies': invalid_replies, 'checkpoint_scope_reviews': scope_reviews,
             'archive_sha256': hashlib.sha256(archive_bytes).hexdigest(),
             'observed_assessments': len(assessments), 'assessments_without_assigned_update': missing,
             'validation_error_counts_before': dict(Counter(row['before']['error'] for row in records if not row['before']['accepted'])),
             'validation_error_counts_after': dict(Counter(row['after']['error'] for row in records if not row['after']['accepted'])),
             'terminal_issues_before': [row['id'] for row in before.values() if row['status'] in ('refuted', 'supported')],
-            'terminal_issues_after': [row['id'] for row in after.values() if row['status'] in ('refuted', 'supported')],
+            'terminal_issues_after': accepted_terminals,
             'changed_acceptance': [row for row in records if row['before']['accepted'] != row['after']['accepted']],
             'checkpoint_context_reconstruction': context_cases,
             'limitations': ['Fixed recorded replies do not simulate new model decisions or prove future blind-run performance.',
