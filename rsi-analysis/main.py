@@ -20,6 +20,7 @@ from convergence import ModelServiceError, evidence_excerpt, investigate
 from lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
 from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
+from model_context import compact_messages
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
 from repository import Comparison, Sources, discover_vllm_sources, open_repository
 
@@ -43,8 +44,13 @@ class ChatModel:
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
         self.opener = build_opener(NoRedirect())
+        self.last_usage = {}
+        self.usage_totals = {}
+        self.last_context_stats = {}
 
     def respond(self, messages):
+        messages, self.last_context_stats = compact_messages(messages)
+        self.last_usage = {}
         body = {"model": self.model, "messages": messages}
         if self.json_object:
             body["response_format"] = {"type": "json_object"}
@@ -60,9 +66,16 @@ class ChatModel:
         if len(body) > 2 * 1024 * 1024:
             raise ValueError("Model response exceeded 2 MiB")
         try:
-            content = json.loads(body)["choices"][0]["message"]["content"]
+            response = json.loads(body)
+            content = response["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError) as error:
             raise ValueError("Model endpoint returned an invalid chat response") from error
+        usage = response.get("usage", {})
+        if isinstance(usage, dict):
+            self.last_usage = {key: value for key, value in usage.items()
+                               if type(value) is int and value >= 0}
+            for key, value in self.last_usage.items():
+                self.usage_totals[key] = self.usage_totals.get(key, 0) + value
         # JSON-mode providers can return blank content after successful transport.
         # Let the controller handle it with the same bounded retry as malformed JSON.
         if content is None or isinstance(content, str) and not content.strip():

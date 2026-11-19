@@ -1,0 +1,76 @@
+"""Check transmitted evidence remains traceable after packing overlapping reads."""
+
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from main import ChatModel
+from model_context import compact_messages
+
+
+class ModelContextTests(unittest.TestCase):
+    def messages(self, payload):
+        return [{"role": "system", "content": "Investigate"},
+                {"role": "user", "content": json.dumps({"scope": "同一源码"})},
+                {"role": "assistant", "content": json.dumps({"calls": [{"tool": "read_file", "args": {"path": "a.py"}}]})},
+                {"role": "user", "content": json.dumps(payload)}]
+
+    def read(self, rid, start, lines):
+        return {"repo": "target", "read_id": rid, "path": "a.py", "start": start,
+                "end": start + len(lines) - 1, "lines": lines}
+
+    def test_overlapping_source_is_sent_once_and_read_ids_remain_available(self):
+        a = self.read("target:R1", 1, ["1 | value = 1", "2 | return value"])
+        b = self.read("target:R2", 2, ["2 | return value", "3 | cleanup()"])
+        original = self.messages({"work_item": {"id": "I1"}, "work_evidence": [a],
+                                  "work_reads": [b], "shared_evidence": [a]})
+        packed, stats = compact_messages(original)
+        payload = json.loads(packed[-1]["content"])
+        self.assertEqual(payload["source_text"][0]["lines"],
+                         ["1 | value = 1", "2 | return value", "3 | cleanup()"])
+        self.assertEqual(payload["work_reads"][0]["read_id"], "target:R2")
+        self.assertEqual(payload["work_reads"][0]["source_text"], "included")
+        self.assertIn('"lines"', original[-1]["content"])
+        self.assertEqual(payload["recent_requests"][0][0]["tool"], "read_file")
+        self.assertEqual(len(packed), 3)
+        self.assertNotIn('\\u', packed[1]["content"])
+
+    def test_budget_prioritizes_requested_counterevidence_and_marks_omissions(self):
+        guard = self.read("target:R2", 2, ["2 | if cancelled: return"])
+        older = self.read("target:R1", 1, ["1 | submit()"])
+        packed, stats = compact_messages(self.messages({
+            "work_item": {"id": "I1"}, "work_observations": [[{"result": guard}]],
+            "shared_evidence": [older],
+        }), source_budget=len(guard["lines"][0]))
+        payload = json.loads(packed[-1]["content"])
+        self.assertEqual(payload["source_text"][0]["lines"], guard["lines"])
+        self.assertEqual(payload["shared_evidence"][0]["source_text"], "on_demand")
+        self.assertLessEqual(stats["included_source_characters"], len(guard["lines"][0]))
+        self.assertIn("not absent", payload["source_delivery"]["instruction"])
+
+    def test_wire_usage_is_recorded_even_for_a_blank_billed_reply(self):
+        client = ChatModel("http://local.test/chat/completions", "fixture", None)
+        body = {"choices": [{"message": {"content": ""}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 5, "total_tokens": 125,
+                          "prompt_cache_hit_tokens": 80, "ignored_flag": True}}
+        with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(body).encode())):
+            self.assertEqual(client.respond(self.messages({"work_item": {"id": "I1"}})), "")
+        self.assertEqual(client.usage_totals["total_tokens"], 125)
+        self.assertEqual(client.last_usage["prompt_cache_hit_tokens"], 80)
+        self.assertNotIn("ignored_flag", client.last_usage)
+
+    def test_repeated_large_reads_shrink_without_merging_different_repositories(self):
+        lines = [f"{i} | field_{i} = " + "x" * 80 for i in range(1, 41)]
+        read = self.read("target:R1", 1, lines)
+        upstream = {**self.read("upstream:R1", 1, ["1 | upstream_guard()"]), "repo": "upstream"}
+        packed, stats = compact_messages(self.messages({
+            "work_item": {"id": "I1"}, "work_reads": [read] * 4,
+            "shared_evidence": [read] * 4 + [upstream],
+        }))
+        self.assertLess(stats["sent_characters"], stats["original_characters"] / 2)
+        payload = json.loads(packed[-1]["content"])
+        self.assertEqual(len(payload["source_text"]), 2)
+        self.assertEqual(payload["source_text"][0]["lines"], lines)
+        self.assertEqual(payload["source_text"][1]["lines"], ["1 | upstream_guard()"])
+

@@ -37,6 +37,11 @@ source stays in shared_evidence when an observation is replaced.
 recent_source shares the six most recently retrieved source windows across ALL work items, including
 windows nobody has cited yet. Cached reads and get_evidence retrievals also enter the requesting item's
 work_reads. These are verified source excerpts, not conclusions.
+On the chat transport, source text is pooled in top-level source_text by repo/path and numbered line;
+the original fields retain each read_id/start/end and an included/partial/on_demand marker. Match the
+pool's file and line numbers to those ranges. Do not fetch text again if it is already in the pool.
+Omitted text is recoverable with get_evidence and never proves source absence. Cite the original read
+coordinates, not a newly invented ID for the pool. Full controller evidence remains unchanged.
 
 When work_item.mode is assess, evaluate the just-returned source on this same item before rotating.
 Submit a complete issue or coverage update. Decide supported/refuted only if the actual evidence

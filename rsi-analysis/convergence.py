@@ -346,6 +346,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 any(reference["repo"] == name for reference in row["evidence"])
             ]} for name, paths in inspected.items() if name != "baseline"},
             "model_rounds": total_calls,
+            "model_usage": {"current_run": getattr(model, "usage_totals", {})},
             "analysis_stats": {"current_run_model_calls": calls, "controller_errors": errors,
                                "current_run_repair_calls": sum(row.get("mode") == "repair"
                                    for row in (work_history[-calls:] if calls else [])),
