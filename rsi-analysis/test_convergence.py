@@ -357,18 +357,25 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(report["work_history"][3]["new_windows"], 0)
         self.assertEqual(report["issue_summary"]["refuted"], 1)
 
-    def test_reported_token_budget_stops_next_request_and_keeps_checkpoint(self):
-        checkpoint = self.root / "budget.json"
+    def test_reported_usage_does_not_stop_the_investigation(self):
+        checkpoint = self.root / "usage.json"
+        complete = {"updates": {"coverage": [self.coverage(phase) for phase in LIFECYCLE_PHASES]},
+                    "finish": {"coverage_review": [{"phase": phase, "observation": "Fixture reviewed"}
+                                                   for phase in LIFECYCLE_PHASES]}}
         class Metered:
             usage_totals = {}
+            calls = 0
             def respond(self, messages):
-                self.usage_totals = {"total_tokens": 100}
-                return json.dumps({"calls": [{"tool": "read_file", "args": {
-                    "path": "engine.py", "start": 1, "end": 4}}]})
+                self.calls += 1
+                self.usage_totals = {"total_tokens": self.calls * 1000000}
+                if self.calls == 1:
+                    return json.dumps({"calls": [{"tool": "read_file", "args": {
+                        "path": "engine.py", "start": 1, "end": 4}}]})
+                return json.dumps(complete)
         with open_repository(self.source, kind="directory") as repo:
-            report = analyze(repo, Metered(), community=self.community, checkpoint=checkpoint, max_model_tokens=80)
-        self.assertEqual(report["model_rounds"], 1)
-        self.assertEqual(report["interruption_reason"], "model_token_limit")
-        self.assertEqual(report["model_usage"]["current_run"]["total_tokens"], 100)
-        self.assertTrue(report["model_token_budget"]["usage_available"])
+            report = analyze(repo, Metered(), community=self.community, checkpoint=checkpoint)
+        self.assertEqual(report["model_rounds"], 2)
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertEqual(report["model_usage"]["current_run"]["total_tokens"], 2000000)
+        self.assertTrue(all(value is None for value in report["run_limits"].values()))
         self.assertTrue(checkpoint.is_file())
