@@ -18,6 +18,61 @@ SOURCE_READS = ("read_file", "find_definitions", "find_references", "search_code
 RECOVERABLE = (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired)
 
 
+class WorkRotation:
+    """Alternate pending phases and issues while the model chooses source locations."""
+
+    def __init__(self, saved=None):
+        saved = saved or {}
+        self.phases = deque(saved.get("phases", LIFECYCLE_PHASES))
+        self.issues = deque(saved.get("issues", []))
+        self.last_kind = saved.get("last_kind", "issue")
+
+    def snapshot(self):
+        return {"phases": list(self.phases), "issues": list(self.issues), "last_kind": self.last_kind}
+
+    def choose(self, issues, coverage):
+        for identifier in issues:
+            if identifier not in self.issues:
+                self.issues.append(identifier)
+        order = ("phase", "issue") if self.last_kind == "issue" else ("issue", "phase")
+        for kind in order:
+            queue = self.phases if kind == "phase" else self.issues
+            for _ in range(len(queue)):
+                identifier = queue.popleft()
+                queue.append(identifier)
+                row = coverage.get(identifier, {}) if kind == "phase" else issues[identifier]
+                if row.get("status", "open") == "open":
+                    self.last_kind = kind
+                    return {"kind": kind, "id": identifier,
+                            "instruction": "Advance this work item with a decisive source inspection or an evidence-backed update. Choose queries and locations yourself. Register independent mechanisms under separate IDs."}
+        return {"kind": "coverage_review", "instruction": "Recheck all phases for overlooked handoffs and exceptional branches, and register new concrete issues before finishing."}
+
+
+def decode_action(reply):
+    """Accept concatenated protocol objects without discarding their updates or reads."""
+    decoder = json.JSONDecoder()
+    rest = reply.strip()
+    result = {"updates": {}, "calls": []}
+    if not rest:
+        raise ValueError("Return one JSON object")
+    while rest:
+        part, end = decoder.raw_decode(rest)
+        if not isinstance(part, dict) or part.keys() - {"updates", "calls", "finish"}:
+            raise ValueError("Use only updates, calls and finish")
+        updates = part.get("updates", {})
+        if not isinstance(updates, dict) or updates.keys() - {"issues", "coverage"}:
+            raise ValueError("updates must contain issue and coverage lists")
+        for field, rows in updates.items():
+            result["updates"].setdefault(field, []).extend(items(rows, field, maximum=16))
+        result["calls"].extend(items(part.get("calls", []), "calls", maximum=6))
+        if "finish" in part:
+            if "finish" in result:
+                raise ValueError("Submit only one final coverage review")
+            result["finish"] = part["finish"]
+        rest = rest[end:].strip()
+    return result
+
+
 def citations(sources, value, *, required=False):
     return [{"read_id": ref["read_id"], **sources.cite(ref)}
             for ref in items(value, "evidence", minimum=int(required), maximum=8)]
@@ -46,6 +101,7 @@ def checked_record(sources, raw, *, issue):
         row["id"] = identifier
         for key in ("question", "resource", "configuration"):
             row[key] = text_field(raw.get(key), key)
+        row["initial_question"] = text_field(raw.get("initial_question", row["question"]), "initial question")
     else:
         row["boundaries"] = [text_field(entry, "boundary") for entry in
                              items(raw.get("boundaries", []), "boundaries", minimum=int(status == "checked"), maximum=16)]
@@ -121,6 +177,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     total_calls = calls = errors = 0
     tool_history = {}
     repeated_rounds = 0
+    rotation = WorkRotation()
+    work_history = []
 
     if resume:
         with checkpoint.open(encoding="utf-8") as file:
@@ -142,12 +200,15 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 state[identifier] = checked_record(sources, raw, issue=field == "issues")
                 saved[field][identifier] = raw
         total_calls = prior["model_calls"]
+        rotation = WorkRotation(prior.get("rotation"))
+        work_history = prior.get("work_history", [])
         feedback["resumed"] = True
 
     def persist():
         if checkpoint is not None:
             write_checkpoint(checkpoint, {"version": 1, "snapshots": fingerprints, "scope": scope, **saved,
                 "model_calls": total_calls,
+                "rotation": rotation.snapshot(), "work_history": work_history,
                 "reads": {name: [[rid, row["path"], row["start"], row["end"]] for rid, row in repo.reads.items()]
                           for name, repo in repositories.items()}})
 
@@ -170,6 +231,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             ]} for name, paths in inspected.items() if name != "baseline"},
             "model_rounds": total_calls,
             "analysis_stats": {"current_run_model_calls": calls, "controller_errors": errors},
+            "work_history": work_history,
             "investigation_status": status,
             "review_status": "complete" if status == "converged" and not incomplete and not counts["blocked"] else "partial",
             "coverage": rows,
@@ -204,7 +266,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             return result("interrupted", reason="time_limit")
         if repeated_rounds >= 6:
             return result("interrupted", reason="no_new_state_or_tool_requests")
-        payload = {**state_summary(issues, coverage), "feedback": feedback}
+        focus = rotation.choose(issues, coverage)
+        payload = {**state_summary(issues, coverage), "feedback": feedback, "work_item": focus}
+        selected = coverage.get(focus.get("id"), {}) if focus["kind"] == "phase" else issues.get(focus.get("id"), {})
+        payload["work_evidence"] = [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
+                                    for ref in selected.get("evidence", [])]
         messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": json.dumps(context, ensure_ascii=True)}]
         for previous in history:
@@ -212,6 +278,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         messages.append({"role": "user", "content": json.dumps(payload, ensure_ascii=True)})
         calls += 1
         total_calls += 1
+        work_entry = {"call": total_calls, "kind": focus["kind"], "id": focus.get("id"),
+                      "updated": [], "calls": [], "new_windows": 0}
+        work_history.append(work_entry)
         try:
             reply = model.respond(messages)
         except KeyboardInterrupt:
@@ -226,10 +295,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
 
         feedback = {}
         changed = False
+        reads_before = sum(len(repo.reads) for repo in repositories.values())
         try:
-            action = json.loads(reply)
-            if not isinstance(action, dict):
-                raise ValueError("Return one JSON object")
+            action = decode_action(reply)
             updates = action.get("updates", {})
             if not isinstance(updates, dict) or updates.keys() - saved.keys():
                 raise ValueError("updates may contain only issues and coverage")
@@ -238,14 +306,27 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     try:
                         row = checked_record(sources, raw, issue=field == "issues")
                         key = row["id"] if field == "issues" else row["phase"]
-                        changed |= state.get(key) != row
-                        state[key], saved[field][key] = row, raw
+                        if field == "issues":
+                            row["initial_question"] = state.get(key, {}).get("initial_question", row["question"])
+                        previous = state.get(key, {})
+                        # Rephrasing the same question does not count as new evidence.
+                        previous_evidence = {(ref["repo"], ref["path"], ref["start"], ref["end"])
+                                             for ref in previous.get("evidence", [])}
+                        new_evidence = {(ref["repo"], ref["path"], ref["start"], ref["end"])
+                                        for ref in row["evidence"]}
+                        changed |= (previous.get("status") != row["status"] or
+                                    bool(new_evidence - previous_evidence) or
+                                    previous.get("blocker") != row.get("blocker"))
+                        state[key] = row
+                        saved[field][key] = {**raw, "initial_question": row["initial_question"]} if field == "issues" else raw
+                        work_entry["updated"].append({"kind": field, "id": key, "status": row["status"]})
                     except (ValueError, TypeError, KeyError) as error:
                         errors += 1
                         previous_id = (raw.get("id") or raw.get("phase")) if isinstance(raw, dict) else None
                         feedback.setdefault("update_errors", []).append({"id": previous_id, "error": str(error)[:500]})
             calls_requested = items(action.get("calls", []), "calls", maximum=6)
             if calls_requested:
+                work_entry["calls"] = [call.get("tool") for call in calls_requested if isinstance(call, dict)]
                 feedback["results"] = []
                 for call in calls_requested:
                     cacheable = isinstance(call, dict) and call.get("tool") in (*SOURCE_READS, "get_evidence")
@@ -269,6 +350,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         except RECOVERABLE + (AttributeError,) as error:
             errors += 1
             feedback["error"] = str(error)[:500]
+        work_entry["new_windows"] = sum(len(repo.reads) for repo in repositories.values()) - reads_before
         repeated_rounds = 0 if changed else repeated_rounds + 1
         if repeated_rounds >= 2:
             feedback["progress_hint"] = "Choose a new source location or record the exact external blocker. Repeating identical reads does not advance the investigation."

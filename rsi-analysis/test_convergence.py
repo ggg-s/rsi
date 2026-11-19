@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from community import Community
+from convergence import WorkRotation, decode_action
 from lifecycle import LIFECYCLE_PHASES
 from main import analyze
 from repository import open_repository
@@ -96,3 +97,27 @@ class ConvergenceTests(unittest.TestCase):
             file.write("# Changed after checkpoint\n")
         with self.assertRaisesRegex(ValueError, "same source commits"):
             self.run_agent(iter([]), 1, checkpoint=checkpoint, resume=True)
+
+    def test_rotation_serves_all_phases_and_open_issues_and_resumes_its_position(self):
+        rotation = WorkRotation()
+        issues = {key: {"status": "open"} for key in ("I1", "I2", "I3")}
+        coverage = {}
+        selected = [rotation.choose(issues, coverage) for _ in range(12)]
+        self.assertEqual({row["id"] for row in selected if row["kind"] == "phase"}, set(LIFECYCLE_PHASES))
+        self.assertEqual({row["id"] for row in selected if row["kind"] == "issue"}, set(issues))
+        self.assertTrue(all(a["kind"] != b["kind"] for a, b in zip(selected, selected[1:])))
+        restored = WorkRotation(rotation.snapshot())
+        self.assertEqual(restored.choose(issues, coverage), rotation.choose(issues, coverage))
+        issues["I1"]["status"] = "refuted"
+        coverage["ingress"] = {"status": "checked"}
+        following = [restored.choose(issues, coverage) for _ in range(12)]
+        self.assertNotIn("I1", [row["id"] for row in following])
+        self.assertNotIn("ingress", [row["id"] for row in following])
+
+    def test_concatenated_updates_and_calls_are_kept_together(self):
+        action = decode_action(json.dumps({"updates": {"issues": [{"id": "I1"}]}}) +
+                               json.dumps({"calls": [{"tool": "read_file", "args": {"path": "engine.py", "center": 2}}]}))
+        self.assertEqual(action["updates"]["issues"], [{"id": "I1"}])
+        self.assertEqual(len(action["calls"]), 1)
+        with self.assertRaises(ValueError):
+            decode_action('{"calls":[]} trailing prose')

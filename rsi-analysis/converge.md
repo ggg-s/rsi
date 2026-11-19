@@ -19,6 +19,14 @@ pick actual caller/definition hits yourself and open their source before citing.
 definitions when simple references hit imports or comments. If no useful candidates appear, adjust the
 query, switch repository or inspect the caller; failed lookup alone cannot establish external blockage.
 
+The controller supplies work_item, alternating pending phases and registered open issues. Advance that
+item on this turn. You may batch useful reads for other items and register new suspicions at the same
+time. Decide the exact query, symbol, caller and source locations yourself. The current item's cited
+source is restored in work_evidence. Explain a concrete missing edge or decisive countercheck, then
+inspect it. Keep a stable ID for the same hypothesis. A different failure mechanism gets its own ID.
+Return one complete JSON object even when you submit updates and calls together. Avoid adding a
+second JSON object after the first.
+
 Reply shape:
 {"updates":{"issues":[],"coverage":[]},"calls":[{"tool":"search_code","args":{"repo":"target","query":"literal"}}]}
 Both fields are optional. Up to six calls and up to sixteen updates per list are accepted per response.
