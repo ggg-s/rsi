@@ -85,8 +85,8 @@ def compact_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def compact_messages(messages, source_budget=24000):
-    """Keep coordinates for all reads, prioritizing current source within a text budget."""
+def compact_messages(messages):
+    """Deduplicate source losslessly without truncating source or dialogue history."""
     original_size = sum(len(message["content"]) for message in messages)
     stats = {"original_characters": original_size, "sent_characters": original_size}
     if not messages:
@@ -111,56 +111,47 @@ def compact_messages(messages, source_budget=24000):
                 if isinstance(entry, (list, dict)):
                     collect(entry)
 
-    # A named gap or cross-item countercheck must survive unrelated recent reads.
+    # Field order affects presentation only; every supplied window is retained.
     for field in ("requested_evidence", "counter_evidence", "evidence_updates", "work_evidence", "work_observations",
                   "work_reads", "recent_source", "shared_evidence"):
         entries = payload.get(field, [])
         collect(list(reversed(entries)) if field != "work_evidence" else entries)
 
+    history = []
+    for message in messages[2:-1]:
+        entry = dict(message)
+        try:
+            value = json.loads(message["content"])
+        except (ValueError, TypeError):
+            value = None
+        if value is not None and message["role"] == "user":
+            collect(value)
+        history.append((entry, value))
+
     selected = {}
-    remaining = source_budget
     for block in blocks:
         repo = block.get("repo", block["read_id"].partition(":")[0])
         new_lines = [((repo, block["path"], number), line)
                      for number, line in enumerate(block["lines"], block["start"])
                      if (repo, block["path"], number) not in selected]
-        if sum(len(line) for _, line in new_lines) > remaining:
-            continue
         for key, line in new_lines:
             selected[key] = line
-            remaining -= len(line)
 
     files = {}
     for (repo, path, number), line in sorted(selected.items()):
         files.setdefault((repo, path), []).append(line)
     for block in blocks:
-        repo = block.get("repo", block["read_id"].partition(":")[0])
-        included = sum((repo, block["path"], number) in selected
-                       for number in range(block["start"], block["end"] + 1))
         block.pop("lines")
         block.pop("code", None)
-        block["source_text"] = ("included" if included == block["end"] - block["start"] + 1
-                                else "partial" if included else "on_demand")
+        block["source_text"] = "included"
     payload["source_text"] = [{"repo": repo, "path": path, "lines": lines}
                               for (repo, path), lines in files.items()]
+    included_characters = sum(len(line) for line in selected.values())
     payload["source_delivery"] = {
-        "instruction": "Source text is pooled once by repo/path and numbered line. All read_id/start/end coordinates remain valid. partial/on_demand means text was omitted from this request, not absent from source. Use get_evidence for the exact missing range before deciding. Full controller evidence is unchanged.",
-        "source_character_budget": source_budget,
-        "included_source_characters": source_budget - remaining,
+        "instruction": "All supplied source text is pooled once by repo/path and numbered line, including historical tool results. Read IDs and ranges remain valid. No source or dialogue is removed to meet an application context budget. Earlier records are historical; the latest investigation state is authoritative.",
+        "source_character_budget": None,
+        "included_source_characters": included_characters,
     }
-    # The current payload already contains state, per-item observations and repair errors.
-    # Keep previous request arguments without replaying duplicate records and source results.
-    requests = []
-    for message in messages[2:-1]:
-        if message["role"] == "assistant":
-            try:
-                action = json.loads(message["content"])
-            except ValueError:
-                continue
-            if isinstance(action, dict) and action.get("calls"):
-                requests.append(action["calls"])
-    if requests:
-        payload["recent_requests"] = requests
     packed = [dict(message) for message in messages[:min(2, len(messages) - 1)]]
     for message in packed:
         if message["role"] == "user":
@@ -168,7 +159,11 @@ def compact_messages(messages, source_budget=24000):
                 message["content"] = compact_json(json.loads(message["content"]))
             except ValueError:
                 pass
+    for entry, value in history:
+        if value is not None:
+            entry["content"] = compact_json(value)
+        packed.append(entry)
     packed.append({"role": "user", "content": compact_json(payload)})
     stats.update(sent_characters=sum(len(message["content"]) for message in packed),
-                 included_source_characters=source_budget - remaining)
+                 included_source_characters=included_characters)
     return packed, stats

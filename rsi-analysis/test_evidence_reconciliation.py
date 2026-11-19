@@ -88,7 +88,7 @@ class ReconciliationTests(unittest.TestCase):
         read = prompts[3]['work_reads'][0]
         self.assertEqual((read['start'], read['end']), (3, 3))
 
-    def test_named_existing_gap_and_other_phase_guard_survive_noisy_reads(self):
+    def test_named_gap_and_other_phase_guard_are_kept_alongside_other_reads(self):
         guard = {'read_id': 'target:R1', 'repo': 'target', 'path': 'a.py',
                  'start': 4, 'end': 4, 'lines': ['4 | if cancelled: return']}
         noisy = {'read_id': 'target:R2', 'repo': 'target', 'path': 'b.py',
@@ -97,10 +97,11 @@ class ReconciliationTests(unittest.TestCase):
                    'evidence_updates': [guard], 'work_observations': [[{'result': noisy}]]}
         messages = [{'role': 'system', 'content': ''}, {'role': 'user', 'content': '{}'},
                     {'role': 'user', 'content': json.dumps(payload)}]
-        packed, _ = compact_messages(messages, source_budget=100)
+        packed, _ = compact_messages(messages)
         sent = json.loads(packed[-1]['content'])
         self.assertEqual(sent['source_text'][0]['lines'], guard['lines'])
-        self.assertEqual(sent['work_observations'][0][0]['result']['source_text'], 'on_demand')
+        self.assertEqual(sent['work_observations'][0][0]['result']['source_text'], 'included')
+        self.assertEqual(sent['source_text'][1]['lines'], noisy['lines'])
         self.assertEqual(sent['evidence_updates'][0]['source_text'], 'included')
 
     def test_other_phase_evidence_is_promoted_to_the_issue_and_scope_is_preserved(self):

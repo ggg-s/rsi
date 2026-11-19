@@ -101,15 +101,23 @@ def review(directory, archive_path, baseline_ref):
         focus = {'kind': 'issue', 'id': identifier}
         payload = {**state_summary(issues, coverage), **shared, 'work_item': focus,
                    'work_observations': checkpoint['observations'].get('issue:' + identifier, []),
+                   'recent_source': [evidence_excerpt(sources, rid, window['start'], window['end'])
+                                     for name, repo in sources.repositories.items() if name != 'baseline'
+                                     for rid, window in repo.reads.items()],
                    'work_evidence': [evidence_excerpt(sources, ref['read_id'], ref['start'], ref['end'])
                                      for ref in record_evidence(selected)],
                    'counter_evidence': [evidence_excerpt(sources, ref['read_id'], ref['start'], ref['end'])
                                         for ref in selected.get('countercheck', {}).get('evidence', [])]}
         payload.update(focus_evidence(sources, focus, selected, checkpoint['work_history'], shared['shared_evidence']))
-        packed, _ = compact_messages([{'role': 'system', 'content': ''}, {'role': 'user', 'content': '{}'},
+        packed, stats = compact_messages([{'role': 'system', 'content': ''}, {'role': 'user', 'content': '{}'},
                                      {'role': 'user', 'content': json.dumps(payload)}])
         delivered = json.loads(packed[-1]['content'])
-        context_cases.append({'id': identifier, 'requested': [
+        context_cases.append({'id': identifier,
+            'source_character_budget': delivered['source_delivery']['source_character_budget'],
+            'included_source_characters': stats['included_source_characters'],
+            'all_archived_current_windows_visible': all(source_visible(delivered, dict(window, repo=name))
+                for name, repo in sources.repositories.items() if name != 'baseline' for window in repo.reads.values()),
+            'requested': [
             {'read_id': ref['read_id'], 'visible': source_visible(delivered, ref)} for ref in payload['requested_evidence']],
             'cross_item_updates': [{'read_id': ref['read_id'], 'visible': source_visible(delivered, ref)}
                                    for ref in payload['evidence_updates']]})

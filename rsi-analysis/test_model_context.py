@@ -32,22 +32,38 @@ class ModelContextTests(unittest.TestCase):
         self.assertEqual(payload["work_reads"][0]["read_id"], "target:R2")
         self.assertEqual(payload["work_reads"][0]["source_text"], "included")
         self.assertIn('"lines"', original[-1]["content"])
-        self.assertEqual(payload["recent_requests"][0][0]["tool"], "read_file")
-        self.assertEqual(len(packed), 3)
+        self.assertEqual(json.loads(packed[2]["content"])["calls"][0]["tool"], "read_file")
+        self.assertEqual(len(packed), len(original))
         self.assertNotIn('\\u', packed[1]["content"])
 
-    def test_budget_prioritizes_requested_counterevidence_and_marks_omissions(self):
-        guard = self.read("target:R2", 2, ["2 | if cancelled: return"])
-        older = self.read("target:R1", 1, ["1 | submit()"])
+    def test_all_source_survives_the_former_character_limit(self):
+        reads = [self.read(f"target:R{i+1}", i * 40 + 1,
+                 [f"{i*40+j+1} | value_{i}_{j} = " + "x" * 300 for j in range(40)])
+                 for i in range(4)]
         packed, stats = compact_messages(self.messages({
-            "work_item": {"id": "I1"}, "work_observations": [[{"result": guard}]],
-            "shared_evidence": [older],
-        }), source_budget=len(guard["lines"][0]))
+            "work_item": {"id": "I1"}, "work_observations": [[{"result": reads[-1]}]],
+            "shared_evidence": reads,
+        }))
         payload = json.loads(packed[-1]["content"])
-        self.assertEqual(payload["source_text"][0]["lines"], guard["lines"])
-        self.assertEqual(payload["shared_evidence"][0]["source_text"], "on_demand")
-        self.assertLessEqual(stats["included_source_characters"], len(guard["lines"][0]))
-        self.assertIn("not absent", payload["source_delivery"]["instruction"])
+        self.assertEqual(len(payload["source_text"][0]["lines"]), 160)
+        self.assertGreater(stats["included_source_characters"], 24000)
+        self.assertIsNone(payload["source_delivery"]["source_character_budget"])
+        self.assertTrue(all(row["source_text"] == "included" for row in payload["shared_evidence"]))
+
+    def test_long_dialogue_is_preserved_and_historical_source_is_deduplicated(self):
+        source = self.read("target:R1", 1, ["1 | check_guard()"])
+        messages = self.messages({"work_item": {"id": "I1"}, "shared_evidence": [source]})
+        long_note = "historical reasoning " * 2000
+        messages[2:-1] = [
+            {"role": "assistant", "content": long_note},
+            {"role": "user", "content": json.dumps({"results": [{"result": source}]})},
+        ]
+        packed, _ = compact_messages(messages)
+        self.assertEqual(packed[2]["content"], long_note)
+        self.assertEqual(len(packed), len(messages))
+        payload = json.loads(packed[-1]["content"])
+        self.assertEqual(payload["source_text"][0]["lines"], source["lines"])
+        self.assertEqual(json.loads(packed[3]["content"])["results"][0]["result"]["source_text"], "included")
 
     def test_wire_usage_is_recorded_even_for_a_blank_billed_reply(self):
         client = ChatModel("http://local.test/chat/completions", "fixture", None)

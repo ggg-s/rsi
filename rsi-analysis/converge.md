@@ -32,21 +32,21 @@ excerpts cited by all phases/issues, with used_by owners. Treat every excerpt as
 counterevidence against your current theory. read_index lists ALL opened windows and exact coordinates;
 use get_evidence to recover a relevant window instead of assuming it has not been read. work_observations
 retains the current item's latest tool results even after rotation or invalid replies. work_reads
-restores its eight most recent source windows independently of dialogue truncation. Previously cited
+restores all of its source windows. Valid item dialogue and tool results are retained across turns and checkpoints. Previously cited
 source stays in shared_evidence when an observation is replaced.
 evidence_updates promotes related source cited by other work items on the same files; these are
 review candidates, not controller-selected counterexamples. requested_evidence restores existing read
 IDs named in next_read (or explicit next_evidence ranges). Read these before repeating a lookup.
 counter_evidence restores the source of the current issue's saved countercheck. These fields precede
-unrelated recent reads in the bounded source pool. work_reads retains the exact ranges requested by
+other source in the losslessly deduplicated pool; every supplied range is retained. work_reads retains the exact ranges requested by
 get_evidence rather than expanding them back to the original full read window.
-recent_source shares the six most recently retrieved source windows across ALL work items, including
+recent_source shares ALL opened source windows across work items, including
 windows nobody has cited yet. Cached reads and get_evidence retrievals also enter the requesting item's
 work_reads. These are verified source excerpts, not conclusions.
 On the chat transport, source text is pooled in top-level source_text by repo/path and numbered line;
-the original fields retain each read_id/start/end and an included/partial/on_demand marker. Match the
+the original fields retain each read_id/start/end and an included marker. Match the
 pool's file and line numbers to those ranges. Do not fetch text again if it is already in the pool.
-Omitted text is recoverable with get_evidence and never proves source absence. Cite the original read
+The application does not trim source or dialogue to a context budget. Cite the original read
 coordinates, not a newly invented ID for the pool. Full controller evidence remains unchanged.
 
 When work_item.mode is assess, evaluate the just-returned source on this same item before rotating.
