@@ -52,11 +52,21 @@ def decode_action(reply):
     """Accept concatenated protocol objects without discarding their updates or reads."""
     decoder = json.JSONDecoder()
     rest = reply.strip()
+    # Formatting wrappers are harmless; never extract JSON from arbitrary prose.
+    if rest.startswith("```json\n") and rest.endswith("```"):
+        rest = rest[8:-3].strip()
     result = {"updates": {}, "calls": []}
     if not rest:
         raise ValueError("Return one JSON object")
     while rest:
         part, end = decoder.raw_decode(rest)
+        if isinstance(part, dict):
+            # Accept the other public tool/record envelopes without guessing contents.
+            if set(part) == {"tool", "args"}:
+                part = {"calls": [part]}
+            elif part and set(part) <= {"issues", "coverage", "calls", "finish"}:
+                part = {**{key: part[key] for key in ("calls", "finish") if key in part},
+                        "updates": {key: part[key] for key in ("issues", "coverage") if key in part}}
         if not isinstance(part, dict) or part.keys() - {"updates", "calls", "finish"}:
             raise ValueError("Use only updates, calls and finish")
         updates = part.get("updates", {})
@@ -130,7 +140,7 @@ def state_summary(issues, coverage):
     def summary(row):
         result = {key: row[key] for key in ("status", "observation", "id", "phase", "question",
                                            "configuration", "resource", "next_read", "blocker", "boundaries",
-                                           "decision") if key in row}
+                                           "decision", "initial_question") if key in row}
         result["evidence"] = [{key: ref[key] for key in ("repo", "path", "read_id", "start", "end")}
                               for ref in row["evidence"]]
         return result
@@ -148,6 +158,65 @@ def evidence_excerpt(sources, read_id, start, end):
     code = source.pop("code")
     source["lines"] = [f"{line} | {value}" for line, value in enumerate(code.split("\n"), start)]
     return source
+
+
+def evidence_context(sources, issues, coverage, evidence_history):
+    """Share verified source text across work items, without choosing its interpretation."""
+    references = {}
+    for field, records in (("issue", issues), ("phase", coverage)):
+        for identifier, row in records.items():
+            for ref in row["evidence"]:
+                key = (ref["read_id"], ref["start"], ref["end"])
+                references.setdefault(key, []).append({"kind": field, "id": identifier})
+    # Previously cited guards must survive an observation being rewritten.
+    for work_key, refs in evidence_history.items():
+        kind, _, identifier = work_key.partition(":")
+        for ref in refs:
+            key = (ref["read_id"], ref["start"], ref["end"])
+            owner = {"kind": kind, "id": identifier}
+            if owner not in references.get(key, []):
+                references.setdefault(key, []).append({**owner, "historical": True})
+    shared = [{**evidence_excerpt(sources, *key), "used_by": owners}
+              for key, owners in references.items()]
+    index = [{"repo": name, "path": path, "windows": [
+        {"read_id": rid, "start": row["start"], "end": row["end"]}
+        for rid, row in repo.reads.items() if row["path"] == path]}
+        for name, repo in sources.repositories.items() if name != "baseline"
+        for path in sorted({row["path"] for row in repo.reads.values()})]
+    return {"shared_evidence": shared, "read_index": index}
+
+
+def correction_record(sources, raw, error):
+    """Keep the rejected record and exact valid anchors for model-led correction."""
+    result = {"record": raw, "error": str(error)[:500]}
+    candidates = []
+    if isinstance(raw, dict) and raw.get("status") == "refuted":
+        for ref in raw.get("evidence", []) if isinstance(raw.get("evidence"), list) else []:
+            try:
+                source = sources.cite(ref)
+            except (ValueError, TypeError, KeyError):
+                continue
+            candidates.extend({"evidence": {key: ref[key] for key in ("read_id", "start", "end")},
+                               "anchor": line.strip()}
+                              for line in source["code"].splitlines()
+                              if line.strip() and not re.match(
+                                  r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s)", line.strip()))
+    if candidates:
+        result["available_behavior_lines"] = candidates
+    return result
+
+
+def restore_observations(sources, value):
+    """Saved tool transcripts are navigation; regenerate any source text from pinned reads."""
+    if isinstance(value, list):
+        return [restore_observations(sources, entry) for entry in value]
+    if isinstance(value, dict):
+        restored = {key: restore_observations(sources, entry) for key, entry in value.items()}
+        if {"read_id", "start", "end"} <= value.keys():
+            restored.update(evidence_excerpt(sources, value["read_id"], value["start"], value["end"]))
+            restored.pop("code", None)
+        return restored
+    return value
 
 
 def write_checkpoint(path, value):
@@ -179,6 +248,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     repeated_rounds = 0
     rotation = WorkRotation()
     work_history = []
+    evidence_history, observations, item_feedback = {}, {}, {}
+    repair_focus, repair_streak = None, 0
 
     if resume:
         with checkpoint.open(encoding="utf-8") as file:
@@ -202,6 +273,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         total_calls = prior["model_calls"]
         rotation = WorkRotation(prior.get("rotation"))
         work_history = prior.get("work_history", [])
+        evidence_history = prior.get("evidence_history", {})
+        observations = restore_observations(sources, prior.get("observations", {}))
+        item_feedback = prior.get("item_feedback", {})
+        repair_focus = prior.get("repair_focus")
+        repair_streak = prior.get("repair_streak", 0)
         feedback["resumed"] = True
 
     def persist():
@@ -209,6 +285,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             write_checkpoint(checkpoint, {"version": 1, "snapshots": fingerprints, "scope": scope, **saved,
                 "model_calls": total_calls,
                 "rotation": rotation.snapshot(), "work_history": work_history,
+                "evidence_history": evidence_history, "observations": observations,
+                "item_feedback": item_feedback, "repair_focus": repair_focus, "repair_streak": repair_streak,
                 "reads": {name: [[rid, row["path"], row["start"], row["end"]] for rid, row in repo.reads.items()]
                           for name, repo in repositories.items()}})
 
@@ -230,7 +308,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 any(reference["repo"] == name for reference in row["evidence"])
             ]} for name, paths in inspected.items() if name != "baseline"},
             "model_rounds": total_calls,
-            "analysis_stats": {"current_run_model_calls": calls, "controller_errors": errors},
+            "analysis_stats": {"current_run_model_calls": calls, "controller_errors": errors,
+                               "current_run_repair_calls": sum(row.get("mode") == "repair"
+                                   for row in (work_history[-calls:] if calls else []))},
             "work_history": work_history,
             "investigation_status": status,
             "review_status": "complete" if status == "converged" and not incomplete and not counts["blocked"] else "partial",
@@ -266,13 +346,32 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             return result("interrupted", reason="time_limit")
         if repeated_rounds >= 6:
             return result("interrupted", reason="no_new_state_or_tool_requests")
-        focus = rotation.choose(issues, coverage)
+        if repair_focus is not None:
+            focus = {**repair_focus, "mode": "repair",
+                     "instruction": "Correct the rejected response for this same work item. Preserve its hypothesis and source facts. Use the exact validation errors and valid read ranges; do not replace a failed decision with a new suspicion. Read only if evidence is actually missing."}
+            repair_focus = None
+        else:
+            focus = rotation.choose(issues, coverage)
+            repair_streak = 0
         work_key = (focus["kind"], focus.get("id"))
+        memory_key = f"{focus['kind']}:{focus.get('id', '')}"
         history = histories.setdefault(work_key, deque(maxlen=2))
-        payload = {**state_summary(issues, coverage), "feedback": feedback, "work_item": focus}
+        payload = {**state_summary(issues, coverage), "feedback": {
+            **feedback, **item_feedback.get(memory_key, {})}, "work_item": focus,
+            **evidence_context(sources, issues, coverage, evidence_history),
+            "work_observations": observations.get(memory_key, [])}
+        work_reads = list(dict.fromkeys(rid for entry in work_history
+            if (entry["kind"], entry.get("id")) == work_key for rid in entry.get("read_ids", [])))
+        payload["work_reads"] = [evidence_excerpt(sources, rid,
+            repositories[rid.partition(":")[0]].reads[rid]["start"],
+            repositories[rid.partition(":")[0]].reads[rid]["end"]) for rid in work_reads[-8:]]
         selected = coverage.get(focus.get("id"), {}) if focus["kind"] == "phase" else issues.get(focus.get("id"), {})
         payload["work_evidence"] = [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
                                     for ref in selected.get("evidence", [])]
+        if focus["kind"] == "issue":
+            payload["resolution_check"] = {
+                "initial_question": selected.get("initial_question"),
+                "instruction": "Reconcile this exact hypothesis with shared_evidence from every phase and issue before further searching. If a verified guard or implementation rules it out, return refuted now with a whole behavior-line anchor. If still open, explain why the strongest counterevidence does not rule it out and name the single remaining distinguishing edge. Close the original hypothesis before registering a different mechanism; do not move the goalposts."}
         assignment = json.dumps(focus, ensure_ascii=True)
         messages = [{"role": "system", "content": prompt + "\nCurrent controller assignment: " + assignment +
                      "\nPrioritize this item in your next reads and updates. Other issue and coverage records are background data. Choose source locations yourself."},
@@ -283,7 +382,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         calls += 1
         total_calls += 1
         work_entry = {"call": total_calls, "kind": focus["kind"], "id": focus.get("id"),
-                      "updated": [], "calls": [], "new_windows": 0}
+                      "mode": focus.get("mode", "investigate"), "updated": [], "calls": [], "new_windows": 0}
         work_history.append(work_entry)
         try:
             reply = model.respond(messages)
@@ -292,13 +391,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             return result("interrupted", reason="operator_interrupt")
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
             errors += 1
-            feedback = {"error": str(error)[:500], "instruction": "Continue from the saved evidence and investigation state."}
+            feedback = {**item_feedback.get(memory_key, {}), "error": str(error)[:500],
+                        "instruction": "Continue from the saved evidence and investigation state."}
+            item_feedback[memory_key] = feedback
+            feedback = {}
             repeated_rounds += 1
             persist()
             continue
 
-        feedback = {}
+        feedback = {"update_errors": list(item_feedback.get(memory_key, {}).get("update_errors", []))}
         changed = False
+        known_reads = {rid for repo in repositories.values() for rid in repo.reads}
         reads_before = sum(len(repo.reads) for repo in repositories.values())
         try:
             action = decode_action(reply)
@@ -323,11 +426,22 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                     previous.get("blocker") != row.get("blocker"))
                         state[key] = row
                         saved[field][key] = {**raw, "initial_question": row["initial_question"]} if field == "issues" else raw
+                        record_key = f"{'issue' if field == 'issues' else 'phase'}:{key}"
+                        known = evidence_history.setdefault(record_key, [])
+                        for ref in row["evidence"]:
+                            citation = {name: ref[name] for name in ("read_id", "start", "end")}
+                            if citation not in known:
+                                known.append(citation)
                         work_entry["updated"].append({"kind": field, "id": key, "status": row["status"]})
+                        feedback["update_errors"] = [entry for entry in feedback["update_errors"]
+                            if not (entry.get("kind") == field and entry.get("id") == key)]
                     except (ValueError, TypeError, KeyError) as error:
                         errors += 1
                         previous_id = (raw.get("id") or raw.get("phase")) if isinstance(raw, dict) else None
-                        feedback.setdefault("update_errors", []).append({"id": previous_id, "error": str(error)[:500]})
+                        feedback["update_errors"] = [entry for entry in feedback["update_errors"]
+                            if not (entry.get("kind") == field and entry.get("id") == previous_id)]
+                        feedback["update_errors"].append({"id": previous_id, "kind": field,
+                            **correction_record(sources, raw, error)})
             calls_requested = items(action.get("calls", []), "calls", maximum=6)
             if calls_requested:
                 work_entry["calls"] = [call.get("tool") for call in calls_requested if isinstance(call, dict)]
@@ -343,6 +457,14 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             tool_history[key] = response
                         changed |= "tool_error" not in response
                     feedback["results"].append(response)
+                    if "tool_error" in response:
+                        errors += 1
+                        feedback.setdefault("tool_errors", []).append({"call": call, "error": response["tool_error"]})
+                # Keep successful source/search replies with their assigned work item.
+                # Rotation and malformed subsequent replies must not erase these facts.
+                recent = observations.setdefault(memory_key, [])
+                recent.append(feedback["results"])
+                del recent[:-2]
             if "finish" in action:
                 if calls_requested or feedback.get("update_errors"):
                     raise ValueError("Review the latest reads and correct update errors before completing")
@@ -354,11 +476,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         except RECOVERABLE + (AttributeError,) as error:
             errors += 1
             feedback["error"] = str(error)[:500]
+            feedback["rejected_reply"] = reply[:24000]
         work_entry["new_windows"] = sum(len(repo.reads) for repo in repositories.values()) - reads_before
+        work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
         repeated_rounds = 0 if changed else repeated_rounds + 1
         if repeated_rounds >= 2:
             feedback["progress_hint"] = "Choose a new source location or record the exact external blocker. Repeating identical reads does not advance the investigation."
         history.append([{"role": "assistant", "content": reply[:24000]},
                         {"role": "user", "content": json.dumps(feedback, ensure_ascii=True)}])
-        feedback = {key: value for key, value in feedback.items() if key != "results"}
+        item_feedback[memory_key] = {key: value for key, value in feedback.items() if key != "results"}
+        if (feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors")) and repair_streak < 2:
+            repair_focus = {key: value for key, value in focus.items() if key != "mode"}
+            repair_streak += 1
+        feedback = {}
         persist()

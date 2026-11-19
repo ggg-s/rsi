@@ -136,3 +136,111 @@ class ConvergenceTests(unittest.TestCase):
                             for messages in captured))
         self.assertTrue(all("Current controller assignment" in messages[0]["content"] for messages in captured))
         self.assertEqual(result["investigation_status"], "interrupted")
+
+    def test_shared_guard_and_initial_hypothesis_reach_another_work_item(self):
+        guard = {"phase": "response_cleanup", "status": "checked", "boundaries": ["cancel"],
+                 "observation": "Cancellation returns before submit", "evidence": [self.citation]}
+        issue = self.issue("I1", "ingress", "open")
+        report, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"updates": {"issues": [issue], "coverage": [guard]}},
+            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},
+        ]), 3)
+        payload = prompts[2]
+        self.assertEqual(payload["work_item"]["id"], "I1")
+        self.assertEqual(payload["resolution_check"]["initial_question"], issue["question"])
+        self.assertIn("initial_question", payload["issues"][0])
+        shared = payload["shared_evidence"][0]
+        self.assertIn({"kind": "phase", "id": "response_cleanup"}, shared["used_by"])
+        self.assertIn("        return reject(request.key)", "\n".join(shared["lines"]))
+        self.assertEqual(payload["read_index"][0]["windows"][0],
+                         {"read_id": "target:R1", "start": 1, "end": 4})
+        self.assertEqual(report["issue_summary"]["refuted"], 1)
+
+    def test_failed_refutation_is_corrected_in_place_and_does_not_leak(self):
+        bad = {**self.issue("I1", "ingress", "refuted"),
+               "evidence": [{**self.citation, "start": 1}], "anchor": "def process(request):"}
+        report, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"updates": {"issues": [bad]}},
+            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ]), 4)
+        correction = prompts[2]
+        self.assertEqual(correction["work_item"]["id"], prompts[1]["work_item"]["id"])
+        self.assertEqual(correction["work_item"]["mode"], "repair")
+        rejected = correction["feedback"]["update_errors"][0]
+        self.assertEqual(rejected["record"], bad)
+        self.assertTrue(any(x["anchor"] == "return reject(request.key)"
+                            for x in rejected["available_behavior_lines"]))
+        self.assertNotIn("update_errors", prompts[3]["feedback"])
+        self.assertEqual(prompts[3]["work_item"]["id"], "prefill")
+        self.assertEqual(report["issue_summary"]["refuted"], 1)
+
+    def test_repair_retries_yield_without_erasing_pending_records_or_source(self):
+        bad = {**self.issue("I1", "ingress", "open"), "status": "undecided"}
+        checkpoint = self.root / "repair.json"
+        report, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}],
+             "updates": {"issues": [bad]}},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ]), 4, checkpoint=checkpoint)
+        self.assertEqual([x["work_item"]["id"] for x in prompts],
+                         ["ingress", "ingress", "ingress", "scheduling"])
+        self.assertEqual(prompts[2]["feedback"]["update_errors"][0]["record"], bad)
+        self.assertIn("return reject(request.key)", json.dumps(prompts[2]["work_observations"]))
+        self.assertEqual(report["analysis_stats"]["current_run_repair_calls"], 2)
+
+    def test_resume_restores_correction_and_rereads_saved_tool_source(self):
+        checkpoint = self.root / "repair.json"
+        bad = {**self.issue("I1", "ingress", "open"), "status": "undecided"}
+        self.run_agent(iter([{
+            "calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}],
+            "updates": {"issues": [bad]},
+        }]), 1, checkpoint=checkpoint)
+        saved = json.loads(checkpoint.read_text())
+        saved["observations"]["phase:ingress"][0][0]["result"]["lines"] = ["forged saved source"]
+        checkpoint.write_text(json.dumps(saved))
+        report, resumed = self.run_agent(iter([{"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}}]),
+                                    1, checkpoint=checkpoint, resume=True)
+        self.assertEqual(resumed[0]["work_item"]["mode"], "repair")
+        self.assertEqual(resumed[0]["feedback"]["update_errors"][0]["record"], bad)
+        self.assertNotIn("forged saved source", json.dumps(resumed))
+        self.assertIn("return reject(request.key)", json.dumps(resumed[0]["work_observations"]))
+        self.assertIn("return reject(request.key)", json.dumps(resumed[0]["work_reads"]))
+        self.assertEqual(report["issue_summary"]["refuted"], 1)
+
+    def test_protocol_formatting_is_normalized_without_guessing_decisions(self):
+        tool = {"tool": "read_file", "args": {"path": "engine.py", "center": 2}}
+        self.assertEqual(decode_action(json.dumps(tool))["calls"], [tool])
+        self.assertEqual(decode_action('```json\n{"issues":[]}\n```')["updates"], {"issues": []})
+        with self.assertRaises(ValueError):
+            decode_action('{"status":"refuted","reasoning":"there is a guard"}')
+
+    def test_historical_counterevidence_survives_a_record_rewrite(self):
+        original = {**self.issue("I1", "ingress", "open"), "evidence": [self.citation]}
+        rewritten = {**original, "question": "A newly narrowed question", "evidence": [
+            {"read_id": "target:R1", "start": 4, "end": 4}]}
+        report, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"updates": {"issues": [original]}},
+            {"updates": {"issues": [rewritten]}},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ]), 4)
+        self.assertEqual(prompts[3]["issues"][0]["initial_question"], original["question"])
+        self.assertIn("return reject(request.key)", json.dumps(prompts[3]["shared_evidence"]))
+        self.assertEqual(report["issue_summary"]["open"], 1)
+
+    def test_tool_parameter_error_is_repaired_on_its_original_phase(self):
+        _, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 0, "end": 4}}]},
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ]), 3)
+        self.assertEqual(prompts[1]["work_item"]["id"], "ingress")
+        self.assertEqual(prompts[1]["work_item"]["mode"], "repair")
+        self.assertEqual(prompts[1]["feedback"]["tool_errors"][0]["call"]["args"]["start"], 0)
+        self.assertEqual(prompts[2]["work_item"]["id"], "scheduling")
+        self.assertNotIn("tool_errors", prompts[2]["feedback"])

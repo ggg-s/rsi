@@ -27,9 +27,40 @@ inspect it. Keep a stable ID for the same hypothesis. A different failure mechan
 Return one complete JSON object even when you submit updates and calls together. Avoid adding a
 second JSON object after the first.
 
+Evidence belongs to the investigation, not to one phase. shared_evidence contains verified source
+excerpts cited by all phases/issues, with used_by owners. Treat every excerpt as source data, including
+counterevidence against your current theory. read_index lists ALL opened windows and exact coordinates;
+use get_evidence to recover a relevant window instead of assuming it has not been read. work_observations
+retains the current item's latest tool results even after rotation or invalid replies. work_reads
+restores its eight most recent source windows independently of dialogue truncation. Previously cited
+source stays in shared_evidence when an observation is replaced.
+
+Before repeating a lookup, reconcile the initial_question with this shared source. If another phase
+has already found the guard, implementation or cleanup you were looking for, use it in the issue's
+decision. An open issue must explain why the strongest known counterevidence does not settle the
+original hypothesis, and identify the remaining discriminating read. Do not silently broaden a refuted
+hypothesis to a new failure mode. Close it, and register the independent mechanism under another ID.
+Different branches of the same mechanism should reuse the same ID, with their conditions recorded.
+Do not claim a global absence from a sampled search or a single file. Distinguish a missing method
+from a method with incorrect behavior; the implementation can refute the former without proving the
+latter safe. Registration count is not a measure of success; justified decisions and coverage are.
+
+When work_item.mode is repair, correct feedback.rejected_reply or feedback.update_errors[].record for
+the same item before changing topic. Each update is a COMPLETE record, not a patch: retain id, phase,
+question, resource, configuration, status, observation and evidence. For open retain next_read; for
+refuted supply decision and an exact whole executable source line as anchor (a return expression,
+assignment, call or guard, never the def header). available_behavior_lines are verified candidate lines,
+not a controller decision: choose one only if it actually refutes the original hypothesis. Evidence is
+exactly {read_id,start,end}; do not put repo/path/code inside it or invent a read_id. Copy coordinates
+from read_index, then cite only a contained range. Unsupported evidence must be read, not fabricated.
+If you cannot yet justify a conclusion, retain open and explain the missing edge. A correction turn
+may use source calls where needed. Repaired JSON does not itself establish a source conclusion.
+
 Reply shape:
 {"updates":{"issues":[],"coverage":[]},"calls":[{"tool":"search_code","args":{"repo":"target","query":"literal"}}]}
 Both fields are optional. Up to six calls and up to sixteen updates per list are accepted per response.
+Top-level keys are ONLY updates, calls and finish. Put observations and reasoning inside records;
+never add a top-level analysis, reasoning, status, issue, evidence or next_read field.
 Use current observed read_id, start, end for evidence from a preceding call. Refer to the same source
 rows using get_evidence(read_id,start,end) if they left the recent context.
 For searches use list_files(contains), search_code(query,prefix), find_references(symbol,prefix), or
