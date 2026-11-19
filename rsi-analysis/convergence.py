@@ -1,6 +1,7 @@
 """Follow reliability hypotheses until the model can account for remaining evidence gaps."""
 
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -9,6 +10,7 @@ import time
 from collections import Counter, deque
 
 from lifecycle import LIFECYCLE_PHASES, call_chain, items, text_field
+from evidence_protocol import behavior_line, canonical_reference, normalize_record
 
 
 ISSUE_STATES = ("open", "supported", "refuted", "blocked")
@@ -118,7 +120,7 @@ def decode_action(reply):
 
 
 def citations(sources, value, *, required=False):
-    return [{"read_id": ref["read_id"], **sources.cite(ref)}
+    return [{"read_id": ref["read_id"], **sources.cite(canonical_reference(sources, ref))}
             for ref in items(value, "evidence", minimum=int(required), maximum=8)]
 
 
@@ -135,7 +137,10 @@ def checked_record(sources, raw, *, issue):
     status = raw.get("status")
     if status not in (ISSUE_STATES if issue else COVERAGE_STATES):
         raise ValueError("Use a valid issue or coverage status")
+    raw, repairs = normalize_record(sources, raw)
     row = {key: raw[key] for key in ("phase", "status")}
+    if repairs:
+        row["protocol_repairs"] = repairs
     row["evidence"] = citations(sources, raw.get("evidence", []), required=issue or status in ("checked", "not_applicable"))
     row["observation"] = text_field(raw.get("observation"), "observation")
     if issue:
@@ -146,11 +151,27 @@ def checked_record(sources, raw, *, issue):
         for key in ("question", "resource", "configuration"):
             row[key] = text_field(raw.get(key), key)
         row["initial_question"] = text_field(raw.get("initial_question", row["question"]), "initial question")
+        for key in ("resource", "configuration"):
+            row["initial_" + key] = text_field(raw.get("initial_" + key, row[key]), "initial " + key)
+        if "countercheck" in raw:
+            check = raw["countercheck"]
+            if not isinstance(check, dict) or check.get("outcome") not in ("refutes", "does_not_refute", "unresolved"):
+                raise ValueError("countercheck.outcome must be refutes, does_not_refute or unresolved")
+            row["countercheck"] = {"outcome": check["outcome"],
+                "reason": text_field(check.get("reason"), "countercheck.reason"),
+                "evidence": citations(sources, check.get("evidence"), required=True)}
+            if check["outcome"] == "refutes" and status != "refuted":
+                raise ValueError("A countercheck that refutes this hypothesis must be recorded as refuted")
     else:
         row["boundaries"] = [text_field(entry, "boundary") for entry in
                              items(raw.get("boundaries", []), "boundaries", minimum=int(status == "checked"), maximum=16)]
     if status == "open":
         row["next_read"] = text_field(raw.get("next_read"), "next_read")
+        if raw.get("reopen_reason") is not None:
+            row["reopen_reason"] = text_field(raw["reopen_reason"], "reopen_reason")
+        if "next_evidence" in raw:
+            row["next_evidence"] = [canonical_reference(sources, ref)
+                for ref in items(raw["next_evidence"], "next_evidence", maximum=4)]
     elif status == "blocked":
         if raw.get("next_read"):
             raise ValueError("An actionable source next_read must remain open")
@@ -159,6 +180,8 @@ def checked_record(sources, raw, *, issue):
         row["decision"] = text_field(raw.get("decision"), "decisive behavior and its effect")
         if status == "supported":
             row["call_chain"] = call_chain(sources, raw.get("call_chain"), require_closed=True)
+            for name, edge in row["call_chain"]["edges"].items():
+                edge["evidence"]["read_id"] = raw["call_chain"]["edges"][name]["evidence"]["read_id"]
         else:
             # A single decisive guard or selection predicate can refute the hypothesis.
             quote = text_field(raw.get("anchor"), "refutation anchor")
@@ -174,8 +197,12 @@ def state_summary(issues, coverage):
     def summary(row):
         result = {key: row[key] for key in ("status", "observation", "id", "phase", "question",
                                            "configuration", "resource", "next_read", "blocker", "boundaries",
-                                           "decision", "initial_question") if key in row}
-        result["evidence"] = [{key: ref[key] for key in ("repo", "path", "read_id", "start", "end")}
+                                           "decision", "initial_question", "initial_resource", "initial_configuration", "next_evidence", "reopen_reason") if key in row}
+        if "countercheck" in row:
+            result["countercheck"] = {**row["countercheck"], "evidence": [
+                {key: ref[key] for key in ("read_id", "start", "end")}
+                for ref in row["countercheck"]["evidence"]]}
+        result["evidence"] = [{key: ref[key] for key in ("read_id", "start", "end")}
                               for ref in row["evidence"]]
         return result
 
@@ -199,7 +226,7 @@ def evidence_context(sources, issues, coverage, evidence_history):
     references = {}
     for field, records in (("issue", issues), ("phase", coverage)):
         for identifier, row in records.items():
-            for ref in row["evidence"]:
+            for ref in record_evidence(row):
                 key = (ref["read_id"], ref["start"], ref["end"])
                 references.setdefault(key, []).append({"kind": field, "id": identifier})
     # Previously cited guards must survive an observation being rewritten.
@@ -220,6 +247,73 @@ def evidence_context(sources, issues, coverage, evidence_history):
     return {"shared_evidence": shared, "read_index": index}
 
 
+def record_evidence(row):
+    return [*row.get("evidence", []), *row.get("countercheck", {}).get("evidence", []),
+            *[edge["evidence"] for edge in row.get("call_chain", {}).get("edges", {}).values()
+              if "evidence" in edge]]
+
+
+def observation_fingerprint(value):
+    """Read aliases and a differently worded empty query are not new source facts."""
+    def stable(node):
+        if isinstance(node, dict):
+            return {key: stable(entry) for key, entry in node.items() if key != "read_id"}
+        if isinstance(node, list):
+            return [stable(entry) for entry in node]
+        return node
+    return hashlib.sha256(json.dumps(stable(value), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def focus_evidence(sources, focus, selected, work_history, shared):
+    """Restore the requested gap and cross-item updates, without interpreting source."""
+    refs = []
+    for entry in work_history:
+        if (entry["kind"], entry.get("id")) != (focus["kind"], focus.get("id")):
+            continue
+        observed = entry.get("observed_evidence")
+        if observed is None:
+            observed = []
+            for rid in entry.get("observed_read_ids", entry.get("read_ids", [])):
+                repo = sources.repositories[rid.partition(":")[0]]
+                window = repo.reads[rid]
+                observed.append({"read_id": rid, "start": window["start"], "end": window["end"]})
+        for ref in observed:
+            if ref in refs:
+                refs.remove(ref)
+            refs.append(ref)
+    requested = list(selected.get("next_evidence", []))
+    for repo in sources.repositories.values():
+        if repo.name == "baseline":
+            continue
+        for rid, window in repo.reads.items():
+            if re.search(r"(?<![\w:])" + re.escape(rid) + r"(?!\w)", selected.get("next_read", "")):
+                requested.append({"read_id": rid, "start": window["start"], "end": window["end"]})
+    own = record_evidence(selected)
+    paths = {(ref["repo"], ref["path"]) for ref in own}
+    known = {(ref["read_id"], ref["start"], ref["end"]) for ref in own}
+    recency = {rid: entry["call"] for entry in work_history
+               for rid in entry.get("observed_read_ids", entry.get("read_ids", []))}
+    related = [ref for ref in shared if (ref["repo"], ref["path"]) in paths
+               and (ref["read_id"], ref["start"], ref["end"]) not in known
+               and any(owner["kind"] != focus["kind"] or owner["id"] != focus.get("id")
+                       for owner in ref["used_by"])]
+    related.sort(key=lambda ref: recency.get(ref["read_id"], 0), reverse=True)
+    distinct = []
+    for ref in related:
+        if any((other["repo"], other["path"]) == (ref["repo"], ref["path"])
+               and other["start"] <= ref["start"] <= ref["end"] <= other["end"] for other in distinct):
+            continue
+        distinct.append(ref)
+    def excerpts(references):
+        unique = {}
+        for ref in references:
+            key = (ref["read_id"], ref["start"], ref["end"])
+            unique[key] = evidence_excerpt(sources, *key)
+        return list(unique.values())
+    return {"work_reads": excerpts(refs[-8:]), "requested_evidence": excerpts(requested),
+            "evidence_updates": distinct[:4]}
+
+
 def correction_record(sources, raw, error):
     """Keep the rejected record and exact valid anchors for model-led correction."""
     result = {"record": raw, "error": str(error)[:500]}
@@ -227,16 +321,30 @@ def correction_record(sources, raw, error):
     if isinstance(raw, dict) and raw.get("status") == "refuted":
         for ref in raw.get("evidence", []) if isinstance(raw.get("evidence"), list) else []:
             try:
-                source = sources.cite(ref)
+                source = sources.cite(canonical_reference(sources, ref))
             except (ValueError, TypeError, KeyError):
                 continue
             candidates.extend({"evidence": {key: ref[key] for key in ("read_id", "start", "end")},
                                "anchor": line.strip()}
                               for line in source["code"].splitlines()
-                              if line.strip() and not re.match(
-                                  r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s)", line.strip()))
+                              if behavior_line(line.strip()))
     if candidates:
         result["available_behavior_lines"] = candidates
+    windows = []
+    if isinstance(raw, dict):
+        for ref in raw.get("evidence", []) if isinstance(raw.get("evidence"), list) else []:
+            if not isinstance(ref, dict) or not isinstance(ref.get("read_id"), str):
+                continue
+            repo = sources.repositories.get(ref["read_id"].partition(":")[0])
+            if repo is None or ref["read_id"] not in repo.reads:
+                continue
+            path = repo.reads[ref["read_id"]]["path"]
+            for rid, window in repo.reads.items():
+                candidate = {"read_id": rid, "path": path, "start": window["start"], "end": window["end"]}
+                if window["path"] == path and candidate not in windows:
+                    windows.append(candidate)
+    if windows:
+        result["available_windows"] = windows
     return result
 
 
@@ -285,6 +393,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     evidence_history, observations, item_feedback = {}, {}, {}
     repair_focus, repair_streak = None, 0
     assessment_focus, recent_reads = None, []
+    seen_observations = {}
 
     if resume:
         with checkpoint.open(encoding="utf-8") as file:
@@ -315,6 +424,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         repair_streak = prior.get("repair_streak", 0)
         assessment_focus = prior.get("assessment_focus")
         recent_reads = prior.get("recent_reads", [])
+        seen_observations = {key: set(values) for key, values in prior.get("seen_observations", {}).items()}
         feedback["resumed"] = True
 
     def persist():
@@ -325,6 +435,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "evidence_history": evidence_history, "observations": observations,
                 "item_feedback": item_feedback, "repair_focus": repair_focus, "repair_streak": repair_streak,
                 "assessment_focus": assessment_focus, "recent_reads": recent_reads,
+                "seen_observations": {key: sorted(values) for key, values in seen_observations.items()},
                 "reads": {name: [[rid, row["path"], row["start"], row["end"]] for rid, row in repo.reads.items()]
                           for name, repo in repositories.items()}})
 
@@ -365,6 +476,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "findings": [{**row, "title": row["question"], "status": "runtime_unverified"}
                          for row in issues.values() if row["status"] == "supported"],
             "open_questions": [row["question"] for row in issues.values() if row["status"] in ("open", "blocked")],
+            "pending_corrections": [{"work_item": owner, **entry}
+                for owner, pending in item_feedback.items() for entry in pending.get("update_errors", [])],
             **({"final_coverage_review": review} if review is not None else {}),
             **({"interruption_reason": reason} if reason else {}),
         }
@@ -418,22 +531,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "recent_source": [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
                               for ref in recent_reads],
             "work_observations": observations.get(memory_key, [])}
-        work_reads = []
-        for entry in work_history:
-            if (entry["kind"], entry.get("id")) == work_key:
-                for rid in entry.get("observed_read_ids", entry.get("read_ids", [])):
-                    if rid in work_reads:
-                        work_reads.remove(rid)
-                    work_reads.append(rid)
-        payload["work_reads"] = [evidence_excerpt(sources, rid,
-            repositories[rid.partition(":")[0]].reads[rid]["start"],
-            repositories[rid.partition(":")[0]].reads[rid]["end"]) for rid in work_reads[-8:]]
         selected = coverage.get(focus.get("id"), {}) if focus["kind"] == "phase" else issues.get(focus.get("id"), {})
+        payload.update(focus_evidence(sources, focus, selected, work_history, payload["shared_evidence"]))
         payload["work_evidence"] = [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
-                                    for ref in selected.get("evidence", [])]
+                                    for ref in record_evidence(selected)]
+        payload["counter_evidence"] = [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
+                                       for ref in selected.get("countercheck", {}).get("evidence", [])]
         if focus["kind"] == "issue":
             payload["resolution_check"] = {
                 "initial_question": selected.get("initial_question"),
+                "initial_resource": selected.get("initial_resource"),
+                "initial_configuration": selected.get("initial_configuration"),
                 "instruction": "Reconcile this exact hypothesis with shared_evidence from every phase and issue before further searching. If a verified guard or implementation rules it out, return refuted now with a whole behavior-line anchor. If still open, explain why the strongest counterevidence does not rule it out and name the single remaining distinguishing edge. Close the original hypothesis before registering a different mechanism; do not move the goalposts."}
         messages = [{"role": "system", "content": prompt + "\nCurrent controller assignment is work_item in the latest user message. " +
                      "\nPrioritize this item in your next reads and updates. Other issue and coverage records are background data. Choose source locations yourself."},
@@ -486,22 +594,43 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     try:
                         row = checked_record(sources, raw, issue=field == "issues")
                         key = row["id"] if field == "issues" else row["phase"]
-                        if field == "issues":
-                            row["initial_question"] = state.get(key, {}).get("initial_question", row["question"])
                         previous = state.get(key, {})
+                        if field == "issues":
+                            if previous.get("status") in ("supported", "refuted") and row["status"] == "open":
+                                if not row.get("reopen_reason") or not raw.get("countercheck"):
+                                    raise ValueError("Reopening a decided hypothesis needs reopen_reason and an explicit countercheck under the original scope")
+                            for name in ("question", "resource", "configuration"):
+                                row["initial_" + name] = previous.get("initial_" + name, row[name])
+                            if previous.get("countercheck") and "countercheck" not in row:
+                                row["countercheck"] = previous["countercheck"]
+                                if row["countercheck"]["outcome"] == "refutes" and row["status"] != "refuted":
+                                    raise ValueError("Reconcile the recorded decisive countercheck before reopening this hypothesis")
+                            if (focus["kind"] == "issue" and focus.get("assessment") and key == focus.get("id")
+                                    and row["status"] == "open" and "countercheck" not in row):
+                                raise ValueError("An open issue assessment needs countercheck with source evidence, outcome and reason; explain the remaining edge in next_read")
                         # Rephrasing the same question does not count as new evidence.
                         previous_evidence = {(ref["repo"], ref["path"], ref["start"], ref["end"])
-                                             for ref in previous.get("evidence", [])}
+                                             for ref in record_evidence(previous)}
                         new_evidence = {(ref["repo"], ref["path"], ref["start"], ref["end"])
-                                        for ref in row["evidence"]}
+                                        for ref in record_evidence(row)}
                         changed |= (previous.get("status") != row["status"] or
                                     bool(new_evidence - previous_evidence) or
                                     previous.get("blocker") != row.get("blocker"))
                         state[key] = row
-                        saved[field][key] = {**raw, "initial_question": row["initial_question"]} if field == "issues" else raw
+                        normalized, _ = normalize_record(sources, raw)
+                        if field == "issues":
+                            normalized.update({"initial_" + name: row["initial_" + name]
+                                               for name in ("question", "resource", "configuration")})
+                            if row.get("countercheck"):
+                                normalized["countercheck"] = {**row["countercheck"], "evidence": [
+                                    {name: ref[name] for name in ("read_id", "start", "end")}
+                                    for ref in row["countercheck"]["evidence"]]}
+                        saved[field][key] = normalized
+                        if row.get("protocol_repairs"):
+                            work_entry.setdefault("protocol_repairs", []).extend(row["protocol_repairs"])
                         record_key = f"{'issue' if field == 'issues' else 'phase'}:{key}"
                         known = evidence_history.setdefault(record_key, [])
-                        for ref in row["evidence"]:
+                        for ref in record_evidence(row):
                             citation = {name: ref[name] for name in ("read_id", "start", "end")}
                             if citation not in known:
                                 known.append(citation)
@@ -527,9 +656,12 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             if not (entry.get("kind") == field and entry.get("id") == previous_id)]
                         feedback["update_errors"].append({"id": previous_id, "kind": field,
                             **correction_record(sources, raw, error)})
-            if focus["kind"] == "issue" and focus.get("assessment") and not any(
-                    row["kind"] == "issues" and row["id"] == focus["id"] for row in work_entry["updated"]):
-                raise ValueError("An issue assessment must submit a complete update for " + focus["id"] +
+            focus_state = issues if focus["kind"] == "issue" else coverage
+            if (focus.get("assessment") and focus["kind"] in ("issue", "phase")
+                    and focus_state.get(focus.get("id"), {}).get("status", "open") == "open" and not any(
+                    row["kind"] == ("issues" if focus["kind"] == "issue" else "coverage")
+                    and row["id"] == focus["id"] for row in work_entry["updated"])):
+                raise ValueError("An issue assessment or phase assessment must submit a complete update for " + focus["id"] +
                     " before more source requests. Decide only if justified; otherwise keep open, explain the strongest counterevidence and the remaining discriminating edge.")
             calls_requested = items(action.get("calls", []), "calls", maximum=6)
             if calls_requested:
@@ -544,7 +676,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         response = inspect(call)
                         if cacheable and "tool_error" not in response:
                             tool_history[key] = response
-                        changed |= "tool_error" not in response
+                    if "tool_error" not in response:
+                        seen = seen_observations.setdefault(memory_key, set())
+                        signature = observation_fingerprint(response)
+                        changed |= signature not in seen
+                        if signature not in seen:
+                            work_entry["new_observations"] = work_entry.get("new_observations", 0) + 1
+                        seen.add(signature)
                     feedback["results"].append(response)
                     if "tool_error" in response:
                         errors += 1
@@ -555,6 +693,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 recent.append(feedback["results"])
                 del recent[:-2]
                 read_refs = observed_reads(sources, feedback["results"])
+                work_entry["observed_evidence"] = read_refs
                 work_entry["observed_read_ids"] = list(dict.fromkeys(ref["read_id"] for ref in read_refs))
                 for ref in read_refs:
                     recent_reads = [old for old in recent_reads if old["read_id"] != ref["read_id"]]
@@ -582,7 +721,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
         repeated_rounds = 0 if changed else repeated_rounds + 1
         if repeated_rounds >= 2:
-            feedback["progress_hint"] = "Choose a new source location or record the exact external blocker. Repeating identical reads does not advance the investigation."
+            feedback["progress_hint"] = "Reconcile the known evidence for this item or inspect a genuinely new edge. Read aliases and repeated empty searches are not progress; do not invent an external blocker."
         if feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"):
             history.clear()
         else:

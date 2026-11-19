@@ -34,6 +34,12 @@ use get_evidence to recover a relevant window instead of assuming it has not bee
 retains the current item's latest tool results even after rotation or invalid replies. work_reads
 restores its eight most recent source windows independently of dialogue truncation. Previously cited
 source stays in shared_evidence when an observation is replaced.
+evidence_updates promotes related source cited by other work items on the same files; these are
+review candidates, not controller-selected counterexamples. requested_evidence restores existing read
+IDs named in next_read (or explicit next_evidence ranges). Read these before repeating a lookup.
+counter_evidence restores the source of the current issue's saved countercheck. These fields precede
+unrelated recent reads in the bounded source pool. work_reads retains the exact ranges requested by
+get_evidence rather than expanding them back to the original full read window.
 recent_source shares the six most recently retrieved source windows across ALL work items, including
 windows nobody has cited yet. Cached reads and get_evidence retrievals also enter the requesting item's
 work_reads. These are verified source excerpts, not conclusions.
@@ -49,6 +55,13 @@ justifies it; otherwise retain open, explain the strongest counterevidence and t
 discriminating edge in observation and next_read. Do not defer an already justified decision in order
 to inspect an unrelated branch. This opportunity is bounded; further reads do not reserve endless
 assessment turns. A source read alone is not proof that the initial hypothesis is true or false.
+This also applies to repair turns carrying assessment=true. Registering a different issue does not
+update the assigned phase. When an assessed issue stays open, include countercheck:
+{"outcome":"unresolved","reason":"Why the strongest known guard does not yet settle this exact hypothesis",
+ "evidence":[{"read_id":"target:R3","start":20,"end":25}]}
+Use outcome does_not_refute when source establishes why a guard is insufficient; use refutes only
+with status refuted. Explain the single remaining discriminating edge in next_read. Keep the original
+question, resource and configuration in scope; additional independent mechanisms need separate IDs.
 
 Before repeating a lookup, reconcile the initial_question with this shared source. If another phase
 has already found the guard, implementation or cleanup you were looking for, use it in the issue's
@@ -123,6 +136,13 @@ they represent a concrete suspected failure. Coverage and issue count are differ
 Only send changed, complete records in updates. Do not echo unexamined phase placeholders from state;
 unexamined is a controller display value, not an update status. Omit a phase until you can record a
 meaningful boundary, or use open with an observation and a concrete next_read.
+
+An unresolved issue does not by itself keep its phase open: account for the mapped boundaries in
+coverage and pursue the narrow hypothesis under its issue ID. Do not discard already checked
+boundaries or repeat an obsolete "implementation unread" gap after another item supplied its source.
+To reopen a supported/refuted issue, provide reopen_reason and a new explicit countercheck explaining
+why the prior decision is insufficient under the same original scope. Copying an old open record is
+not a reopening justification.
 
 Keep investigating while there is an actionable issue, unexamined phase or relevant reachable handoff.
 For completion, recheck coverage for any missed meaningful exceptional branch, handoff or concrete

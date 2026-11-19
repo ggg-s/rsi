@@ -52,6 +52,10 @@ class ConvergenceTests(unittest.TestCase):
                          anchor="return reject(request.key)")
         return issue
 
+    def coverage(self, phase):
+        return {"phase": phase, "status": "checked", "boundaries": ["fixture route"],
+                "observation": "Read normal and cancelled fixture paths", "evidence": [self.citation]}
+
     def test_finish_waits_for_each_issue_and_the_coverage_review(self):
         open_issue = self.issue("I2", "response_cleanup", "open")
         checked = [{"phase": phase, "status": "checked", "boundaries": ["fixture route"],
@@ -144,8 +148,9 @@ class ConvergenceTests(unittest.TestCase):
         issue = self.issue("I1", "ingress", "open")
         report, prompts = self.run_agent(iter([
             {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
-            {"updates": {"issues": [issue], "coverage": [guard]}},
-            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},
+            {"updates": {"issues": [issue], "coverage": [guard, self.coverage("ingress")]}},
+            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")],
+                         "coverage": [self.coverage("ingress")]}},
         ]), 3)
         payload = prompts[2]
         self.assertEqual(payload["work_item"]["id"], "I1")
@@ -164,7 +169,8 @@ class ConvergenceTests(unittest.TestCase):
         report, prompts = self.run_agent(iter([
             {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
             {"updates": {"issues": [bad]}},
-            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},
+            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")],
+                         "coverage": [self.coverage("ingress")]}},
             {"calls": [{"tool": "list_files", "args": {}}]},
         ]), 4)
         correction = prompts[2]
@@ -282,9 +288,9 @@ class ConvergenceTests(unittest.TestCase):
         get = {"tool": "get_evidence", "args": self.citation}
         _, prompts = self.run_agent(iter([
             {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"calls": [get], "updates": {"coverage": [self.coverage("ingress")]}},
             {"calls": [get]},
-            {"calls": [get]},
-            {"calls": [get]},
+            {"calls": [get], "updates": {"coverage": [self.coverage("scheduling")]}},
             {"calls": [{"tool": "list_files", "args": {}}]},
         ]), 5)
         self.assertEqual([(p["work_item"]["id"], p["work_item"].get("mode")) for p in prompts],
@@ -339,7 +345,8 @@ class ConvergenceTests(unittest.TestCase):
     def test_issue_assessment_cannot_skip_its_record_and_continue_searching(self):
         report, prompts = self.run_agent(iter([
             {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
-            {"updates": {"issues": [self.issue("I1", "ingress", "open")]}},
+            {"updates": {"issues": [self.issue("I1", "ingress", "open")],
+                         "coverage": [self.coverage("ingress")]}},
             {"calls": [{"tool": "get_evidence", "args": self.citation}]},
             {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 2}}]},
             {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},

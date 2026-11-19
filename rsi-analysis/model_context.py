@@ -3,6 +3,42 @@
 import json
 
 
+CITATION_SCHEMA = {"type": "object", "properties": {
+    "read_id": {"type": "string"}, "start": {"type": "integer", "minimum": 1},
+    "end": {"type": "integer", "minimum": 1}},
+    "required": ["read_id", "start", "end"], "additionalProperties": False}
+EVIDENCE_SCHEMA = {"type": "array", "items": CITATION_SCHEMA, "maxItems": 8}
+COUNTERCHECK_SCHEMA = {"type": "object", "properties": {
+    "outcome": {"type": "string", "enum": ["refutes", "does_not_refute", "unresolved"]},
+    "reason": {"type": "string"}, "evidence": {**EVIDENCE_SCHEMA, "minItems": 1}},
+    "required": ["outcome", "reason", "evidence"], "additionalProperties": False}
+RECORD_FIELDS = {
+    "phase": {"type": "string", "enum": ["ingress", "scheduling", "prefill", "kv_transfer", "decode", "response_cleanup"]},
+    **{key: {"type": "string"} for key in ("id", "question", "resource", "configuration", "observation",
+        "initial_question", "initial_resource", "initial_configuration", "next_read", "decision", "anchor", "reopen_reason")},
+    "evidence": EVIDENCE_SCHEMA, "next_evidence": {**EVIDENCE_SCHEMA, "maxItems": 4},
+    "boundaries": {"type": "array", "items": {"type": "string"}},
+    "countercheck": COUNTERCHECK_SCHEMA, "blocker": {"type": "object"}, "call_chain": {"type": "object"},
+}
+ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
+    "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]}},
+    "required": ["id", "phase", "status", "question", "resource", "configuration", "observation", "evidence"],
+    "allOf": [
+        {"if": {"properties": {"status": {"const": "open"}}}, "then": {"required": ["next_read"]}},
+        {"if": {"properties": {"status": {"const": "refuted"}}}, "then": {"required": ["decision", "anchor"]}},
+        {"if": {"properties": {"status": {"const": "supported"}}}, "then": {"required": ["decision", "call_chain"]}},
+        {"if": {"properties": {"status": {"const": "blocked"}}}, "then": {"required": ["blocker"]}},
+    ], "additionalProperties": False}
+COVERAGE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
+    "status": {"type": "string", "enum": ["open", "checked", "not_applicable", "blocked"]}},
+    "required": ["phase", "status", "observation", "evidence"],
+    "allOf": [
+        {"if": {"properties": {"status": {"const": "open"}}}, "then": {"required": ["next_read"]}},
+        {"if": {"properties": {"status": {"const": "checked"}}}, "then": {"required": ["boundaries"]}},
+        {"if": {"properties": {"status": {"const": "blocked"}}}, "then": {"required": ["blocker"]}},
+    ], "additionalProperties": False}
+
+
 INVESTIGATION_TOOL = {
     "type": "function",
     "function": {
@@ -12,8 +48,8 @@ INVESTIGATION_TOOL = {
             "type": "object",
             "properties": {
                 "updates": {"type": "object", "properties": {
-                    "issues": {"type": "array", "items": {"type": "object"}},
-                    "coverage": {"type": "array", "items": {"type": "object"}},
+                    "issues": {"type": "array", "items": ISSUE_SCHEMA},
+                    "coverage": {"type": "array", "items": COVERAGE_SCHEMA},
                 }, "additionalProperties": False},
                 "calls": {"type": "array", "maxItems": 6, "items": {
                     "type": "object", "properties": {
@@ -75,8 +111,9 @@ def compact_messages(messages, source_budget=24000):
                 if isinstance(entry, (list, dict)):
                     collect(entry)
 
-    # Latest tool results contain the newly requested discriminating read.
-    for field in ("work_observations", "work_evidence", "work_reads", "recent_source", "shared_evidence"):
+    # A named gap or cross-item countercheck must survive unrelated recent reads.
+    for field in ("requested_evidence", "counter_evidence", "evidence_updates", "work_evidence", "work_observations",
+                  "work_reads", "recent_source", "shared_evidence"):
         entries = payload.get(field, [])
         collect(list(reversed(entries)) if field != "work_evidence" else entries)
 
@@ -84,11 +121,14 @@ def compact_messages(messages, source_budget=24000):
     remaining = source_budget
     for block in blocks:
         repo = block.get("repo", block["read_id"].partition(":")[0])
-        for number, line in enumerate(block["lines"], block["start"]):
-            key = (repo, block["path"], number)
-            if key not in selected and len(line) <= remaining:
-                selected[key] = line
-                remaining -= len(line)
+        new_lines = [((repo, block["path"], number), line)
+                     for number, line in enumerate(block["lines"], block["start"])
+                     if (repo, block["path"], number) not in selected]
+        if sum(len(line) for _, line in new_lines) > remaining:
+            continue
+        for key, line in new_lines:
+            selected[key] = line
+            remaining -= len(line)
 
     files = {}
     for (repo, path, number), line in sorted(selected.items()):

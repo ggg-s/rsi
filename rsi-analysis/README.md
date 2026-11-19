@@ -114,3 +114,19 @@ GitHub 无法访问或额度耗尽时，工具返回原因，模型可继续使�
 官方 DeepSeek 接口的调查模式通过原生 `investigation_step` 函数提交同样的 `updates/calls/finish` 对象，避免让文本 JSON 过滤器处理工具调用；模型和默认思考设置不变。其它兼容服务及 `--json-mode off` 保留文本协议。源码引文和判定仍经过同一控制器校验。阶段分配放在末条用户消息的 `work_item`，静态系统指令和范围前缀保持稳定，便于服务复用缓存。
 
 疑点的 `assess` 及其纠错回合必须提交该疑点的完整有效更新后才能继续查码；证据不足时仍可保持 `open` 并写清反证和剩余边界，不强制判真或判假。CLI 默认以本次进程实际报告的 200000 total tokens 为停止阈值（`--max-model-tokens`，0 关闭），在请求之间检查并保存 checkpoint，单次调用可能越过阈值。续跑单独计量；服务未提供 `total_tokens` 时无法执行该阈值，报告 `model_token_budget.usage_available` 明示是否有用量数据，时间限制仍生效。
+
+阶段的评估回合也必须更新当前阶段，登记其他疑点不能代替覆盖更新。开放疑点评估需要 `countercheck` 的源码引文、核对结果及理由；`outcome=refutes` 必须与 `status=refuted` 一致。控制器不会根据方法名、源码模式或特定版本替模型判真或判假。登记时的问题、资源和配置单独保存为 `initial_*`，后续改写不会覆盖。
+
+`requested_evidence` 优先恢复 `next_read` 中提及的已有读点，或 `next_evidence` 显式给出的已读范围；`evidence_updates` 将同文件中其他项目的新引文作为待核对候选，`counter_evidence` 保留已登记反证。正文按这些需求优先入池，整段放不下时明确标为按需取回，不以零散尾行替代完整窗口。`get_evidence` 的窄范围也按原范围保存。支持结论的调用链引文同样进入共享证据。
+
+引文可携带已核对一致的仓库、路径等展示字段，控制器会转换成 `read_id/start/end`，并重新读取固定源码。缺失的排除锚点仅在模型自己的 `decision` 已逐字包含一整条所引源码行为行时恢复；修复记在 `protocol_repairs`，不会补造状态、决定或来源。真正越界或身份不符的引文仍然拒绝，反馈列出该文件的可用窗口。时间或 token 截止时，未接受记录在 `pending_corrections` 明示。重复空结果和仅更换 read_id 的相同工具结果不计作新进展，相关指纹随 checkpoint 保存。
+
+可用 `offline_review.py` 对带 `report.json`、`checkpoint.json`、`responses.jsonl` 及源码窗口档案的结果目录做固定回复回放。续跑目录可额外提供 `pre-transport-checkpoint.json`。源码档案包含 `snapshots` 与按仓库分组的 `windows`，每个窗口使用原始 `read_id/path/start/end/lines`。脚本只用本地 Git 中的基线校验器、归档源码和既有回复，不构造模型客户端，不请求模型服务。
+
+```sh
+python3 rsi-analysis/offline_review.py /path/to/results \
+  --archive /path/to/source_windows.json.gz \
+  --baseline-ref BASELINE_AGENT_COMMIT --output /path/to/offline_review.json
+```
+
+回放验证哪些既有记录可被正确接纳、哪些引用仍有错误，以及从最终 checkpoint 重建的关键源码是否进入上下文；它不会模拟模型看到新上下文后会如何回答，也不能代替新盲测的覆盖或准确率结论。
