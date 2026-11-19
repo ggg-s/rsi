@@ -305,7 +305,7 @@ def merge_stage_reviews(saved, incoming):
 
 def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=None, previous_release=None,
             community=None, library=None, max_seconds=None, checkpoint=None, resume=False,
-            legacy_fixed_rounds=False):
+            legacy_fixed_rounds=False, max_model_tokens=None):
     prompt = Path(__file__).with_name("analyze.md").read_text(encoding="utf-8")
     patterns = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf-8"))
     library = library or MethodLibrary(Path(__file__).with_name("methods.json"), Path(__file__).with_name("learned_methods.json"))
@@ -382,7 +382,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         extra_tools["get_evidence"] = lambda read_id, start, end: evidence_excerpt(sources, read_id, start, end)
         report = investigate(sources, model, Path(__file__).with_name("converge.md").read_text(encoding="utf-8"),
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
-                             max_seconds=max_seconds, checkpoint=checkpoint, resume=resume)
+                             max_seconds=max_seconds, checkpoint=checkpoint, resume=resume,
+                             max_model_tokens=max_model_tokens)
         report["community_lookup"] = {"enabled": community.enabled, "requests": community.requests,
                                       "searches": community.searches,
                                       "fixes_read": [fix["url"] for fix in community.fixes.values()]}
@@ -701,6 +702,8 @@ def main():
                         help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
     parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; Codex default: 180)")
     parser.add_argument("--max-turns", type=int, help="Optional interruption limit on model calls; does not determine completion")
+    parser.add_argument("--max-model-tokens", type=int, default=200000,
+                        help="Interrupt between requests at this run's reported total token usage (default: 200000; 0 disables; requires provider usage)")
     parser.add_argument("--max-seconds", type=int, default=900, help="Interrupt between calls after this many seconds (default: 900; 0 disables)")
     parser.add_argument("--checkpoint", type=Path, help="Save the investigation state and source read ranges to this file")
     parser.add_argument("--resume", action="store_true", help="Resume the supplied checkpoint with the same source and scope")
@@ -709,6 +712,8 @@ def main():
         parser.error("--max-turns must be positive")
     if args.max_seconds < 0:
         parser.error("--max-seconds must be non-negative")
+    if args.max_model_tokens < 0:
+        parser.error("--max-model-tokens must be non-negative")
     if args.resume and not args.checkpoint:
         parser.error("--resume requires --checkpoint")
     if args.checkpoint and not args.resume and args.checkpoint.exists():
@@ -752,7 +757,8 @@ def run_analysis(args, repo, upstream):
                           args.community == "online", public_queries=args.community_public_queries)
     report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, base=args.base,
                      previous_release=args.previous_release, community=community, library=library,
-                     max_seconds=args.max_seconds or None, checkpoint=args.checkpoint, resume=args.resume)
+                     max_seconds=args.max_seconds or None, checkpoint=args.checkpoint, resume=args.resume,
+                     max_model_tokens=args.max_model_tokens or None)
     report["model_provider"] = args.provider
     output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     sys.stdout.buffer.write(output.encode("utf-8", errors="backslashreplace"))

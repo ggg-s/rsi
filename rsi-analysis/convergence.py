@@ -268,7 +268,7 @@ def write_checkpoint(path, value):
 
 
 def investigate(sources, model, prompt, context, inspect, *, call_limit=None, max_seconds=None,
-                checkpoint=None, resume=False):
+                checkpoint=None, resume=False, max_model_tokens=None):
     """The model leads discovery. The controller checks closure and preserves interruptions."""
     started = time.monotonic()
     issues, coverage, saved = {}, {}, {"issues": {}, "coverage": {}}
@@ -347,6 +347,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             ]} for name, paths in inspected.items() if name != "baseline"},
             "model_rounds": total_calls,
             "model_usage": {"current_run": getattr(model, "usage_totals", {})},
+            "model_token_budget": {"limit": max_model_tokens,
+                "usage_available": "total_tokens" in getattr(model, "usage_totals", {}),
+                "checked_between_requests": True},
             "analysis_stats": {"current_run_model_calls": calls, "controller_errors": errors,
                                "current_run_repair_calls": sum(row.get("mode") == "repair"
                                    for row in (work_history[-calls:] if calls else [])),
@@ -381,6 +384,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
 
     persist()
     while True:
+        if (max_model_tokens is not None
+                and getattr(model, "usage_totals", {}).get("total_tokens", 0) >= max_model_tokens):
+            return result("interrupted", reason="model_token_limit")
         if call_limit is not None and calls >= call_limit:
             return result("interrupted", reason="model_call_limit")
         if max_seconds is not None and time.monotonic() - started >= max_seconds:
@@ -521,6 +527,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             if not (entry.get("kind") == field and entry.get("id") == previous_id)]
                         feedback["update_errors"].append({"id": previous_id, "kind": field,
                             **correction_record(sources, raw, error)})
+            if focus["kind"] == "issue" and focus.get("assessment") and not any(
+                    row["kind"] == "issues" and row["id"] == focus["id"] for row in work_entry["updated"]):
+                raise ValueError("An issue assessment must submit a complete update for " + focus["id"] +
+                    " before more source requests. Decide only if justified; otherwise keep open, explain the strongest counterevidence and the remaining discriminating edge.")
             calls_requested = items(action.get("calls", []), "calls", maximum=6)
             if calls_requested:
                 work_entry["calls"] = [call.get("tool") for call in calls_requested if isinstance(call, dict)]

@@ -112,3 +112,5 @@ GitHub 无法访问或额度耗尽时，工具返回原因，模型可继续使�
 发送模型请求时，重叠源码按仓库、路径、行号合并到 `source_text`，其它位置保留读点和范围。优先发送当前项目刚请求的源码，源码正文每轮最多 24000 字符；未装入的范围明确标为 `partial` 或 `on_demand`，可用 `get_evidence` 取回，不能据此判断源码不存在。完整证据仍保留在控制器和 checkpoint。请求不再重复回放已有工具结果和完整记录，中文 JSON 使用原文。报告 `model_usage.current_run` 保存服务实际返回的用量；没有返回用量时为空，不用字符数冒充 token 数。
 
 官方 DeepSeek 接口的调查模式通过原生 `investigation_step` 函数提交同样的 `updates/calls/finish` 对象，避免让文本 JSON 过滤器处理工具调用；模型和默认思考设置不变。其它兼容服务及 `--json-mode off` 保留文本协议。源码引文和判定仍经过同一控制器校验。阶段分配放在末条用户消息的 `work_item`，静态系统指令和范围前缀保持稳定，便于服务复用缓存。
+
+疑点的 `assess` 及其纠错回合必须提交该疑点的完整有效更新后才能继续查码；证据不足时仍可保持 `open` 并写清反证和剩余边界，不强制判真或判假。CLI 默认以本次进程实际报告的 200000 total tokens 为停止阈值（`--max-model-tokens`，0 关闭），在请求之间检查并保存 checkpoint，单次调用可能越过阈值。续跑单独计量；服务未提供 `total_tokens` 时无法执行该阈值，报告 `model_token_budget.usage_available` 明示是否有用量数据，时间限制仍生效。
