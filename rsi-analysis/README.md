@@ -14,6 +14,18 @@ python3 rsi-analysis/main.py /path/to/repository --ref my-branch > analysis.json
 
 地址和模型也可以通过 `--model-url` 和 `--model` 提供。已登录的 Codex CLI 可通过 `--provider codex` 显式启用。
 
+```sh
+python3 rsi-analysis/main.py /path/to/repository \
+  --provider codex --model gpt-5.6-sol --reasoning-effort high \
+  --checkpoint /path/to/state.json > analysis.json
+```
+
+Codex 同样使用完整对话和无损去重的源码池，不裁剪上下文、不设置累计 token 上限。
+报告记录实际配置的模型、推理强度，以及 CLI 返回的输入、输出与缓存 token 用量。
+恢复已有证据时加 `--resume`，并保持源码和分析范围一致；换模型后的断点续跑不属于从零盲测。
+CLI 使用独立的 Responses 接口时，通过 `--codex-base-url https://your-provider.example/v1`
+显式指定；认证复用 CLI 登录，其他用户全局配置不进入本次调用。
+
 ## 离线源码输入
 
 本地 Git 仓库通过 `--ref` 选择已有分支、标签或 Commit，默认读取 `HEAD` 的已提交文件。Git 历史读取和代码搜索均在本地执行。`--base` 要求本地已有相应历史。

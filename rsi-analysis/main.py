@@ -697,6 +697,9 @@ def main():
     parser.add_argument("--provider", default="chat", choices=("chat", "codex"), help="Model backend (default: chat)")
     parser.add_argument("--model-url", help="Full chat completions URL (or RSI_MODEL_URL)")
     parser.add_argument("--model", help="Override the selected provider's model name")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"),
+                        help="Explicit reasoning effort for the Codex provider")
+    parser.add_argument("--codex-base-url", help="Explicit Codex Responses API endpoint; uses existing CLI authentication")
     parser.add_argument("--json-mode", choices=("auto", "on", "off"), default="auto",
                         help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
     parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; Codex default: 180)")
@@ -705,6 +708,10 @@ def main():
     parser.add_argument("--checkpoint", type=Path, help="Save the investigation state and source read ranges to this file")
     parser.add_argument("--resume", action="store_true", help="Resume the supplied checkpoint with the same source and scope")
     args = parser.parse_args()
+    if args.reasoning_effort and args.provider != "codex":
+        parser.error("--reasoning-effort requires --provider codex")
+    if args.codex_base_url and args.provider != "codex":
+        parser.error("--codex-base-url requires --provider codex")
     if args.max_turns is not None and args.max_turns < 1:
         parser.error("--max-turns must be positive")
     if args.max_seconds < 0:
@@ -741,7 +748,8 @@ def main():
 
 def run_analysis(args, repo, upstream):
     if args.provider == "codex":
-        model = CodexModel(args.model, timeout=args.model_timeout or 180)
+        model = CodexModel(args.model, timeout=args.model_timeout or 180,
+                           reasoning_effort=args.reasoning_effort, base_url=args.codex_base_url)
     else:
         model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
         model_name = args.model or os.getenv("RSI_MODEL", "")
@@ -754,6 +762,10 @@ def run_analysis(args, repo, upstream):
                      previous_release=args.previous_release, community=community, library=library,
                      max_seconds=args.max_seconds or None, checkpoint=args.checkpoint, resume=args.resume)
     report["model_provider"] = args.provider
+    report["model_configuration"] = {"model": model.model}
+    if args.provider == "codex":
+        report["model_configuration"]["reasoning_effort"] = model.reasoning_effort
+        report["model_configuration"]["base_url"] = model.base_url
     output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     sys.stdout.buffer.write(output.encode("utf-8", errors="backslashreplace"))
     return 0
