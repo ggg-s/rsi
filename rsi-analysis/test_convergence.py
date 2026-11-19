@@ -244,3 +244,18 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(prompts[1]["feedback"]["tool_errors"][0]["call"]["args"]["start"], 0)
         self.assertEqual(prompts[2]["work_item"]["id"], "scheduling")
         self.assertNotIn("tool_errors", prompts[2]["feedback"])
+
+    def test_correction_from_another_phase_removes_obsolete_rejected_record(self):
+        bad = {**self.issue("I1", "ingress", "open"), "status": "undecided"}
+        report, prompts = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}],
+             "updates": {"issues": [bad]}},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+            {"calls": [{"tool": "list_files", "args": {}}]},
+            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},
+            *[{"calls": [{"tool": "list_files", "args": {}}]} for _ in range(5)],
+        ]), 9)
+        self.assertEqual(prompts[3]["work_item"]["id"], "scheduling")
+        self.assertEqual(prompts[-1]["work_item"]["id"], "ingress")
+        self.assertEqual(prompts[-1]["feedback"].get("update_errors", []), [])
+        self.assertEqual(report["issue_summary"]["refuted"], 1)

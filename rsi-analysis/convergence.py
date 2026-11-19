@@ -435,6 +435,12 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         work_entry["updated"].append({"kind": field, "id": key, "status": row["status"]})
                         feedback["update_errors"] = [entry for entry in feedback["update_errors"]
                             if not (entry.get("kind") == field and entry.get("id") == key)]
+                        # A correction can arrive from another phase. Do not replay
+                        # an obsolete rejected record when its old owner rotates back.
+                        for pending in item_feedback.values():
+                            if "update_errors" in pending:
+                                pending["update_errors"] = [entry for entry in pending["update_errors"]
+                                    if not (entry.get("kind") == field and entry.get("id") == key)]
                     except (ValueError, TypeError, KeyError) as error:
                         errors += 1
                         previous_id = (raw.get("id") or raw.get("phase")) if isinstance(raw, dict) else None

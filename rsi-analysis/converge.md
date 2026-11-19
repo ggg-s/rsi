@@ -66,6 +66,8 @@ rows using get_evidence(read_id,start,end) if they left the recent context.
 For searches use list_files(contains), search_code(query,prefix), find_references(symbol,prefix), or
 find_definitions(symbol,prefix,read_matches). Prefix is optional and literal. Search repo can be both
 if upstream exists; use an individual repo for read_file(path,center) or read_file(path,start,end).
+find_definitions uses a symbol such as Scheduler.schedule, never "def schedule"; read_matches is the
+integer 0, 1 or 2, not true/false. get_evidence takes ONLY read_id, start and end, with no repo argument.
 Use actual observed paths and coordinates and verify line ranges. Use list_changes/read_change when
 a comparison is supplied. A community result guides source investigation and cannot prove a defect.
 You may use get_analysis_methods(phase), search_community_fixes(phase,repository) and
@@ -103,6 +105,9 @@ cited source and named boundaries. Use not_applicable only with source evidence 
 Use blocked with the same blocker fields for a phase where a material boundary requires unavailable
 evidence; preserve any boundaries already checked. Record narrower blocked questions separately when
 they represent a concrete suspected failure. Coverage and issue count are different measurements.
+Only send changed, complete records in updates. Do not echo unexamined phase placeholders from state;
+unexamined is a controller display value, not an update status. Omit a phase until you can record a
+meaningful boundary, or use open with an observation and a concrete next_read.
 
 Keep investigating while there is an actionable issue, unexamined phase or relevant reachable handoff.
 For completion, recheck coverage for any missed meaningful exceptional branch, handoff or concrete
