@@ -12,11 +12,15 @@ export RSI_MODEL='your-model'
 python3 rsi-analysis/main.py /path/to/repository --ref my-branch > analysis.json
 ```
 
-地址和模型也可以通过 `--model-url` 和 `--model` 提供。已登录的 Codex CLI 可通过 `--provider codex` 显式启用。
+地址和模型也可以通过 `--model-url` 和 `--model` 提供。已登录的 Codex CLI 可通过 `--provider codex` 显式启用，已登录的 Antigravity CLI（`agy`）可通过 `--provider antigravity` 启用。
 
 ```sh
 python3 rsi-analysis/main.py /path/to/repository \
   --provider codex --model gpt-5.6-sol --reasoning-effort high \
+  --checkpoint /path/to/state.json > analysis.json
+
+python3 rsi-analysis/main.py /path/to/repository \
+  --provider antigravity --model gemini-3.8-flash-high --reasoning-effort high \
   --checkpoint /path/to/state.json > analysis.json
 ```
 

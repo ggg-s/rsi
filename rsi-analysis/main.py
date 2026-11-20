@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from antigravity_model import AntigravityModel
 from codex_model import CodexModel
 from community import Community, DEFAULT_REPOSITORIES
 from community_followup import investigate_community
@@ -694,22 +695,22 @@ def main():
     parser.add_argument("--community-budget", type=int, default=12, help="GitHub HTTP request budget per analysis (default: 12)")
     parser.add_argument("--community-public-queries", action="store_true", help="Search GitHub with predefined public terms for each phase")
     parser.add_argument("--methods-store", type=Path, default=Path(__file__).with_name("learned_methods.json"), help="Local learned-method refinement store")
-    parser.add_argument("--provider", default="chat", choices=("chat", "codex"), help="Model backend (default: chat)")
+    parser.add_argument("--provider", default="chat", choices=("chat", "codex", "antigravity"), help="Model backend (default: chat)")
     parser.add_argument("--model-url", help="Full chat completions URL (or RSI_MODEL_URL)")
     parser.add_argument("--model", help="Override the selected provider's model name")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"),
-                        help="Explicit reasoning effort for the Codex provider")
+                        help="Explicit reasoning effort for the Codex or Antigravity provider")
     parser.add_argument("--codex-base-url", help="Explicit Codex Responses API endpoint; uses existing CLI authentication")
     parser.add_argument("--json-mode", choices=("auto", "on", "off"), default="auto",
                         help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
-    parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; Codex default: 180)")
+    parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; CLI default: 180)")
     parser.add_argument("--max-turns", type=int, help="Optional interruption limit on model calls; does not determine completion")
     parser.add_argument("--max-seconds", type=int, default=0, help="Optional total runtime limit between calls (default: 0, disabled)")
     parser.add_argument("--checkpoint", type=Path, help="Save the investigation state and source read ranges to this file")
     parser.add_argument("--resume", action="store_true", help="Resume the supplied checkpoint with the same source and scope")
     args = parser.parse_args()
-    if args.reasoning_effort and args.provider != "codex":
-        parser.error("--reasoning-effort requires --provider codex")
+    if args.reasoning_effort and args.provider not in ("codex", "antigravity"):
+        parser.error("--reasoning-effort requires --provider codex or --provider antigravity")
     if args.codex_base_url and args.provider != "codex":
         parser.error("--codex-base-url requires --provider codex")
     if args.max_turns is not None and args.max_turns < 1:
@@ -750,6 +751,9 @@ def run_analysis(args, repo, upstream):
     if args.provider == "codex":
         model = CodexModel(args.model, timeout=args.model_timeout or 180,
                            reasoning_effort=args.reasoning_effort, base_url=args.codex_base_url)
+    elif args.provider == "antigravity":
+        model = AntigravityModel(args.model, timeout=args.model_timeout or 180,
+                                 reasoning_effort=args.reasoning_effort)
     else:
         model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
         model_name = args.model or os.getenv("RSI_MODEL", "")
@@ -763,8 +767,9 @@ def run_analysis(args, repo, upstream):
                      max_seconds=args.max_seconds or None, checkpoint=args.checkpoint, resume=args.resume)
     report["model_provider"] = args.provider
     report["model_configuration"] = {"model": model.model}
-    if args.provider == "codex":
+    if args.provider in ("codex", "antigravity"):
         report["model_configuration"]["reasoning_effort"] = model.reasoning_effort
+    if args.provider == "codex":
         report["model_configuration"]["base_url"] = model.base_url
     output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     sys.stdout.buffer.write(output.encode("utf-8", errors="backslashreplace"))
