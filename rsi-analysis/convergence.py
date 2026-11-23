@@ -84,19 +84,41 @@ class WorkRotation:
         return {"kind": "coverage_review", "instruction": "Recheck all phases for overlooked handoffs and exceptional branches, and register new concrete issues before finishing."}
 
 
+_FENCED_JSON_RE = re.compile(r"```(?:[a-zA-Z0-9_-]*)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
+_COMMENTARY_KEYS = frozenset({"thought", "thinking", "reasoning", "analysis", "note", "notes"})
+_PROTOCOL_KEYS = frozenset({"updates", "calls", "finish", "issues", "coverage", "tool", "args"})
+
+
+def _unwrap_json_envelope(text):
+    """Strip harmless markdown fences; extract a unique fenced JSON block if wrapped in brief commentary."""
+    rest = text.strip()
+    if not rest:
+        return ""
+    full = _FENCED_JSON_RE.fullmatch(rest)
+    if full:
+        return full.group(1).strip()
+    # Only extract from surrounding text when there is a single explicit fenced JSON block.
+    if not rest.startswith("{"):
+        blocks = [match.group(1).strip() for match in _FENCED_JSON_RE.finditer(rest)]
+        json_blocks = [block for block in blocks if block.startswith("{") and block.endswith("}")]
+        if len(json_blocks) == 1:
+            return json_blocks[0]
+    return rest
+
+
 def decode_action(reply):
     """Accept concatenated protocol objects without discarding their updates or reads."""
     decoder = json.JSONDecoder()
-    rest = reply.strip()
-    # Formatting wrappers are harmless; never extract JSON from arbitrary prose.
-    if rest.startswith("```json\n") and rest.endswith("```"):
-        rest = rest[8:-3].strip()
+    rest = _unwrap_json_envelope(reply)
     result = {"updates": {}, "calls": []}
     if not rest:
         raise ValueError("Return one JSON object")
     while rest:
         part, end = decoder.raw_decode(rest)
         if isinstance(part, dict):
+            # Ignore harmless model commentary keys only when a real protocol key is also present.
+            if part.keys() & _PROTOCOL_KEYS:
+                part = {key: value for key, value in part.items() if key not in _COMMENTARY_KEYS}
             # Accept the other public tool/record envelopes without guessing contents.
             if set(part) == {"tool", "args"}:
                 part = {"calls": [part]}

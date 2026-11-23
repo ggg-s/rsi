@@ -37,7 +37,8 @@ class AntigravityModel:
         prompt = (
             "Act as the language model for the external RSI controller. "
             "Use only the transcript below. Do not invoke Antigravity tools. "
-            "Return the next controller action as one JSON object.\n\n"
+            "Return the next controller action as one raw JSON object starting with '{' and ending with '}'. "
+            "Do not include prose, explanations, or markdown code fences.\n\n"
             + json.dumps(messages, ensure_ascii=False)
         )
         command = [

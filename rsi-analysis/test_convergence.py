@@ -468,3 +468,24 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(seen["target_kind"], "directory")
         self.assertEqual(seen["upstream_kind"], "directory")
         self.assertIn("engine.py", seen["upstream_files"])
+
+    def test_decode_action_tolerates_cross_model_fences_and_commentary_keys(self):
+        # Unlabeled and uppercase fences
+        self.assertEqual(decode_action('```\n{"calls": []}\n```')["calls"], [])
+        self.assertEqual(decode_action('```JSON\n{"updates": {"issues": []}}\n```')["updates"], {"issues": []})
+        # Brief preamble + unique fenced JSON block
+        wrapped = '我先读取调度器文件：\n```json\n{"calls": [{"tool": "list_files", "args": {}}]}\n```\n请查收。'
+        self.assertEqual(decode_action(wrapped)["calls"], [{"tool": "list_files", "args": {}}])
+        # Harmless top-level commentary keys alongside valid protocol keys
+        with_thought = json.dumps({"thought": "inspect scheduler", "reasoning": "check guard",
+                                   "calls": [{"tool": "list_files", "args": {}}]})
+        self.assertEqual(decode_action(with_thought)["calls"], [{"tool": "list_files", "args": {}}])
+        # Multiple fenced JSON blocks remain ambiguous and rejected
+        ambiguous = '说明：\n```json\n{"calls": []}\n```\n```json\n{"calls": []}\n```'
+        with self.assertRaises(ValueError):
+            decode_action(ambiguous)
+        # Bare JSON with trailing prose and commentary-only dicts remain rejected
+        with self.assertRaises(ValueError):
+            decode_action('{"calls": []} extra text')
+        with self.assertRaises(ValueError):
+            decode_action('{"reasoning": "only commentary"}')
