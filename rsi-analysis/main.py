@@ -22,7 +22,7 @@ from lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase
 from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
 from model_context import INVESTIGATION_TOOL, compact_messages
-from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths
+from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads
 from repository import Comparison, Sources, discover_vllm_sources, open_repository
 
 
@@ -305,8 +305,8 @@ def merge_stage_reviews(saved, incoming):
 
 
 def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=None, previous_release=None,
-            community=None, library=None, max_seconds=None, checkpoint=None, resume=False,
-            legacy_fixed_rounds=False):
+            community=None, library=None, max_seconds=None, max_stagnant_rounds=None,
+            checkpoint=None, resume=False, legacy_fixed_rounds=False):
     prompt = Path(__file__).with_name("analyze.md").read_text(encoding="utf-8")
     patterns = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf-8"))
     library = library or MethodLibrary(Path(__file__).with_name("methods.json"), Path(__file__).with_name("learned_methods.json"))
@@ -374,6 +374,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             "comparison": comparison.description if comparison else None,
             "candidate_paths": candidates,
             "contract_leads": contract_leads(repo, changed_set),
+            **({"scenario_leads": scenario_leads(sources, scenario)} if scenario else {}),
             "lifecycle_phases": LIFECYCLE_PHASES,
             "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
             "analysis_methods": method_summaries,
@@ -397,7 +398,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             )
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
-                             max_seconds=max_seconds, checkpoint=checkpoint, resume=resume)
+                             max_seconds=max_seconds, max_stagnant_rounds=max_stagnant_rounds,
+                             checkpoint=checkpoint, resume=resume)
         report["community_lookup"] = {"enabled": community.enabled, "requests": community.requests,
                                       "searches": community.searches,
                                       "fixes_read": [fix["url"] for fix in community.fixes.values()]}
@@ -720,6 +722,8 @@ def main():
     parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; CLI default: 180)")
     parser.add_argument("--max-turns", type=int, help="Optional interruption limit on model calls; does not determine completion")
     parser.add_argument("--max-seconds", type=int, default=0, help="Optional total runtime limit between calls (default: 0, disabled)")
+    parser.add_argument("--max-stagnant-rounds", type=int, default=28,
+                        help="Stop after N consecutive calls without issue/coverage state or evidence progress (0 disables; default: 28)")
     parser.add_argument("--checkpoint", type=Path, help="Save the investigation state and source read ranges to this file")
     parser.add_argument("--resume", action="store_true", help="Resume the supplied checkpoint with the same source and scope")
     args = parser.parse_args()
@@ -731,6 +735,8 @@ def main():
         parser.error("--max-turns must be positive")
     if args.max_seconds < 0:
         parser.error("--max-seconds must be non-negative")
+    if args.max_stagnant_rounds < 0:
+        parser.error("--max-stagnant-rounds must be non-negative")
     if args.resume and not args.checkpoint:
         parser.error("--resume requires --checkpoint")
     if args.checkpoint and not args.resume and args.checkpoint.exists():
@@ -786,7 +792,9 @@ def run_analysis(args, repo, upstream):
                           args.community == "online", public_queries=args.community_public_queries)
     report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, base=args.base,
                      previous_release=args.previous_release, community=community, library=library,
-                     max_seconds=args.max_seconds or None, checkpoint=args.checkpoint, resume=args.resume)
+                     max_seconds=args.max_seconds or None,
+                     max_stagnant_rounds=args.max_stagnant_rounds or None,
+                     checkpoint=args.checkpoint, resume=args.resume)
     report["model_provider"] = args.provider
     report["model_configuration"] = {"model": model.model}
     if args.provider in ("codex", "antigravity"):

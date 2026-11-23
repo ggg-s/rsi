@@ -435,7 +435,7 @@ def write_checkpoint(path, value):
 
 
 def investigate(sources, model, prompt, context, inspect, *, call_limit=None, max_seconds=None,
-                checkpoint=None, resume=False):
+                max_stagnant_rounds=None, checkpoint=None, resume=False):
     """The model leads discovery. The controller checks closure and preserves interruptions."""
     started = time.monotonic()
     issues, coverage, saved = {}, {}, {"issues": {}, "coverage": {}}
@@ -447,6 +447,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     total_calls = calls = errors = 0
     tool_history = {}
     repeated_rounds = 0
+    stagnant_rounds = 0
     rotation = WorkRotation()
     work_history = []
     evidence_history, observations, item_feedback = {}, {}, {}
@@ -597,6 +598,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             return result("interrupted", reason="model_call_limit")
         if max_seconds is not None and time.monotonic() - started >= max_seconds:
             return result("interrupted", reason="time_limit")
+        if max_stagnant_rounds is not None and stagnant_rounds >= max_stagnant_rounds:
+            return result("interrupted", reason="marginal_gain_stagnation")
         if repeated_rounds >= 6:
             return result("interrupted", reason="no_new_state_or_tool_requests")
         if assessment_focus is not None:
@@ -676,6 +679,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
 
         feedback = {"update_errors": list(item_feedback.get(memory_key, {}).get("update_errors", []))}
         changed = False
+        state_changed = False
         known_reads = {rid for repo in repositories.values() for rid in repo.reads}
         reads_before = sum(len(repo.reads) for repo in repositories.values())
         try:
@@ -706,9 +710,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                              for ref in record_evidence(previous)}
                         new_evidence = {(ref["repo"], ref["path"], ref["start"], ref["end"])
                                         for ref in record_evidence(row)}
-                        changed |= (previous.get("status") != row["status"] or
-                                    bool(new_evidence - previous_evidence) or
-                                    previous.get("blocker") != row.get("blocker"))
+                        record_delta = (previous.get("status") != row["status"] or
+                                        bool(new_evidence - previous_evidence) or
+                                        previous.get("blocker") != row.get("blocker"))
+                        changed |= record_delta
+                        state_changed |= record_delta
                         state[key] = row
                         normalized, _ = normalize_record(sources, raw)
                         if field == "issues":
@@ -802,8 +808,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         work_entry["new_windows"] = sum(len(repo.reads) for repo in repositories.values()) - reads_before
         work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
         repeated_rounds = 0 if changed else repeated_rounds + 1
+        stagnant_rounds = 0 if state_changed else stagnant_rounds + 1
         if repeated_rounds >= 2:
             feedback["progress_hint"] = "Reconcile the known evidence for this item or inspect a genuinely new edge. Read aliases and repeated empty searches are not progress; do not invent an external blocker."
+        elif max_stagnant_rounds is not None and stagnant_rounds >= max(4, max_stagnant_rounds // 2):
+            feedback["progress_hint"] = "Many consecutive rounds elapsed without any issue/coverage state transition or new cited evidence. Settle open hypotheses from gathered evidence, check completed phases, or leave runtime-dependent questions open for dynamic verification."
         if not (feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors")):
             history.append([{"role": "assistant", "content": reply},
                             {"role": "user", "content": json.dumps(feedback, ensure_ascii=True)}])

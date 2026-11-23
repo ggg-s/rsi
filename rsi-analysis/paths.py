@@ -30,7 +30,82 @@ METHOD_SIGNALS = {
     "event_ordering": r"wait_event|record_event|wait_stream|synchronize|in_flight",
     "state_transitions": r"preempt|abort_request|cancel_request|load_failed|retry_request|finish_reason",
     "participant_consistency": r"all_reduce|all_gather|broadcast|recv_tensor|send_tensor",
+    "coordinate_and_scale_mapping": r"stride\(|storage_offset|data_ptr|ratio|scale_factor|chunk_size|group_size",
+    "cursor_and_flow_conservation": r"watermark|hwm|num_computed|confirmed|partial|remaining|capacity",
+    "symmetry_and_sibling_parity": r"headers\.get|raw_request|serialize|deserialize|acquire|release",
 }
+
+_GENERIC_STOP_TOKENS = frozenset({
+    "host", "port", "model", "path", "true", "false", "none", "null", "auto",
+    "export", "serve", "bash", "http", "https", "method", "policy", "size",
+})
+
+
+def extract_scenario_tokens(scenario):
+    """Extract domain-agnostic config identifiers (CLI flags, ENV vars, JSON keys) from scenario text."""
+    if not scenario:
+        return []
+    tokens = []
+    seen = set()
+
+    def _add(tok):
+        norm = tok.strip().strip("-")
+        if len(norm) < 4 or norm.lower() in _GENERIC_STOP_TOKENS or norm.isdigit():
+            return
+        if norm not in seen:
+            seen.add(norm)
+            tokens.append(norm)
+
+    # 1. Environment variables: FOO_BAR=...
+    for match in re.finditer(r"\b([A-Z][A-Z0-9_]{3,})\s*=", scenario):
+        env_name = match.group(1)
+        if not env_name.startswith(("OMP_", "LD_", "PATH")):
+            _add(env_name)
+    # 2. CLI long flags: --some-feature-flag -> some_feature_flag
+    for match in re.finditer(r"--([a-zA-Z][a-zA-Z0-9_-]{3,})", scenario):
+        flag = match.group(1)
+        _add(flag.replace("-", "_"))
+    # 3. Embedded JSON config keys: "enable_xyz": ...
+    for match in re.finditer(r'"([a-zA-Z_][a-zA-Z0-9_]{3,})"\s*:', scenario):
+        _add(match.group(1))
+    return tokens[:16]
+
+
+def scenario_leads(sources, scenario, limit=12):
+    """Locate source files handling explicit flags, env vars, or config keys in scenario."""
+    tokens = extract_scenario_tokens(scenario)
+    if not tokens:
+        return []
+    escaped = [re.escape(tok) for tok in tokens]
+    pattern = "|".join(escaped)
+    compiled = [(tok, re.compile(re.escape(tok), re.I)) for tok in tokens]
+    scored = []
+    seen_sites = set()
+    for repo_name, repo in sources.repositories.items():
+        if repo_name == "baseline":
+            continue
+        for hit in repo.grep(pattern, ["-E"], SOURCE_GLOBS, per_file=4):
+            path = PurePosixPath(hit["path"])
+            preview = hit["preview"].strip()
+            if not is_source_file(path) or preview.startswith(("#", "//", "*")):
+                continue
+            matched = [tok for tok, rx in compiled if rx.search(preview)]
+            if not matched:
+                continue
+            site_key = (repo_name, hit["path"], matched[0])
+            if site_key in seen_sites:
+                continue
+            seen_sites.add(site_key)
+            score = len(matched) * 3 + site_score(hit) + (2 if repo_name == "target" else 1)
+            scored.append((score, {
+                "repo": repo_name,
+                "path": hit["path"],
+                "line": hit["line"],
+                "matched_tokens": matched[:3],
+                "preview": preview[:160],
+            }))
+    scored.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
+    return [entry for _, entry in scored[:limit]]
 
 
 def contract_leads(repo, changed=()):

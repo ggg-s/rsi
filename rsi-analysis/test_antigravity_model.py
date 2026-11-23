@@ -75,6 +75,44 @@ class AntigravityModelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Model failure'):
                 AntigravityModel('gemini-3.8-flash-high', reasoning_effort='high').respond([])
 
+    @patch('antigravity_model.shutil.which', return_value='/bin/agy')
+    def test_session_reuse_sends_only_delta_source_and_falls_back_on_error(self, _):
+        r1 = [{'read_id': 'target:R1', 'repo': 'target', 'path': 'engine.py',
+               'start': 1, 'end': 2, 'lines': ['1 | def a():', '2 |     return 1']}]
+        r2 = [{'read_id': 'target:R2', 'repo': 'target', 'path': 'engine.py',
+               'start': 3, 'end': 3, 'lines': ['3 | def b():']}]
+        msg1 = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': '{}'},
+                {'role': 'user', 'content': json.dumps({'work_item': {'id': 'I1'}, 'work_reads': r1})}]
+        msg2 = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': '{}'},
+                {'role': 'user', 'content': json.dumps({'work_item': {'id': 'I1'}, 'work_reads': r1 + r2})}]
+
+        turn1 = self.result({'event': 'result', 'result': {
+            'conversation_id': 'cid-123', 'status': 'SUCCESS', 'response': '{"calls":[]}',
+            'usage': {'input_tokens': 1000, 'cache_read_tokens': 0, 'output_tokens': 10}}})
+        turn2 = self.result({'event': 'result', 'result': {
+            'conversation_id': 'cid-123', 'status': 'SUCCESS', 'response': '{"calls":[]}',
+            'usage': {'input_tokens': 1100, 'cache_read_tokens': 950, 'output_tokens': 10}}})
+        expired = self.result({'event': 'error', 'message': 'session expired'}, returncode=1)
+        fresh = self.result({'event': 'result', 'result': {
+            'conversation_id': 'cid-456', 'status': 'SUCCESS', 'response': '{"calls":[]}',
+            'usage': {'input_tokens': 1200, 'cache_read_tokens': 0, 'output_tokens': 10}}})
+
+        with patch('antigravity_model.subprocess.run', side_effect=[turn1, turn2, expired, fresh]) as run:
+            model = AntigravityModel('gemini-4-neon-medium')
+            model.respond(msg1)
+            model.respond(msg2)
+            # Turn 2 should pass --conversation cid-123 and only send the new line 3
+            cmd2 = run.call_args_list[1].args[0]
+            self.assertEqual(cmd2[cmd2.index('--conversation') + 1], 'cid-123')
+            delta_payload = json.loads(run.call_args_list[1].kwargs['input'].split('\n\n', 1)[1])
+            self.assertEqual(delta_payload['source_text'][0]['lines'], ['3 | def b():'])
+            self.assertTrue(delta_payload['source_delivery']['session_reuse'])
+            # Turn 3 expires -> transparently falls back to fresh session without --conversation
+            model.respond(msg2)
+            cmd4 = run.call_args_list[3].args[0]
+            self.assertNotIn('--conversation', cmd4)
+            self.assertEqual(model.conversation_id, 'cid-456')
+
 
 if __name__ == '__main__':
     unittest.main()

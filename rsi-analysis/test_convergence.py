@@ -489,3 +489,38 @@ class ConvergenceTests(unittest.TestCase):
             decode_action('{"calls": []} extra text')
         with self.assertRaises(ValueError):
             decode_action('{"reasoning": "only commentary"}')
+
+    def test_marginal_gain_stagnation_stops_varied_search_spinning(self):
+        # Different search queries each turn would previously reset repeated_rounds forever;
+        # max_stagnant_rounds cuts off consecutive rounds with zero state/evidence progress.
+        replies = iter([
+            {"calls": [{"tool": "search_code", "args": {"query": f"process_{idx}"}}]}
+            for idx in range(10)
+        ])
+        report, _ = self.run_agent(replies, max_stagnant_rounds=4)
+        self.assertEqual(report["investigation_status"], "interrupted")
+        self.assertEqual(report["interruption_reason"], "marginal_gain_stagnation")
+        self.assertEqual(report["model_rounds"], 4)
+
+    def test_scenario_leads_extracts_generic_flags_env_and_json_keys(self):
+        (self.source / "config_loader.py").write_text(
+            "import os\n"
+            "ENABLE_CUSTOM_STREAM = os.getenv('CUSTOM_STREAM_FLAG')\n"
+            "def configure(custom_batch_limit=32, overlap_worker=False):\n"
+            "    return custom_batch_limit, overlap_worker\n",
+            encoding="utf-8",
+        )
+        captured = []
+        class CaptureFirst:
+            def respond(self, messages):
+                captured.append(json.loads(messages[1]["content"]))
+                return json.dumps({"calls": [{"tool": "list_files", "args": {}}]})
+        scenario = 'CUSTOM_STREAM_FLAG=1 app --custom-batch-limit 64 --extra \'{"overlap_worker": true}\''
+        with open_repository(self.source, kind="directory") as repo:
+            analyze(repo, CaptureFirst(), 1, scenario=scenario, community=self.community)
+        leads = captured[0].get("scenario_leads", [])
+        self.assertTrue(any(lead["path"] == "config_loader.py" for lead in leads))
+        matched = {tok for lead in leads for tok in lead["matched_tokens"]}
+        self.assertIn("CUSTOM_STREAM_FLAG", matched)
+        self.assertIn("custom_batch_limit", matched)
+        self.assertIn("overlap_worker", matched)

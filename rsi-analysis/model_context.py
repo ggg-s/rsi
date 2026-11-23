@@ -152,6 +152,19 @@ def compact_messages(messages):
         "source_character_budget": None,
         "included_source_characters": included_characters,
     }
+    # Place stable pooled source before volatile per-turn keys to improve provider prefix caching.
+    volatile_keys = ("work_item", "feedback", "resolution_check")
+    ordered_payload = {}
+    for key in ("source_delivery", "source_text"):
+        if key in payload:
+            ordered_payload[key] = payload[key]
+    for key, value in payload.items():
+        if key not in ordered_payload and key not in volatile_keys:
+            ordered_payload[key] = value
+    for key in volatile_keys:
+        if key in payload:
+            ordered_payload[key] = payload[key]
+    payload = ordered_payload
     packed = [dict(message) for message in messages[:min(2, len(messages) - 1)]]
     for message in packed:
         if message["role"] == "user":

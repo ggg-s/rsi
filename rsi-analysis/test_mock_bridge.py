@@ -128,6 +128,39 @@ class MockBridgeTests(unittest.TestCase):
         self.assertIn("CONFIRMED", text)
         self.assertIn("R2", text)
 
+    def test_local_method_learning_enforces_domain_agnostic_abstraction(self):
+        from method_library import MethodLibrary
+
+        base = Path(__file__).with_name("methods.json")
+        store = self.root / "learned_methods.json"
+        lib = MethodLibrary(base, store)
+
+        # Generic, mechanism-based refinement succeeds across any system
+        good_refinement = {
+            "id": "drain_worker_queue_before_event_list_sync",
+            "phases": ["kv_transfer", "response_cleanup"],
+            "when": "异步任务先入后台队列、再由工作线程追加完成事件到共享列表时。",
+            "steps": [
+                "检查抢占或清理路径是否仅遍历同步事件列表而未先向工作队列投递屏障。",
+                "验证清空事件列表后后台线程是否仍会追加迟到事件。",
+            ],
+            "countercheck": "核对同步前是否已通过队列栅栏或线程 join 排空全部在途任务。",
+            "example": "清理函数清空事件表后立即返回，排队中的后台拷贝随后完成并把旧事件重新塞回列表。",
+        }
+        res = lib.record_local("event_ordering", good_refinement, ["case-001"])
+        self.assertTrue(res["saved"])
+        self.assertEqual(res["method"]["refinements"][0]["validation"], "mock_verified")
+
+        # Overfitted model name is rejected
+        bad_model = {**good_refinement, "id": "deepseek_specific_rule", "when": "当使用 DeepSeek 模型时"}
+        with self.assertRaisesRegex(ValueError, "domain-agnostic"):
+            lib.record_local("event_ordering", bad_model, ["case-001"])
+
+        # Overfitted CamelCase class name is rejected
+        bad_class = {**good_refinement, "id": "class_specific_rule", "when": "当调用 NPUDmaCopyBackend 时"}
+        with self.assertRaisesRegex(ValueError, "general structure"):
+            lib.record_local("event_ordering", bad_class, ["case-001"])
+
 
 if __name__ == "__main__":
     unittest.main()

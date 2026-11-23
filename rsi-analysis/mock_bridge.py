@@ -412,6 +412,13 @@ def main(argv: list[str] | None = None) -> int:
     p_fb.add_argument("--target", help="Optional target filter")
     p_fb.add_argument("--format", choices=("scenario", "json"), default="scenario", help="Output format")
 
+    p_learn = sub.add_parser("learn", help="Persist a domain-agnostic refinement verified in mock into learned_methods.json")
+    p_learn.add_argument("--method-id", required=True, help="Target method ID in methods.json")
+    p_learn.add_argument("--refinement-json", type=Path, required=True, help="JSON file with id, phases, when, steps, countercheck, example")
+    p_learn.add_argument("--case-id", action="append", required=True, help="Verified e2e case_id backing this refinement (repeatable)")
+    p_learn.add_argument("--methods-base", type=Path, default=Path(__file__).with_name("methods.json"))
+    p_learn.add_argument("--methods-store", type=Path, default=Path(__file__).with_name("learned_methods.json"))
+
     args = parser.parse_args(argv)
     if args.command == "export":
         exported = export_report(
@@ -423,6 +430,15 @@ def main(argv: list[str] | None = None) -> int:
             manifest_path=args.manifest,
         )
         print(json.dumps({"exported": exported, "count": len(exported)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "learn":
+        from method_library import MethodLibrary
+
+        refinement = json.loads(args.refinement_json.read_text(encoding="utf-8"))
+        lib = MethodLibrary(args.methods_base, args.methods_store)
+        res = lib.record_local(args.method_id, refinement, args.case_id)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     fb = build_feedback(args.manifest, target=args.target)

@@ -24,6 +24,16 @@ item on this turn. You may batch useful reads for other items and register new s
 time. Decide the exact query, symbol, caller and source locations yourself. The current item's cited
 source is restored in work_evidence. Explain a concrete missing edge or decisive countercheck, then
 inspect it. Keep a stable ID for the same hypothesis. A different failure mechanism gets its own ID.
+Collateral discovery rule: while keeping the assigned work_item's scope unchanged, never ignore an
+independent anomaly noticed in an opened caller, callee, or sibling file (such as an unscaled unit
+conversion, a cursor skipping partial/boundary items, or a sibling entrypoint dropping context);
+register it immediately under a new short issue ID in the same turn's updates.issues.
+First-principles invariant & micro-trace rule: treat analysis_methods as minimum starting lenses, not
+a ceiling. When opening any stateful or transforming module, derive its local invariants directly from
+its data structures (coordinate/scale mapping, flow/capacity conservation, concurrency ordering,
+state progress, and sibling/symmetric parity). For loops, cursors, or chunked accumulators, mentally
+trace two minimal concrete inputs: (1) step 1 stops mid-unit and step 2 crosses the unit boundary, and
+(2) the final step lands exact on a unit boundary and finishes or aborts.
 Return one complete JSON object even when you submit updates and calls together. Avoid adding a
 second JSON object after the first.
 
