@@ -379,3 +379,92 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(report["model_usage"]["current_run"]["total_tokens"], 2000000)
         self.assertTrue(all(value is None for value in report["run_limits"].values()))
         self.assertTrue(checkpoint.is_file())
+
+    def test_scenario_injects_framework_accommodation_directive(self):
+        captured = []
+        complete = {"updates": {"coverage": [self.coverage(phase) for phase in LIFECYCLE_PHASES]},
+                    "finish": {"coverage_review": [{"phase": phase, "observation": "Fixture reviewed"}
+                                                   for phase in LIFECYCLE_PHASES]}}
+        class Capture:
+            calls = 0
+            def respond(self, messages):
+                captured.append(messages)
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps({"calls": [{"tool": "read_file", "args": {
+                        "path": "engine.py", "start": 1, "end": 4}}]})
+                return json.dumps(complete)
+        with open_repository(self.source, kind="directory") as repo:
+            report = analyze(repo, Capture(), scenario="TP4 + multistream_overlap_shared_expert", community=self.community)
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertIn("Framework-First Accommodation Principle", captured[0][0]["content"])
+        self.assertIn("Scenario Remediation Directive", captured[0][0]["content"])
+
+    def test_supported_issue_preserves_optional_repair(self):
+        edge = lambda obs: {"identity": "request.key", "observation": obs,
+                            "evidence": self.citation, "anchor": "submit(request.key)"}
+        supported = self.issue("I1", "ingress", "supported")
+        supported["decision"] = "Framework submits without guard; add config-time auto-adaptation"
+        supported["call_chain"] = {
+            "resource": "request.key",
+            "configuration": "default",
+            "edges": {
+                "activation": edge("default route active"),
+                "producer": edge("request created"),
+                "handoff": edge("passed to submit"),
+                "consumer": edge("submit consumes request"),
+                "guard": edge("guard does not block this path"),
+            },
+        }
+        supported["repair"] = {
+            "category": "framework_adaptation_defect",
+            "change": "Auto-enable enable_shared_expert_dp when TP > 1",
+            "rationale": "Eliminates cross-stream AllReduce deadlock",
+            "preserve": "Retains multistream overlap performance",
+        }
+        report, _ = self.run_agent(iter([
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"updates": {"issues": [supported],
+                         "coverage": [self.coverage(phase) for phase in LIFECYCLE_PHASES]},
+             "finish": {"coverage_review": [{"phase": phase, "observation": "Fixture reviewed"}
+                                            for phase in LIFECYCLE_PHASES]}},
+        ]), 4)
+        self.assertEqual(report["issue_summary"]["supported"], 1)
+        self.assertEqual(report["issues"][0]["repair"]["category"], "framework_adaptation_defect")
+        self.assertIn("enable_shared_expert_dp", report["issues"][0]["repair"]["change"])
+
+    def test_directory_source_kind_applies_to_nested_upstream_export(self):
+        import subprocess
+        from unittest.mock import patch
+        import main as rsi_main
+
+        parent_git = self.root / "parent_git"
+        parent_git.mkdir()
+        subprocess.run(["git", "init", str(parent_git)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(parent_git), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(parent_git), "config", "user.name", "Test"], check=True, capture_output=True)
+        (parent_git / "README.md").write_text("parent\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(parent_git), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(parent_git), "commit", "-m", "init"], check=True, capture_output=True)
+
+        nested_target = parent_git / "target_export"
+        nested_upstream = parent_git / "upstream_export"
+        nested_target.mkdir()
+        nested_upstream.mkdir()
+        (nested_target / "plugin.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        (nested_upstream / "engine.py").write_text("def serve():\n    return 2\n", encoding="utf-8")
+
+        seen = {}
+        def fake_run_analysis(args, repo, upstream):
+            seen["target_kind"] = repo.source_info["kind"]
+            seen["upstream_kind"] = upstream.source_info["kind"] if upstream else None
+            seen["upstream_files"] = list(upstream.files) if upstream else []
+            return 0
+
+        argv = ["main.py", str(nested_target), "--source-kind", "directory", "--upstream", str(nested_upstream)]
+        with patch.object(rsi_main.sys, "argv", argv), patch.object(rsi_main, "run_analysis", fake_run_analysis):
+            rc = rsi_main.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["target_kind"], "directory")
+        self.assertEqual(seen["upstream_kind"], "directory")
+        self.assertIn("engine.py", seen["upstream_files"])

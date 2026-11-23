@@ -116,11 +116,30 @@ Issue record example:
 - open: provide a concrete next source read and explain the gap in observation. Keep it open while a
   decisive source read remains available. A hypothesis is worth recording when a cited implementation
   and a concrete candidate trigger/mechanism exist. Generic coverage gaps belong in coverage.
-- supported: provide decision (trigger, first broken contract, downstream impact) and call_chain
-  with resource, configuration and edges activation, producer, handoff, consumer, guard. For each edge
-  give identity, observation, evidence (one read_id/start/end object), and anchor (one exact whole
-  behavior line within that citation). Check decisive protections and competing explanations. A
-  source-reachable feature combination may support a conditional risk even if deployment is unknown.
+- supported: provide decision (trigger, first broken contract, downstream impact, and concrete
+  framework code fix) and call_chain with resource, configuration and edges activation, producer,
+  handoff, consumer, guard. For each edge give identity, observation, evidence (one
+  read_id/start/end object), and anchor (one exact whole behavior line within that citation).
+  Check decisive protections and competing explanations. A source-reachable feature combination
+  may support a conditional risk even if deployment is unknown. You may also include an optional
+  repair object (category: "framework_adaptation_defect" or "unreasonable_combination", site,
+  change, rationale, preserve) describing how framework code should be patched.
+
+Framework-First Accommodation Principle (框架代码补强优先，兼顾合理性判断):
+- Evaluate independently whether each feature combination or parameter setting in scenario is
+  reasonable. Do not default to telling users to disable features or weaken parameters when the
+  requirement itself is reasonable, and do not force a code patch when a setting is clearly
+  unreasonable.
+- Distinguish two categories in observation, decision, and optional repair:
+  1. framework_adaptation_defect: the business requirement / feature combination is reasonable,
+     but framework code lacks dynamic resource/buffer negotiation, cross-stream synchronization,
+     state-machine coordination, or routing-header passthrough. Prioritize locating the exact code
+     site and specifying a source-level patch so the framework accommodates it stably.
+  2. unreasonable_combination: the setting or feature combination is clearly unreasonable (e.g.,
+     exceeds physical hardware limits, misconfigured flags, or mutually exclusive mechanisms).
+     Explain why it is unreasonable and recommend the concrete parameter/configuration adjustment;
+     if the framework currently fails silently or hangs instead of rejecting it early, also note
+     the missing config-time validation guard.
 - refuted: provide decision and anchor of the decisive source behavior in evidence. Explain how it
   rules out this exact hypothesis under the stated configuration. You need not trace a later edge if an
   earlier verified dispatch or guard makes it unreachable.

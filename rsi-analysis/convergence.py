@@ -182,6 +182,16 @@ def checked_record(sources, raw, *, issue):
             row["call_chain"] = call_chain(sources, raw.get("call_chain"), require_closed=True)
             for name, edge in row["call_chain"]["edges"].items():
                 edge["evidence"]["read_id"] = raw["call_chain"]["edges"][name]["evidence"]["read_id"]
+            repair = raw.get("repair")
+            if isinstance(repair, dict) and repair:
+                cleaned_repair = {
+                    key: value for key, value in repair.items()
+                    if key in ("category", "site", "anchor", "change", "rationale", "preserve") and value not in (None, "")
+                }
+                if cleaned_repair:
+                    row["repair"] = cleaned_repair
+            elif isinstance(repair, str) and repair.strip():
+                row["repair"] = repair.strip()
         else:
             # A single decisive guard or selection predicate can refute the hypothesis.
             quote = text_field(raw.get("anchor"), "refutation anchor")

@@ -381,7 +381,21 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                                  "public_queries": community.public_queries},
         }
         extra_tools["get_evidence"] = lambda read_id, start, end: evidence_excerpt(sources, read_id, start, end)
-        report = investigate(sources, model, Path(__file__).with_name("converge.md").read_text(encoding="utf-8"),
+        converge_prompt = Path(__file__).with_name("converge.md").read_text(encoding="utf-8")
+        if scenario:
+            converge_prompt += (
+                "\n\n## Scenario Remediation Directive\n"
+                "Apply the Framework-First Accommodation Principle while independently judging whether each "
+                "requirement or parameter in the supplied scenario is reasonable:\n"
+                "1. When a feature combination or setting is reasonable, prioritize identifying framework "
+                "code defects (missing dynamic resource negotiation, stream synchronization barriers, "
+                "state-machine hooks, or routing-header passthrough) and proposing concrete source-level "
+                "fixes instead of simply telling the user to disable features.\n"
+                "2. When a setting or combination is clearly unreasonable (e.g., exceeds physical limits, "
+                "misconfigured, or mutually exclusive), explain why and recommend concrete parameter "
+                "adjustments, plus any missing config-time validation guard if the framework fails silently.\n"
+            )
+        report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
                              max_seconds=max_seconds, checkpoint=checkpoint, resume=resume)
         report["community_lookup"] = {"enabled": community.enabled, "requests": community.requests,
@@ -729,7 +743,15 @@ def main():
         with ExitStack() as stack:
             pair = discover_vllm_sources(args.repository) if not args.upstream else None
             target_path, upstream_path = pair or (args.repository, args.upstream)
-            target_kind, upstream_kind = args.source_kind, "auto"
+            target_kind = args.source_kind
+            upstream_kind = (
+                "directory"
+                if upstream_path
+                and args.source_kind == "directory"
+                and not args.upstream_ref
+                and not (Path(upstream_path) / ".git").exists()
+                else "auto"
+            )
             if pair:
                 if not (target_path / ".git").exists():
                     target_kind = "directory"
