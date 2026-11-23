@@ -148,3 +148,28 @@ python3 rsi-analysis/offline_review.py /path/to/results \
 回放验证哪些既有记录可被正确接纳、哪些引用仍有错误，以及从最终 checkpoint 重建的关键源码是否进入上下文；它不会模拟模型看到新上下文后会如何回答，也不能代替新盲测的覆盖或准确率结论。
 
 上下文裁剪已移除，模型服务自身的窗口上限仍由服务执行；超出后保留明确服务错误和 checkpoint，不静默截短证据。累计用量不会触发停止；模型调用次数和总时长默认也不限制。停滞检测、操作员中断和真实服务错误会单独报告，不冒充分析收敛。
+
+## 与 rsi-mock 联合闭环（模式 A：先输出，再统一验证）
+
+`mock_bridge.py` 提供 `rsi-analysis` 与 `rsi-mock/mock-hardening/e2e` 之间的批处理双向桥接：
+
+1. **正向导出与能力分流（`report.json → e2e/`）**：自动将静态发现分流到 `mock-e2e`（控制面/KV/Offload/路由）、`l4-and-real-npu`（配置守卫/显存预算 + 真机复核）或 `real-npu`（硬件流死锁），生成符合 `e2e/lint.py` 门禁的 `CASE.md`、`run.sh`、`source_finding.json` 与 `manifest.tsv` 条目（`verdict=NOT_RUN`）：
+
+```sh
+python3 rsi-analysis/mock_bridge.py export \
+  --report reports/analysis.json \
+  --e2e-root rsi-mock/mock-hardening \
+  --target dsv4_flash_ascend
+
+python3 rsi-mock/mock-hardening/e2e/lint.py \
+  --manifest rsi-mock/mock-hardening/e2e/manifest.tsv \
+  --root rsi-mock/mock-hardening
+```
+
+2. **反向裁决回流（`manifest.tsv → --scenario`）**：将 `rsi-mock` 实测已定案的 `CONFIRMED` / `UNREACHABLE` / `REFUTED` 记录导出为先验约束，喂给下一轮 `rsi-analysis`，避免在已证伪或不可达路径上重复消耗 Token：
+
+```sh
+python3 rsi-analysis/mock_bridge.py feedback \
+  --manifest rsi-mock/mock-hardening/e2e/manifest.tsv \
+  --target 166_v7.2 --format scenario > prior_verdicts.txt
+```
