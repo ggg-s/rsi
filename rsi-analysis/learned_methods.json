@@ -61,5 +61,92 @@
       }
     ],
     "validation": "mock_verified"
+  },
+  {
+    "method_id": "symmetry_and_sibling_parity",
+    "id": "sibling_cleanup_null_guard_parity",
+    "phases": [
+      "response_cleanup",
+      "kv_transfer"
+    ],
+    "when": "同一调度器同时维护单分组与多分组（或异构分组）两套请求收尾/延迟释放接口时。",
+    "countercheck": "核对多分组收尾路径在追踪对象缺失或未产生异步发送任务时是否直接返回立即释放并清理延迟集合。",
+    "example": "单组收尾对空追踪对象直接返回立即释放，多组兄弟接口却误写成非空且零保存才返回，导致提前取消的请求资源永久滞留。",
+    "steps": [
+      "并排核对单分组与多分组收尾路径对缺失追踪对象（tracker 为空）的早退条件是否一致。",
+      "检查是否将空值早退误写为非空才判断（is not None and 代替 is None or），导致无后台发送任务的请求被标为延迟释放而永久泄漏资源。"
+    ],
+    "sources": [
+      {
+        "case_id": "latest-v3-blind-i5-response-cleanup"
+      }
+    ],
+    "validation": "mock_verified"
+  },
+  {
+    "method_id": "state_transitions",
+    "id": "preemption_recovery_uses_full_sequence_not_prompt",
+    "phases": [
+      "scheduling",
+      "kv_transfer",
+      "decode"
+    ],
+    "when": "已进入生成阶段的请求被抢占后重新调度并重建追踪记录或缓存元数据时。",
+    "countercheck": "核对恢复逻辑是否直接读取包含历史输出的完整序列，或下游消费者完全不依赖该序列字段。",
+    "example": "生成阶段被抢占的请求恢复时仅截取初始输入前缀，导致追踪记录长度字段大于实际序列长度并丢失已生成部分。",
+    "steps": [
+      "核对抢占恢复路径重建序列快照时读取的是初始输入切片还是包含已生成部分的完整序列。",
+      "检查累计计算长度超过初始输入长度时，切片结果长度是否与记录的目标长度一致。"
+    ],
+    "sources": [
+      {
+        "case_id": "latest-v3-blind-i3-kv-transfer"
+      }
+    ],
+    "validation": "mock_verified"
+  },
+  {
+    "method_id": "cursor_and_flow_conservation",
+    "id": "padding_dummy_entry_guards_remaining_slack",
+    "phases": [
+      "prefill",
+      "decode"
+    ],
+    "when": "混合批次为满足静态图或固定长度约束，在前缀和偏移数组末尾追加哑条目补齐总长度时。",
+    "countercheck": "核对追加分支前存在严格小于判断，且所有下游长度数组均按递增后的计数安全分配。",
+    "example": "混合批次总长度已与补齐目标相等时仍无条件追加一个哑请求，导致零长度条目并使请求计数超出最大批次容量。",
+    "steps": [
+      "检查追加哑条目并递增批次计数前，是否先判断当前末尾偏移严格小于补齐后总长度。",
+      "核对实际请求数恰等于最大批次容量且总长度已齐平时，无条件追加是否产生零长度哑条目并越过容量上限。"
+    ],
+    "sources": [
+      {
+        "case_id": "latest-v3-blind-i4-decode"
+      }
+    ],
+    "validation": "mock_verified"
+  },
+  {
+    "method_id": "participant_consistency",
+    "id": "version_branch_signature_matches_upstream_caller",
+    "phases": [
+      "scheduling"
+    ],
+    "when": "插件覆写上游基类方法并按上游版本号分支转发不同数量的位置参数时。",
+    "countercheck": "核对默认分支是否优先按实际收到的可选参数是否为空来决定转发签名，而非仅依赖固定版本号字符串。",
+    "example": "插件仅对某一固定版本号走五参数转发，默认分支硬断言第六个参数非空，导致上游版本变更后五参数调用直接触发断言崩溃。",
+    "steps": [
+      "核对插件在非特定版本分支中是否硬断言额外的可选位置参数非空。",
+      "对照上游真实调用方传入的参数个数，检查版本判断为假时是否立即触发断言失败或参数个数错误。"
+    ],
+    "sources": [
+      {
+        "case_id": "latest-v3-blind-i2-scheduling"
+      },
+      {
+        "case_id": "latest-v3-blind-i6-scheduling"
+      }
+    ],
+    "validation": "mock_verified"
   }
 ]
