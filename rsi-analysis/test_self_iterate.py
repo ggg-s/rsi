@@ -110,6 +110,48 @@ class SelfIterateTests(unittest.TestCase):
         self.assertTrue(current_store.is_file())
         self.assertEqual(len(read_history(log_path)), 2)
 
+    def test_gate_blocks_promotion_when_mock_gate_json_fails(self):
+        current_store = self.root / "live_learned.json"
+        candidate_store = self.root / "cand_learned.json"
+        log_path = self.root / "iter_log.jsonl"
+        candidate_store.write_text("[]\n", encoding="utf-8")
+
+        bad_mock_gate = self.root / "gate_bad.json"
+        bad_mock_gate.write_text(json.dumps({
+            "protocol": "v8.4",
+            "phases": {"coverage": {"unexplained": 1}},
+            "risks": {"rows": [], "unanswered": ["R-F2"]},
+        }), encoding="utf-8")
+
+        rejected = evaluate_gate(
+            self.methods_base, current_store, candidate_store,
+            mock_gate_path=bad_mock_gate,
+            run_tests=False, promote=True, log_path=log_path,
+        )
+        self.assertFalse(rejected["passed"])
+        self.assertEqual(rejected["decision"], "rejected")
+        self.assertFalse(rejected["mock_gate"]["passed"])
+        self.assertFalse(current_store.exists())
+
+        good_mock_gate = self.root / "gate_good.json"
+        good_mock_gate.write_text(json.dumps({
+            "protocol": "v8.5",
+            "phases": {"coverage": {"unexplained": 0}},
+            "risks": {"rows": [{"risk_id": "R-F2", "verdict": "CONFIRMED"}], "unanswered": []},
+            "findings": ["CONSERVATION page_count: observed 1 != expected 2"],
+        }), encoding="utf-8")
+
+        promoted = evaluate_gate(
+            self.methods_base, current_store, candidate_store,
+            mock_gate_path=good_mock_gate,
+            mock_hardening_root=self.root / "no_mock_dir",
+            run_tests=False, promote=True, log_path=log_path,
+        )
+        self.assertTrue(promoted["passed"])
+        self.assertEqual(promoted["decision"], "promoted")
+        self.assertTrue(promoted["mock_gate"]["passed"])
+        self.assertTrue(current_store.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mock_bridge import build_feedback, export_report, format_feedback_scenario, triage_issue
+from mock_bridge import (
+    build_feedback,
+    export_report,
+    format_feedback_scenario,
+    main as bridge_main,
+    triage_issue,
+    validate_mock_gate,
+)
 
 
 class MockBridgeTests(unittest.TestCase):
@@ -160,6 +167,65 @@ class MockBridgeTests(unittest.TestCase):
         bad_class = {**good_refinement, "id": "class_specific_rule", "when": "当调用 NPUDmaCopyBackend 时"}
         with self.assertRaisesRegex(ValueError, "general structure"):
             lib.record_local("event_ordering", bad_class, ["case-001"])
+
+    def test_validate_mock_gate_blocks_weak_or_stale_gate_and_accepts_clean_v85(self):
+        # 1. Pre-v8.5 or unanswered risks must fail (both real rsi-mock miner and builtin)
+        bad_gate = self.root / "bad_gate.json"
+        bad_gate.write_text(json.dumps({
+            "protocol": "v8.4",
+            "_finalized": False,
+            "phases": {"coverage": {"unexplained": 2}},
+            "risks": {"rows": [], "unanswered": ["R-F1"]},
+        }), encoding="utf-8")
+        res_bad = validate_mock_gate(bad_gate)
+        self.assertFalse(res_bad["passed"])
+        self.assertGreater(len(res_bad["reasons"]), 0)
+
+        # 2. Feedback surfaces GATE_FAILED warning banner when gate fails
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text(
+            "case_id\ttarget\tfinding\tlevel\tentry\ttrigger_conditions\texpected_symptom\tcontrol\tobserve\tverdict\tfingerprint\trerun\tlast_run\tnotes\n"
+            "c1\tt1\tR1\tL2\thttp:/v1/completions\tcondA\tsymA\tctrlA\tlog\tCONFIRMED\tfp\tbash run.sh\t2026-11-24\tconfirmed\n",
+            encoding="utf-8",
+        )
+        fb = build_feedback(manifest, target="t1", gate_path=bad_gate)
+        self.assertEqual(fb["gate_status"], "GATE_FAILED")
+        self.assertIn("GATE_FAILED", format_feedback_scenario(fb))
+
+        # 3. `mock_bridge.py learn --gate-json` refuses to save when gate fails
+        ref_file = self.root / "ref.json"
+        ref_file.write_text(json.dumps({
+            "id": "generic_queue_drain_rule",
+            "phases": ["kv_transfer"],
+            "when": "异步任务写入后台队列后等待事件列表同步时。",
+            "steps": ["检查清理路径是否先排空后台队列。"],
+            "countercheck": "确认同步前已投递队列屏障。",
+            "example": "事件列表清空后迟到任务重新追加旧事件。",
+        }), encoding="utf-8")
+        store = self.root / "learned.json"
+        rc = bridge_main([
+            "learn",
+            "--method-id", "event_ordering",
+            "--refinement-json", str(ref_file),
+            "--case-id", "c1",
+            "--gate-json", str(bad_gate),
+            "--methods-store", str(store),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertFalse(store.exists())
+
+        # 4. Clean v8.5 gate with non-empty target findings passes builtin validator
+        good_gate = self.root / "good_gate.json"
+        good_gate.write_text(json.dumps({
+            "protocol": "v8.5",
+            "phases": {"coverage": {"unexplained": 0}},
+            "risks": {"rows": [{"risk_id": "R-F1", "verdict": "CONFIRMED"}], "unanswered": []},
+            "findings": ["SYNC_SURFACES flush: submitted_synced=False"],
+        }), encoding="utf-8")
+        res_good = validate_mock_gate(good_gate, mock_hardening_root=self.root / "no_mock_here")
+        self.assertTrue(res_good["passed"])
+        self.assertEqual(res_good["miner"], "builtin")
+        self.assertEqual(res_good["findings_count"], 1)
 
 
 if __name__ == "__main__":

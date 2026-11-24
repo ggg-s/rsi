@@ -344,7 +344,157 @@ def export_report(
     return exported
 
 
-def build_feedback(manifest_path: Path, *, target: str | None = None) -> dict:
+def _parse_protocol_version(value: object) -> tuple[int, ...]:
+    try:
+        parts = str(value or "").strip().lstrip("vV").split(".")
+        return tuple(int(p) for p in parts if p != "")
+    except (TypeError, ValueError):
+        return ()
+
+
+def _discover_mock_hardening_root(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit if (explicit / "hardening" / "audit" / "mine.py").is_file() else None
+    candidate = Path(__file__).resolve().parent.parent / "rsi-mock" / "mock-hardening"
+    if (candidate / "hardening" / "audit" / "mine.py").is_file():
+        return candidate
+    return None
+
+
+def validate_mock_gate(
+    gate_path: Path,
+    *,
+    mock_hardening_root: Path | None = None,
+    min_protocol: tuple[int, ...] = (8, 5),
+) -> dict:
+    """Validate an rsi-mock v8.5+ gate.json artifact before trusting its verdicts.
+
+    Uses rsi-mock's own `hardening.audit.mine.mine_file` when available, and falls
+    back to standalone structural checks otherwise. Note that `gate["findings"]`
+    are defects discovered in the target (expected on CONFIRMED bugs), whereas
+    miner `signals` indicate audit-gate weaknesses that invalidate the run.
+    """
+    reasons: list[str] = []
+    signals: list[dict] = []
+    protocol: str | None = None
+    findings_count = 0
+    miner_mode = "builtin"
+
+    if not gate_path.is_file():
+        return {
+            "gate_path": str(gate_path),
+            "passed": False,
+            "protocol": None,
+            "miner": miner_mode,
+            "signal_count": 0,
+            "signals": [],
+            "findings_count": 0,
+            "reasons": [f"Mock gate artifact not found: {gate_path}"],
+        }
+
+    try:
+        gate_data = json.loads(gate_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "gate_path": str(gate_path),
+            "passed": False,
+            "protocol": None,
+            "miner": miner_mode,
+            "signal_count": 0,
+            "signals": [],
+            "findings_count": 0,
+            "reasons": [f"Invalid gate.json ({gate_path}): {exc}"],
+        }
+
+    if not isinstance(gate_data, dict):
+        return {
+            "gate_path": str(gate_path),
+            "passed": False,
+            "protocol": None,
+            "miner": miner_mode,
+            "signal_count": 0,
+            "signals": [],
+            "findings_count": 0,
+            "reasons": [f"gate.json root must be a JSON object: {gate_path}"],
+        }
+
+    protocol = gate_data.get("protocol")
+    findings_count = len(gate_data.get("findings") or [])
+    if _parse_protocol_version(protocol) < min_protocol:
+        floor_str = ".".join(str(x) for x in min_protocol)
+        reasons.append(f"gate.json protocol {protocol!r} is below required v{floor_str}")
+
+    mh_root = _discover_mock_hardening_root(mock_hardening_root)
+    if mh_root is not None:
+        miner_mode = "rsi-mock"
+        root_str = str(mh_root)
+        added = root_str not in sys.path
+        if added:
+            sys.path.insert(0, root_str)
+        try:
+            from hardening.audit.mine import mine_file  # type: ignore[import-not-found]
+            mined = mine_file(str(gate_path))
+            signals = list(mined.get("signals") or [])
+        finally:
+            if added and root_str in sys.path:
+                sys.path.remove(root_str)
+    else:
+        if gate_data.get("_finalized") is False:
+            signals.append({
+                "id": "unclosed_gate",
+                "severity": "BLOCKER",
+                "where": "gate._finalized",
+                "detail": str(gate_data.get("_finalize_error") or "gate refused to close"),
+            })
+        cov = (gate_data.get("phases") or {}).get("coverage") or {}
+        if cov.get("unexplained"):
+            signals.append({
+                "id": "unexplained_cells",
+                "severity": "BLOCKER",
+                "where": "phases.coverage.unexplained",
+                "detail": f"{cov['unexplained']} unexplained cell(s)",
+            })
+        risks = gate_data.get("risks")
+        if not isinstance(risks, dict):
+            signals.append({
+                "id": "risk_axis_silent",
+                "severity": "BLOCKER",
+                "where": "risks",
+                "detail": "gate.json carries no risk ledger",
+            })
+        elif risks.get("unanswered"):
+            signals.append({
+                "id": "risk_unanswered",
+                "severity": "BLOCKER",
+                "where": "risks.unanswered",
+                "detail": f"{len(risks['unanswered'])} registered risk(s) unanswered",
+            })
+
+    for sig in signals:
+        reasons.append(
+            f"[{sig.get('severity', 'BLOCKER')}] {sig.get('id', 'signal')} "
+            f"at {sig.get('where', 'gate')}: {sig.get('detail', '')}"
+        )
+
+    return {
+        "gate_path": str(gate_path),
+        "passed": len(reasons) == 0,
+        "protocol": protocol,
+        "miner": miner_mode,
+        "signal_count": len(signals),
+        "signals": signals,
+        "findings_count": findings_count,
+        "reasons": reasons,
+    }
+
+
+def build_feedback(
+    manifest_path: Path,
+    *,
+    target: str | None = None,
+    gate_path: Path | None = None,
+    mock_hardening_root: Path | None = None,
+) -> dict:
     """Summarize verified mock verdicts from manifest.tsv for the next rsi-analysis run."""
     confirmed, unreachable, refuted, pending = [], [], [], []
     with manifest_path.open(newline="", encoding="utf-8") as fh:
@@ -369,7 +519,7 @@ def build_feedback(manifest_path: Path, *, target: str | None = None) -> dict:
                 refuted.append(summary)
             else:
                 pending.append({**summary, "verdict": verdict or "NOT_RUN"})
-    return {
+    result = {
         "manifest": str(manifest_path),
         "target_filter": target,
         "confirmed": confirmed,
@@ -377,11 +527,24 @@ def build_feedback(manifest_path: Path, *, target: str | None = None) -> dict:
         "refuted": refuted,
         "pending": pending,
     }
+    if gate_path is not None:
+        gate_check = validate_mock_gate(gate_path, mock_hardening_root=mock_hardening_root)
+        result["mock_gate"] = gate_check
+        result["gate_status"] = "GATE_PASSED" if gate_check["passed"] else "GATE_FAILED"
+    return result
 
 
 def format_feedback_scenario(feedback: dict) -> str:
     """Format verified verdicts as a concise Chinese scenario addendum for rsi-analysis --scenario."""
     lines = ["## 动态验证先验结论（来自 rsi-mock manifest.tsv）"]
+    mock_gate = feedback.get("mock_gate")
+    if isinstance(mock_gate, dict) and not mock_gate.get("passed", True):
+        lines.append(
+            f"\n> ⚠️ GATE_FAILED：本次动态验证的 `gate.json` 未通过 rsi-mock 审计门禁"
+            f"（signals={mock_gate.get('signal_count', 0)}），以下动态结论仅供参考，请先修复门禁告警后再作为定案依据。"
+        )
+        for reason in (mock_gate.get("reasons") or [])[:5]:
+            lines.append(f"> - {reason}")
     if feedback["unreachable"]:
         lines.append("\n### 已证伪为不可达（UNREACHABLE，无需在相同门控条件上重复深挖）")
         for item in feedback["unreachable"]:
@@ -414,12 +577,16 @@ def main(argv: list[str] | None = None) -> int:
     p_fb = sub.add_parser("feedback", help="Export verified verdicts from manifest.tsv as rsi-analysis prior context")
     p_fb.add_argument("--manifest", type=Path, required=True, help="Path to rsi-mock e2e/manifest.tsv")
     p_fb.add_argument("--target", help="Optional target filter")
+    p_fb.add_argument("--gate-json", type=Path, help="Optional rsi-mock v8.5+ gate.json to validate before trusting verdicts")
+    p_fb.add_argument("--mock-hardening-root", type=Path, help="Optional path to rsi-mock/mock-hardening for mine.py")
     p_fb.add_argument("--format", choices=("scenario", "json"), default="scenario", help="Output format")
 
     p_learn = sub.add_parser("learn", help="Persist a domain-agnostic refinement verified in mock into learned_methods.json")
     p_learn.add_argument("--method-id", required=True, help="Target method ID in methods.json")
     p_learn.add_argument("--refinement-json", type=Path, required=True, help="JSON file with id, phases, when, steps, countercheck, example")
     p_learn.add_argument("--case-id", action="append", required=True, help="Verified e2e case_id backing this refinement (repeatable)")
+    p_learn.add_argument("--gate-json", type=Path, help="Optional rsi-mock v8.5+ gate.json that must mine clean before saving")
+    p_learn.add_argument("--mock-hardening-root", type=Path, help="Optional path to rsi-mock/mock-hardening for mine.py")
     p_learn.add_argument("--methods-base", type=Path, default=Path(__file__).with_name("methods.json"))
     p_learn.add_argument("--methods-store", type=Path, default=Path(__file__).with_name("learned_methods.json"))
 
@@ -437,6 +604,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "learn":
+        if args.gate_json is not None:
+            gate_check = validate_mock_gate(args.gate_json, mock_hardening_root=args.mock_hardening_root)
+            if not gate_check["passed"]:
+                print(json.dumps({"saved": False, "gate_status": "GATE_FAILED", "mock_gate": gate_check},
+                                 ensure_ascii=False, indent=2))
+                return 1
         from method_library import MethodLibrary
 
         refinement = json.loads(args.refinement_json.read_text(encoding="utf-8"))
@@ -445,7 +618,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
-    fb = build_feedback(args.manifest, target=args.target)
+    fb = build_feedback(
+        args.manifest,
+        target=args.target,
+        gate_path=args.gate_json,
+        mock_hardening_root=args.mock_hardening_root,
+    )
     if args.format == "json":
         print(json.dumps(fb, ensure_ascii=False, indent=2))
     else:

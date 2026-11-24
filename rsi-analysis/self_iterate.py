@@ -27,6 +27,7 @@ from tempfile import NamedTemporaryFile
 
 from convergence import _unwrap_json_envelope
 from method_library import MethodLibrary
+from mock_bridge import validate_mock_gate
 
 HERE = Path(__file__).resolve().parent
 
@@ -230,12 +231,21 @@ def evaluate_gate(
     *,
     baseline_score: dict | None = None,
     candidate_score: dict | None = None,
+    mock_gate_path: Path | None = None,
+    mock_hardening_root: Path | None = None,
     run_tests: bool = True,
     promote: bool = False,
     log_path: Path | None = None,
 ) -> dict:
-    """Validate candidate store via integrity, unit tests, and non-regression rules."""
+    """Validate candidate store via integrity, mock gate.json, unit tests, and non-regression rules."""
     reasons: list[str] = []
+
+    # 0. External rsi-mock v8.5+ gate.json check (if supplied)
+    mock_gate_res: dict | None = None
+    if mock_gate_path is not None:
+        mock_gate_res = validate_mock_gate(mock_gate_path, mock_hardening_root=mock_hardening_root)
+        if not mock_gate_res["passed"]:
+            reasons.extend(f"Mock gate.json failed: {r}" for r in mock_gate_res["reasons"])
 
     # 1. Integrity check: candidate_store must load cleanly through MethodLibrary
     if not candidate_store.is_file():
@@ -297,6 +307,17 @@ def evaluate_gate(
         "added_refinements": added_ids,
         "total_refinements": len(cand_entries),
         "reasons": reasons,
+        "mock_gate": (
+            {
+                "gate_path": mock_gate_res["gate_path"],
+                "passed": mock_gate_res["passed"],
+                "protocol": mock_gate_res["protocol"],
+                "miner": mock_gate_res["miner"],
+                "signal_count": mock_gate_res["signal_count"],
+            }
+            if mock_gate_res is not None
+            else None
+        ),
         "baseline_score": baseline_score,
         "candidate_score": candidate_score,
     }
@@ -345,6 +366,8 @@ def main(argv: list[str] | None = None) -> int:
     p_gate.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
     p_gate.add_argument("--baseline-score", type=Path, help="Optional baseline score JSON")
     p_gate.add_argument("--candidate-score", type=Path, help="Optional candidate score JSON")
+    p_gate.add_argument("--mock-gate", type=Path, help="Optional rsi-mock v8.5+ gate.json that must mine clean")
+    p_gate.add_argument("--mock-hardening-root", type=Path, help="Optional path to rsi-mock/mock-hardening")
     p_gate.add_argument("--skip-tests", action="store_true", help="Skip unittest discovery")
     p_gate.add_argument("--promote", action="store_true", help="Atomically promote candidate to --methods-store on pass")
     p_gate.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
@@ -356,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--report", type=Path, required=True)
     p_auto.add_argument("--manifest", type=Path, required=True)
     p_auto.add_argument("--target", help="Optional target filter in manifest.tsv")
+    p_auto.add_argument("--mock-gate", type=Path, help="Optional rsi-mock v8.5+ gate.json that must mine clean before promotion")
+    p_auto.add_argument("--mock-hardening-root", type=Path, help="Optional path to rsi-mock/mock-hardening")
     p_auto.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     p_auto.add_argument("--model", help="Model name for distillation")
     p_auto.add_argument("--methods-base", type=Path, default=HERE / "methods.json")
@@ -396,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
             args.candidate_store,
             baseline_score=base_sc,
             candidate_score=cand_sc,
+            mock_gate_path=args.mock_gate,
+            mock_hardening_root=args.mock_hardening_root,
             run_tests=not args.skip_tests,
             promote=args.promote,
             log_path=args.log,
@@ -404,6 +431,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["passed"] else 1
 
     if args.command == "auto":
+        if args.mock_gate is not None:
+            mg = validate_mock_gate(args.mock_gate, mock_hardening_root=args.mock_hardening_root)
+            if not mg["passed"]:
+                print(json.dumps({"skipped": True, "reason": "mock_gate_failed", "mock_gate": mg},
+                                 ensure_ascii=False, indent=2))
+                return 1
         sc = score_run(args.report, args.manifest, target=args.target)
         if sc["confirmed_total"] == 0:
             print(json.dumps({"skipped": True, "reason": "no_confirmed_verdicts_in_manifest", "score": sc}, ensure_ascii=False, indent=2))
@@ -421,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
             gate_res = evaluate_gate(
                 args.methods_base, args.methods_store, cand_path,
                 baseline_score=sc, candidate_score=sc,
+                mock_gate_path=args.mock_gate,
+                mock_hardening_root=args.mock_hardening_root,
                 run_tests=not args.skip_tests, promote=True, log_path=args.log,
             )
             print(json.dumps({"score": sc, "evolve": evo, "gate": gate_res}, ensure_ascii=False, indent=2))
