@@ -1,0 +1,65 @@
+[
+  {
+    "method_id": "event_ordering",
+    "id": "drain_worker_queue_before_event_sync",
+    "phases": [
+      "kv_transfer",
+      "response_cleanup"
+    ],
+    "when": "异步任务先写入后台工作队列，再由独立工作线程提交执行并把完成事件追加到共享列表时。",
+    "countercheck": "检查同步事件列表前是否已通过队列栅栏或线程汇合排空全部在途排队任务。",
+    "example": "清理函数同步并清空事件列表后直接返回，仍在队列中的后台任务随后执行并将旧完成事件重新写入列表。",
+    "steps": [
+      "核对抢占、取消或清理路径是否仅遍历同步事件列表而未先向后台队列投递同步屏障。",
+      "检查事件列表被清空后，后台线程消费剩余排队任务时是否会把旧事件反向追加回已清空列表。"
+    ],
+    "sources": [
+      {
+        "case_id": "dsv4-neon-joint-i5-response-cleanup"
+      }
+    ],
+    "validation": "mock_verified"
+  },
+  {
+    "method_id": "coordinate_and_scale_mapping",
+    "id": "dedup_shared_buffer_by_slice_region",
+    "phases": [
+      "kv_transfer",
+      "prefill",
+      "decode"
+    ],
+    "when": "多个逻辑层或子张量从同一底层连续缓冲区按不同偏移切分，且传输注册逻辑对缓冲区去重时。",
+    "countercheck": "核对去重键是否包含基址、偏移与长度三元组，且视图构建校验各分组实际维度。",
+    "example": "同一底层缓冲区切出的两个子张量因基址相同被误判重复，导致第二个子张量静默跳过注册与搬运。",
+    "steps": [
+      "检查去重键是否仅使用底层存储基址指针而忽略了偏移量与字节长度。",
+      "检查多组异构缓冲区注册时是否假设所有分组共享单一块数量而未按组校验。"
+    ],
+    "sources": [
+      {
+        "case_id": "dsv4-neon-joint-i2-kv-transfer"
+      }
+    ],
+    "validation": "mock_verified"
+  },
+  {
+    "method_id": "symmetry_and_sibling_parity",
+    "id": "sibling_endpoint_header_forwarding_parity",
+    "phases": [
+      "ingress"
+    ],
+    "when": "服务暴露多个同级协议入口且外部路由器通过自定义请求头指定目标分片或亲和节点时。",
+    "countercheck": "核对统一前置中间件或底层默认分发器是否已在所有入口之外完成同一请求头解析。",
+    "example": "一个同级接口正确提取并透传了路由请求头，另一个接口漏调提取方法导致缓存亲和路由静默退化。",
+    "steps": [
+      "并排核对各同级入口是否均调用基类的请求头提取辅助方法。",
+      "追踪提取出的目标分片参数是否透传至底层引擎生成接口，而非静默回退为空值。"
+    ],
+    "sources": [
+      {
+        "case_id": "dsv4-neon-joint-i3-ingress"
+      }
+    ],
+    "validation": "mock_verified"
+  }
+]

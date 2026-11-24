@@ -179,6 +179,13 @@ why the prior decision is insufficient under the same original scope. Copying an
 not a reopening justification.
 
 Keep investigating while there is an actionable issue, unexamined phase or relevant reachable handoff.
+Self-convergence & runtime handoff: do NOT spin on already-read files when static code has reached
+its evidence ceiling. If an open issue's remaining discriminating edge genuinely depends on runtime
+execution (such as dynamic tensor shapes, live memory/buffer layout, or multi-thread interleaving),
+close it as blocked with kind="runtime_evidence" and a concrete next_action specifying the dynamic
+or mock verification to run. Likewise, once a phase's meaningful normal, handoff, and error
+boundaries in the supplied snapshots have been cited, mark that phase checked rather than keeping it
+open for minor unread helpers.
 For completion, recheck coverage for any missed meaningful exceptional branch, handoff or concrete
 lead. If you find a lead, add it and investigate it. When all phases have been accounted for and all
 registered issues are supported, refuted or concretely blocked, submit:

@@ -811,8 +811,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         stagnant_rounds = 0 if state_changed else stagnant_rounds + 1
         if repeated_rounds >= 2:
             feedback["progress_hint"] = "Reconcile the known evidence for this item or inspect a genuinely new edge. Read aliases and repeated empty searches are not progress; do not invent an external blocker."
-        elif max_stagnant_rounds is not None and stagnant_rounds >= max(4, max_stagnant_rounds // 2):
-            feedback["progress_hint"] = "Many consecutive rounds elapsed without any issue/coverage state transition or new cited evidence. Settle open hypotheses from gathered evidence, check completed phases, or leave runtime-dependent questions open for dynamic verification."
+        elif stagnant_rounds >= 8 and (max_stagnant_rounds is None or stagnant_rounds >= max(4, max_stagnant_rounds // 2)):
+            feedback["convergence_self_check"] = (
+                f"{stagnant_rounds} consecutive calls elapsed without a new issue, status transition, or new cited evidence. "
+                "Decide yourself whether there is still a genuinely unread critical path to inspect; if static evidence has "
+                "reached its ceiling for an open issue, mark it blocked(kind='runtime_evidence') with a concrete dynamic "
+                "verification next_action, mark accounted phases checked, and submit finish."
+            )
         if not (feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors")):
             history.append([{"role": "assistant", "content": reply},
                             {"role": "user", "content": json.dumps(feedback, ensure_ascii=True)}])

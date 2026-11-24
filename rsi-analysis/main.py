@@ -722,8 +722,10 @@ def main():
     parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; CLI default: 180)")
     parser.add_argument("--max-turns", type=int, help="Optional interruption limit on model calls; does not determine completion")
     parser.add_argument("--max-seconds", type=int, default=0, help="Optional total runtime limit between calls (default: 0, disabled)")
-    parser.add_argument("--max-stagnant-rounds", type=int, default=28,
-                        help="Stop after N consecutive calls without issue/coverage state or evidence progress (0 disables; default: 28)")
+    parser.add_argument("--max-stagnant-rounds", type=int, default=0,
+                        help="Optional safety cutoff after N consecutive calls without state/evidence progress (default: 0, disabled; model self-converges)")
+    parser.add_argument("--auto-evolve-manifest", type=Path,
+                        help="Optional rsi-mock manifest.tsv; after outputting the report, spawn background self_iterate.py auto to distill verified experience")
     parser.add_argument("--checkpoint", type=Path, help="Save the investigation state and source read ranges to this file")
     parser.add_argument("--resume", action="store_true", help="Resume the supplied checkpoint with the same source and scope")
     args = parser.parse_args()
@@ -803,6 +805,23 @@ def run_analysis(args, repo, upstream):
         report["model_configuration"]["base_url"] = model.base_url
     output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     sys.stdout.buffer.write(output.encode("utf-8", errors="backslashreplace"))
+    sys.stdout.buffer.flush()
+    if getattr(args, "auto_evolve_manifest", None) and args.auto_evolve_manifest.is_file():
+        report_tmp = args.methods_store.with_name(f".last_report_{os.getpid()}.json")
+        report_tmp.parent.mkdir(parents=True, exist_ok=True)
+        report_tmp.write_text(output, encoding="utf-8")
+        cmd = [
+            sys.executable, str(Path(__file__).with_name("self_iterate.py")), "auto",
+            "--report", str(report_tmp),
+            "--manifest", str(args.auto_evolve_manifest),
+            "--provider", args.provider,
+            "--methods-store", str(args.methods_store),
+        ]
+        if model.model:
+            cmd.extend(["--model", model.model])
+        log_file = args.methods_store.with_name("iteration_auto.log")
+        with log_file.open("ab") as sink:
+            subprocess.Popen(cmd, stdout=sink, stderr=sink, start_new_session=True)
     return 0
 
 

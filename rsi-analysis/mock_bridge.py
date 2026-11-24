@@ -268,7 +268,11 @@ def export_report(
     """Export rsi-analysis findings into rsi-mock e2e case scaffolds and manifest.tsv."""
     report = json.loads(report_path.read_text(encoding="utf-8"))
     allowed_statuses = {"supported", "open"} if include_open else {"supported"}
-    issues = [i for i in (report.get("issues") or []) if i.get("status") in allowed_statuses]
+    issues = [
+        i for i in (report.get("issues") or [])
+        if i.get("status") in allowed_statuses
+        or (i.get("status") == "blocked" and (i.get("blocker") or {}).get("kind") == "runtime_evidence")
+    ]
 
     fp = fingerprint or _default_fingerprint(report)
     run_date = today or dt.date.today().isoformat()

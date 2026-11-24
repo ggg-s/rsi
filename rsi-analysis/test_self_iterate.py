@@ -1,0 +1,115 @@
+"""Unit tests for the outer-loop RSI self-iteration driver (self_iterate.py)."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from self_iterate import evaluate_gate, evolve_candidate, read_history, score_run
+
+
+class SelfIterateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.methods_base = Path(__file__).with_name("methods.json")
+
+    def test_score_computes_hits_misses_false_positives_and_cache_rate(self):
+        report = self.root / "report.json"
+        report.write_text(json.dumps({
+            "investigation_status": "converged",
+            "model_rounds": 40,
+            "model_usage": {"current_run": {"prompt_tokens": 10000, "prompt_cache_hit_tokens": 7500}},
+            "analysis_stats": {"controller_errors": 1},
+            "issue_summary": {"discovered": 3, "supported": 2, "open": 0, "refuted": 0, "blocked": 1},
+            "issues": [
+                {"id": "I1", "status": "supported"},
+                {"id": "I2", "status": "blocked", "blocker": {"kind": "runtime_evidence"}},
+                {"id": "I3", "status": "supported"},
+            ],
+        }), encoding="utf-8")
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text(
+            "case_id\ttarget\tfinding\tlevel\tentry\ttrigger_conditions\texpected_symptom\tcontrol\tobserve\tverdict\tfingerprint\trerun\tlast_run\tnotes\n"
+            "c1\tt1\tI1\tL2\thttp:/v1\tc\ts\tctrl\tlog\tCONFIRMED\tfp\tcmd\t2026-11-24\tn\n"
+            "c2\tt1\tI2\tL2\thttp:/v1\tc\ts\tctrl\tlog\tCONFIRMED\tfp\tcmd\t2026-11-24\tn\n"
+            "c3\tt1\tI9\tL2\thttp:/v1\tc\ts\tctrl\tlog\tCONFIRMED\tfp\tcmd\t2026-11-24\tn\n"
+            "c4\tt1\tI3\tL4\tanalysis:a.py\tc\ts\tctrl\tlog\tREFUTED\tfp\tcmd\t2026-11-24\tn\n",
+            encoding="utf-8",
+        )
+        sc = score_run(report, manifest, target="t1")
+        self.assertEqual(sc["confirmed_total"], 3)
+        self.assertEqual(sc["confirmed_hits"], 2)
+        self.assertEqual(sc["missed_confirmed"], ["I9"])
+        self.assertEqual(sc["false_positives"], 1)
+        self.assertEqual(sc["false_positive_ids"], ["I3"])
+        self.assertEqual(sc["cache_hit_rate"], 0.75)
+
+    def test_evolve_and_gate_promote_general_refinement_and_block_regression(self):
+        current_store = self.root / "learned_methods.json"
+        candidate_store = self.root / "candidate_learned_methods.json"
+        log_path = self.root / "iteration_log.jsonl"
+
+        proposals = [
+            {
+                "method_id": "event_ordering",
+                "case_ids": ["dsv4-neon-joint-i5-response-cleanup"],
+                "refinement": {
+                    "id": "drain_worker_queue_before_event_sync",
+                    "phases": ["kv_transfer", "response_cleanup"],
+                    "when": "异步拷贝先进入后台工作队列，再由工作线程把完成事件追加到共享列表时。",
+                    "steps": [
+                        "检查抢占或清理路径是否只同步事件列表而未先向工作队列投递屏障。",
+                        "验证清空事件列表后后台线程是否仍会追加迟到完成事件。",
+                    ],
+                    "countercheck": "核对同步前是否已通过队列屏障或线程汇合排空全部在途任务。",
+                    "example": "清理函数清空事件表后直接返回，排队任务随后完成并把旧事件重新写入列表。",
+                },
+            },
+            {
+                "method_id": "event_ordering",
+                "case_ids": ["bad-overfit"],
+                "refinement": {
+                    "id": "overfit_rule",
+                    "phases": ["kv_transfer"],
+                    "when": "当使用 DeepSeek 模型时",
+                    "steps": ["检查特定模型"],
+                    "countercheck": "无",
+                    "example": "特例",
+                },
+            },
+        ]
+
+        evo = evolve_candidate(proposals, self.methods_base, current_store, candidate_store)
+        self.assertEqual(len(evo["accepted"]), 1)
+        self.assertEqual(len(evo["rejected"]), 1)
+        self.assertFalse(current_store.exists())  # Live store untouched before gate
+
+        # Gate rejects if candidate introduces a false positive
+        bad_gate = evaluate_gate(
+            self.methods_base, current_store, candidate_store,
+            baseline_score={"confirmed_hits": 2, "false_positives": 0},
+            candidate_score={"confirmed_hits": 3, "false_positives": 1},
+            run_tests=False, promote=True, log_path=log_path,
+        )
+        self.assertFalse(bad_gate["passed"])
+        self.assertEqual(bad_gate["decision"], "rejected")
+        self.assertFalse(current_store.exists())
+
+        # Gate promotes cleanly when false_positives == 0 and hits do not regress
+        good_gate = evaluate_gate(
+            self.methods_base, current_store, candidate_store,
+            baseline_score={"confirmed_hits": 2, "false_positives": 0},
+            candidate_score={"confirmed_hits": 3, "false_positives": 0},
+            run_tests=False, promote=True, log_path=log_path,
+        )
+        self.assertTrue(good_gate["passed"])
+        self.assertEqual(good_gate["decision"], "promoted")
+        self.assertEqual(good_gate["generation"], 1)
+        self.assertTrue(current_store.is_file())
+        self.assertEqual(len(read_history(log_path)), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
