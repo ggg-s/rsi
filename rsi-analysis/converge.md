@@ -160,8 +160,11 @@ Framework-First Accommodation Principle (框架代码补强优先，兼顾合理
 
 Coverage record:
 {"phase":"scheduling","status":"checked","boundaries":["入队及抢占后的恢复","选定调度器向执行器交付状态"],
+ "observed_modes":[{"mode":"async_scheduling","trigger":"scheduler_config.async_scheduling","status":"checked","note":"已核对异步占位符与抢占回收"}],
  "observation":"说明正常路径、实际交接及异常分支分别检查到什么",
  "evidence":[{"read_id":"upstream:R5","start":18,"end":25}]}
+observed_modes is optional; use it (especially in broad_blind mode without a startup command) to inventory
+materially distinct execution modes/branches seen in the phase's source and carry them across downstream phases.
 Use status open with next_read when a meaningful in-scope boundary is still available; checked uses
 cited source and named boundaries. Use not_applicable only with source evidence excluding that phase.
 Use blocked with the same blocker fields for a phase where a material boundary requires unavailable

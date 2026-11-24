@@ -524,3 +524,84 @@ class ConvergenceTests(unittest.TestCase):
         self.assertIn("CUSTOM_STREAM_FLAG", matched)
         self.assertIn("custom_batch_limit", matched)
         self.assertIn("overlap_worker", matched)
+
+    def test_broad_blind_mode_carries_observed_modes_across_phases_unlike_targeted_scenario(self):
+        from convergence import collect_observed_modes
+
+        (self.source / "sched.py").write_text(
+            "def schedule(req, async_scheduling=False):\n"
+            "    if async_scheduling:\n"
+            "        return 'overlap'\n"
+            "    return 'sync'\n",
+            encoding="utf-8",
+        )
+
+        # 1. Broad blind mode (no scenario): observed_modes recorded in ingress carry over to scheduling
+        blind_payloads = []
+        replies = iter([
+            {"calls": [{"tool": "read_file", "args": {"repo": "target", "path": "sched.py", "start": 1, "end": 4}}]},
+            {
+                "updates": {
+                    "coverage": [{
+                        "phase": "ingress",
+                        "status": "checked",
+                        "boundaries": ["entry dispatch"],
+                        "observed_modes": [
+                            {"mode": "async_scheduling", "trigger": "async_scheduling", "status": "checked", "note": "branch seen"},
+                            "speculative_decoding",
+                        ],
+                        "observation": "ingress inspected",
+                        "evidence": [{"read_id": "target:R1", "start": 1, "end": 4}],
+                    }],
+                },
+            },
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ])
+
+        class RecordingModel:
+            def respond(self, messages):
+                blind_payloads.append((json.loads(messages[1]["content"]), json.loads(messages[-1]["content"])))
+                return json.dumps(next(replies))
+
+        with open_repository(self.source, kind="directory") as repo:
+            report = analyze(repo, RecordingModel(), 3, scenario=None, community=self.community)
+
+        self.assertEqual(report["investigation_mode"], "broad_blind")
+        self.assertEqual(blind_payloads[0][0]["investigation_mode"], "broad_blind")
+        # Third turn targets next phase (scheduling) and must carry over observed_modes from ingress
+        third_state = blind_payloads[2][1]
+        self.assertIn("mode_carryover", third_state)
+        self.assertIn("async_scheduling", third_state["mode_carryover"]["carryover_modes"])
+        self.assertIn("speculative_decoding", third_state["mode_carryover"]["carryover_modes"])
+        self.assertEqual(len(report["observed_modes_ledger"]), 2)
+        self.assertEqual(len(collect_observed_modes({c["phase"]: c for c in report["coverage"]})), 2)
+
+        # 2. Targeted scenario mode: investigation_mode=targeted_scenario and no broad mode_carryover
+        targeted_payloads = []
+        replies_t = iter([
+            {"calls": [{"tool": "read_file", "args": {"repo": "target", "path": "sched.py", "start": 1, "end": 4}}]},
+            {
+                "updates": {
+                    "coverage": [{
+                        "phase": "ingress",
+                        "status": "checked",
+                        "boundaries": ["entry dispatch"],
+                        "observed_modes": [{"mode": "async_scheduling", "status": "checked"}],
+                        "observation": "ingress inspected",
+                        "evidence": [{"read_id": "target:R1", "start": 1, "end": 4}],
+                    }],
+                },
+            },
+            {"calls": [{"tool": "list_files", "args": {}}]},
+        ])
+
+        class RecordingTargeted:
+            def respond(self, messages):
+                targeted_payloads.append((json.loads(messages[1]["content"]), json.loads(messages[-1]["content"])))
+                return json.dumps(next(replies_t))
+
+        with open_repository(self.source, kind="directory") as repo:
+            report_t = analyze(repo, RecordingTargeted(), 3, scenario="vllm serve --async-scheduling", community=self.community)
+
+        self.assertEqual(report_t["investigation_mode"], "targeted_scenario")
+        self.assertNotIn("mode_carryover", targeted_payloads[2][1])

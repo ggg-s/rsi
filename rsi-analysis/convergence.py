@@ -187,6 +187,24 @@ def checked_record(sources, raw, *, issue):
     else:
         row["boundaries"] = [text_field(entry, "boundary") for entry in
                              items(raw.get("boundaries", []), "boundaries", minimum=int(status == "checked"), maximum=16)]
+        if "observed_modes" in raw and raw["observed_modes"] is not None:
+            modes = []
+            for entry in items(raw["observed_modes"], "observed_modes", minimum=0, maximum=12):
+                if isinstance(entry, str):
+                    modes.append({"mode": text_field(entry, "observed_mode"), "status": "checked"})
+                elif isinstance(entry, dict):
+                    mode_status = entry.get("status", "checked")
+                    if mode_status not in ("checked", "open", "not_applicable", "deferred"):
+                        raise ValueError("observed_modes[].status must be checked, open, not_applicable or deferred")
+                    item = {"mode": text_field(entry.get("mode"), "observed_modes[].mode"), "status": mode_status}
+                    for opt in ("trigger", "note"):
+                        if entry.get(opt) not in (None, ""):
+                            item[opt] = text_field(entry[opt], f"observed_modes[].{opt}")
+                    modes.append(item)
+                else:
+                    raise ValueError("observed_modes entries must be strings or objects")
+            if modes:
+                row["observed_modes"] = modes
     if status == "open":
         row["next_read"] = text_field(raw.get("next_read"), "next_read")
         if raw.get("reopen_reason") is not None:
@@ -252,11 +270,44 @@ def bind_issue_scope(row, previous):
     require_original_scope(row)
 
 
+def collect_observed_modes(coverage):
+    """Aggregate cross-cutting execution modes discovered across lifecycle phases."""
+    ledger = {}
+    for phase in LIFECYCLE_PHASES:
+        row = coverage.get(phase)
+        if not row:
+            continue
+        for entry in row.get("observed_modes") or ():
+            mode_name = entry.get("mode", "").strip()
+            if not mode_name:
+                continue
+            key = mode_name.lower()
+            slot = ledger.setdefault(key, {
+                "mode": mode_name,
+                "triggers": [],
+                "discovered_in": [],
+                "checked_in": [],
+                "open_in": [],
+            })
+            if phase not in slot["discovered_in"]:
+                slot["discovered_in"].append(phase)
+            trig = (entry.get("trigger") or "").strip()
+            if trig and trig not in slot["triggers"]:
+                slot["triggers"].append(trig)
+            st = entry.get("status", "checked")
+            if st == "checked" and phase not in slot["checked_in"]:
+                slot["checked_in"].append(phase)
+            elif st == "open" and phase not in slot["open_in"]:
+                slot["open_in"].append(phase)
+    return list(ledger.values())
+
+
 def state_summary(issues, coverage):
     def summary(row):
         result = {key: row[key] for key in ("status", "observation", "id", "phase", "question",
                                            "configuration", "resource", "next_read", "blocker", "boundaries",
-                                           "decision", "initial_question", "initial_resource", "initial_configuration", "next_evidence", "reopen_reason") if key in row}
+                                           "observed_modes", "decision", "initial_question", "initial_resource",
+                                           "initial_configuration", "next_evidence", "reopen_reason") if key in row}
         if "countercheck" in row:
             result["countercheck"] = {**row["countercheck"], "evidence": [
                 {key: ref[key] for key in ("read_id", "start", "end")}
@@ -265,10 +316,12 @@ def state_summary(issues, coverage):
                               for ref in row["evidence"]]
         return result
 
+    active_modes = collect_observed_modes(coverage)
     return {
         "issues": [summary(row) for row in issues.values()],
         "coverage": [summary(coverage[phase]) if phase in coverage else {"phase": phase, "status": "unexamined"}
                      for phase in LIFECYCLE_PHASES],
+        **({"active_modes_ledger": active_modes} if active_modes else {}),
     }
 
 
@@ -566,7 +619,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "work_history": work_history,
             "investigation_status": status,
             "review_status": "complete" if status == "converged" and not incomplete and not counts["blocked"] else "partial",
+            "investigation_mode": context.get("investigation_mode", "targeted_scenario" if context.get("scenario") else "broad_blind"),
             "coverage": rows,
+            **({"observed_modes_ledger": collect_observed_modes(coverage)} if collect_observed_modes(coverage) else {}),
             "issues": list(issues.values()),
             "issue_summary": {"discovered": len(issues), "decided": counts["supported"] + counts["refuted"],
                               **{state: counts[state] for state in ISSUE_STATES}},
@@ -634,7 +689,26 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                     for ref in record_evidence(selected)]
         payload["counter_evidence"] = [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
                                        for ref in selected.get("countercheck", {}).get("evidence", [])]
-        if focus["kind"] == "issue":
+        if focus["kind"] == "phase":
+            inv_mode = context.get("investigation_mode", "targeted_scenario" if context.get("scenario") else "broad_blind")
+            if inv_mode == "broad_blind":
+                active_modes = collect_observed_modes(coverage)
+                current_phase = focus.get("id")
+                unaccounted = [
+                    m["mode"] for m in active_modes
+                    if current_phase not in m["discovered_in"]
+                ]
+                if unaccounted:
+                    payload["mode_carryover"] = {
+                        "investigation_mode": "broad_blind",
+                        "carryover_modes": unaccounted,
+                        "instruction": (
+                            "No startup command was supplied (broad_blind mode). Check whether these cross-cutting "
+                            "execution modes discovered in earlier lifecycle phases have branches, state handoffs, "
+                            "or cleanup/rollback interactions in this phase, and record observed_modes in coverage."
+                        ),
+                    }
+        elif focus["kind"] == "issue":
             payload["resolution_check"] = {
                 "initial_question": selected.get("initial_question"),
                 "initial_resource": selected.get("initial_resource"),

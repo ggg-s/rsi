@@ -369,6 +369,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         candidates = plan_paths(repo, changed_set)
         context = {
             "scenario": scenario,
+            "investigation_mode": "targeted_scenario" if scenario else "broad_blind",
             "scope": "joint_runtime" if upstream else "target_snapshot",
             "snapshots": snapshots,
             "comparison": comparison.description if comparison else None,
@@ -385,7 +386,12 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         converge_prompt = Path(__file__).with_name("converge.md").read_text(encoding="utf-8")
         if scenario:
             converge_prompt += (
-                "\n\n## Scenario Remediation Directive\n"
+                "\n\n## Targeted Scenario Directive (investigation_mode=targeted_scenario)\n"
+                "A specific startup command / deployment scenario was supplied. Follow the 6 request-lifecycle "
+                "phases along the exact feature and parameter combination activated by this scenario "
+                "(anchored by scenario_leads), focusing on interactions among the enabled modes rather than "
+                "spending rounds on unrelated disabled execution modes.\n"
+                "\n## Scenario Remediation Directive\n"
                 "Apply the Framework-First Accommodation Principle while independently judging whether each "
                 "requirement or parameter in the supplied scenario is reasonable:\n"
                 "1. When a feature combination or setting is reasonable, prioritize identifying framework "
@@ -395,6 +401,19 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 "2. When a setting or combination is clearly unreasonable (e.g., exceeds physical limits, "
                 "misconfigured, or mutually exclusive), explain why and recommend concrete parameter "
                 "adjustments, plus any missing config-time validation guard if the framework fails silently.\n"
+            )
+        else:
+            converge_prompt += (
+                "\n\n## Broad Blind Lifecycle Mode-Coverage Directive (investigation_mode=broad_blind)\n"
+                "No specific startup command was supplied. Do not stop at a single default happy path per "
+                "lifecycle phase:\n"
+                "1. As you inspect each lifecycle phase, inventory materially distinct execution modes and "
+                "feature-gated branches visible in the source (such as async/overlap scheduling, multi-rank "
+                "parallelism strategies, speculative execution/rollback, prefix caching, or KV offload) in "
+                "the coverage record's observed_modes list.\n"
+                "2. When downstream phases receive mode_carryover / active_modes_ledger from earlier phases, "
+                "explicitly verify how those cross-cutting modes interact, hand off state, or clean up in "
+                "the current phase (or mark them not_applicable with a brief code-backed note).\n"
             )
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
