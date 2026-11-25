@@ -213,10 +213,10 @@ class PRReviewTests(unittest.TestCase):
 
             self.assertTrue(report["pr_sharding"]["enabled"])
             self.assertEqual(report["pr_sharding"]["shard_count"], 2)
-            # The pkg/attn shard must automatically surface untouched external consumer pkg/consumer/reshape.py!
+            # Each shard receives only its own subsystem's changed paths without pre-anchored consumer lists
             attn_ctx = next(c for c in seen_shards if c.get("shard_scope", {}).get("subsystem") == "pkg/attn")
-            consumer_paths = [row["path"] for row in attn_ctx.get("untouched_external_consumers", [])]
-            self.assertIn("pkg/consumer/reshape.py", consumer_paths)
+            self.assertEqual(len(attn_ctx["changed_paths"]), 4)
+            self.assertNotIn("untouched_external_consumers", attn_ctx)
 
 
 if __name__ == "__main__":

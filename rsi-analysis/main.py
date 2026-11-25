@@ -27,9 +27,6 @@ from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, sc
 from pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from pr_sharding import (
     cluster_pr_paths,
-    extract_changed_line_ranges,
-    extract_changed_symbols,
-    find_untouched_consumers,
     merge_shard_reports,
     split_production_paths,
 )
@@ -413,10 +410,6 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                                     kind=upstream.source_info["kind"],
                                 )
                             )
-                        s_cmp = Comparison(s_repo, base or previous_release, previous_release=bool(previous_release))
-                        s_syms = extract_changed_symbols(s_cmp, cluster["paths"])
-                        s_ranges = extract_changed_line_ranges(s_cmp, s_cmp.paths)
-                        s_consumers = find_untouched_consumers(s_repo, set(s_cmp.paths), s_syms, changed_ranges=s_ranges)
                         s_rep = analyze(
                             s_repo,
                             model_factory(),
@@ -436,11 +429,9 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                                 "shard_id": cluster["shard_id"],
                                 "subsystem": cluster["subsystem"],
                                 "paths": cluster["paths"],
-                                "changed_symbols": s_syms,
-                                "untouched_consumers": s_consumers,
                             },
                         )
-                        return {**cluster, "untouched_consumers": s_consumers, "report": s_rep}
+                        return {**cluster, "report": s_rep}
 
                 with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
                     shard_results = list(pool.map(_run_shard, clusters))
@@ -451,25 +442,6 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             if _shard_scope is not None
             else (prod_paths if prod_paths else (comparison.paths if comparison else []))
         )
-        changed_symbols = (
-            _shard_scope["changed_symbols"]
-            if _shard_scope is not None and "changed_symbols" in _shard_scope
-            else (extract_changed_symbols(comparison, active_changed) if comparison else [])
-        )
-        untouched_consumers = (
-            _shard_scope["untouched_consumers"]
-            if _shard_scope is not None and "untouched_consumers" in _shard_scope
-            else (
-                find_untouched_consumers(
-                    repo,
-                    set(comparison.paths),
-                    changed_symbols,
-                    changed_ranges=extract_changed_line_ranges(comparison, comparison.paths),
-                )
-                if comparison
-                else []
-            )
-        )
         candidates = plan_paths(repo, set(active_changed) if comparison else changed_set)
         context = {
             "scenario": scenario,
@@ -479,8 +451,6 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             "comparison": comparison.description if comparison else None,
             **({"changed_paths": active_changed[:80]} if comparison else {}),
             **({"non_production_changed_count": len(non_prod_paths)} if comparison and non_prod_paths else {}),
-            **({"changed_symbols": changed_symbols} if changed_symbols else {}),
-            **({"untouched_external_consumers": untouched_consumers} if untouched_consumers else {}),
             **(
                 {"shard_scope": {"shard_id": _shard_scope["shard_id"], "subsystem": _shard_scope["subsystem"]}}
                 if _shard_scope is not None
@@ -512,12 +482,13 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 "3. Prioritize PR regression hazards: broken caller/consumer contracts or signatures, "
                 "asymmetric null/cleanup/rollback guards on new branches, boundary/edge-case regressions, "
                 "and unintended interactions with async/parallel/speculative/offload modes.\n"
-                "4. Granularity/scope migration & minimal heterogeneous counterexample check: inspect "
-                "untouched_external_consumers (files OUTSIDE changed_paths that reference changed_symbols). "
-                "Whenever a PR shifts a property (e.g., dtype, format, block size, stride, or quant mode) "
-                "from a global/shared config to a per-layer, per-group, or per-owner spec, test a minimal "
-                "heterogeneous pair (e.g., main/target layer=A while draft/secondary layer=B) through BOTH "
-                "changed_paths and untouched_external_consumers to catch mixed-spec mismatches.\n"
+                "4. Model-led reverse search on source-of-truth migrations: whenever a PR shifts a property "
+                "(e.g., dtype, format, block size, stride, or quant mode) from an OLD source A (such as a "
+                "global config) to a NEW source B (such as a per-layer/per-group/per-owner spec), do NOT "
+                "only trace callers of B — proactively use search_code yourself across the entire repo "
+                "(including untouched functions in large changed files) to find every site still reading "
+                "OLD source A, and test a minimal heterogeneous pair (entity 1=A vs entity 2=B) to verify "
+                "whether producer and all consumers still agree.\n"
             )
         if scenario:
             converge_prompt += (
