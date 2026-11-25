@@ -117,11 +117,24 @@ You may use get_analysis_methods(phase), search_community_fixes(phase,repository
 read_community_fix(repository,number) when they can resolve a method gap. Do not send private terms
 to community search. Only use source tools for defensive reliability analysis.
 
-Issue record example:
+Issue record example (open):
 {"id":"I1","phase":"kv_transfer","question":"能否在写入完成前复用资源？","resource":"同一请求的块与世代",
  "configuration":"异步路径与启用条件","status":"open","observation":"实际提交点已读，完成回调未读",
  "next_read":"查执行器 completion 回调及调度器对同一块的完成判断",
  "evidence":[{"read_id":"target:R3","start":20,"end":25}]}
+
+Issue record example (supported — every edge under call_chain.edges wraps {read_id,start,end} in "evidence"):
+{"id":"I1","phase":"kv_transfer","question":"...","resource":"...","configuration":"...","status":"supported",
+ "observation":"...","decision":"触发条件、首个违约点、后果与源码修复方案",
+ "evidence":[{"read_id":"target:R3","start":20,"end":25}],
+ "call_chain":{"resource":"...","configuration":"...","edges":{
+   "activation":{"evidence":{"read_id":"target:R1","start":10,"end":18},"anchor":"if enable_async:","identity":"...","observation":"..."},
+   "producer":{"evidence":{"read_id":"target:R2","start":30,"end":40},"anchor":"queue.put(task)","identity":"...","observation":"..."},
+   "handoff":{"evidence":{"read_id":"target:R3","start":20,"end":25},"anchor":"events.clear()","identity":"...","observation":"..."},
+   "consumer":{"evidence":{"read_id":"target:R4","start":50,"end":58},"anchor":"free_blocks(ids)","identity":"...","observation":"..."},
+   "guard":{"evidence":{"read_id":"target:R3","start":18,"end":25},"anchor":"return","identity":"...","observation":"未先排空队列"}
+ }},
+ "repair":{"category":"framework_adaptation_defect","site":"file.py:20-25","change":"...","rationale":"..."}}
 
 - open: provide a concrete next source read and explain the gap in observation. Keep it open while a
   decisive source read remains available. A hypothesis is worth recording when a cited implementation

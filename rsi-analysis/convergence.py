@@ -427,8 +427,15 @@ def focus_evidence(sources, focus, selected, work_history, shared):
 
 
 def correction_record(sources, raw, error):
-    """Keep the rejected record and exact valid anchors for model-led correction."""
+    """Keep the rejected record, exact valid anchors, and expected schema fragment for self-repair."""
     result = {"record": raw, "error": str(error)}
+    if isinstance(raw, dict) and raw.get("status") == "supported" and "call_chain" in str(error):
+        result["expected_edge_shape"] = {
+            "evidence": {"read_id": "target:R1", "start": 10, "end": 20},
+            "anchor": "<exact whole executable behavior line inside that evidence window>",
+            "identity": "<object/field/resource transferred>",
+            "observation": "<concrete behavior at this edge>",
+        }
     candidates = []
     if isinstance(raw, dict) and raw.get("status") == "refuted":
         for ref in raw.get("evidence", []) if isinstance(raw.get("evidence"), list) else []:
@@ -881,7 +888,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             feedback["rejected_reply"] = reply
         work_entry["new_windows"] = sum(len(repo.reads) for repo in repositories.values()) - reads_before
         work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
-        repeated_rounds = 0 if changed else repeated_rounds + 1
+        has_validation_error = bool(feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"))
+        open_work_count = (
+            sum(1 for row in issues.values() if row.get("status") == "open")
+            + sum(1 for phase in LIFECYCLE_PHASES if coverage.get(phase, {}).get("status", "open") == "open")
+        )
+        # Isolate per-item repair retries so a single item's schema repair streak
+        # cannot exhaust the global repeated_rounds budget while other open items remain.
+        if changed:
+            repeated_rounds = 0
+        elif not (focus.get("mode") == "repair" and has_validation_error and open_work_count > 1):
+            repeated_rounds += 1
         stagnant_rounds = 0 if state_changed else stagnant_rounds + 1
         if repeated_rounds >= 2:
             feedback["progress_hint"] = "Reconcile the known evidence for this item or inspect a genuinely new edge. Read aliases and repeated empty searches are not progress; do not invent an external blocker."

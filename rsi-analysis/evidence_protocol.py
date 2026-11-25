@@ -8,14 +8,20 @@ REFERENCE_KEYS = ("read_id", "start", "end")
 DISPLAY_KEYS = {"repo", "path", "commit", "code", "lines", "source_text", "used_by"}
 
 
-def canonical_reference(sources, value):
+def canonical_reference(sources, value, *, field_path="evidence"):
     if not isinstance(value, dict) or value.keys() - set(REFERENCE_KEYS) - DISPLAY_KEYS:
-        raise ValueError("Evidence needs read_id/start/end and only known source display fields")
+        got = sorted(value.keys()) if isinstance(value, dict) else type(value).__name__
+        raise ValueError(
+            f"{field_path} needs {{read_id, start, end}} and only known source display fields (got {got})"
+        )
     reference = {key: value[key] for key in REFERENCE_KEYS if key in value}
-    source = sources.cite(reference)
+    try:
+        source = sources.cite(reference)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f"{field_path}: {exc}") from exc
     for key in ("repo", "path", "commit"):
         if key in value and value[key] != source[key]:
-            raise ValueError(f"Evidence {key} does not match its pinned read_id")
+            raise ValueError(f"{field_path}.{key} does not match its pinned read_id")
     return reference
 
 
@@ -35,15 +41,31 @@ def normalize_record(sources, value):
     evidence = raw.get("evidence", [])
     if isinstance(evidence, list):
         for index, ref in enumerate(evidence):
-            canonical = canonical_reference(sources, ref)
+            canonical = canonical_reference(sources, ref, field_path=f"evidence[{index}]")
             if canonical != ref:
                 repairs.append({"kind": "citation_display_fields", "evidence": canonical})
             evidence[index] = canonical
     chain = raw.get("call_chain")
     if isinstance(chain, dict) and isinstance(chain.get("edges"), dict):
-        for edge in chain["edges"].values():
-            if isinstance(edge, dict) and "evidence" in edge:
-                edge["evidence"] = canonical_reference(sources, edge["evidence"])
+        for edge_name, edge in chain["edges"].items():
+            if not isinstance(edge, dict) or "gap" in edge:
+                continue
+            if "evidence" in edge:
+                edge["evidence"] = canonical_reference(
+                    sources, edge["evidence"], field_path=f"call_chain.edges.{edge_name}.evidence"
+                )
+            elif "read_id" in edge:
+                # Losslessly lift flat {read_id, start, end} on an edge into edge["evidence"]
+                # without fabricating anchor/identity/observation.
+                lifted = {k: edge.pop(k) for k in list(edge.keys()) if k in REFERENCE_KEYS or k in DISPLAY_KEYS}
+                edge["evidence"] = canonical_reference(
+                    sources, lifted, field_path=f"call_chain.edges.{edge_name}.evidence"
+                )
+                repairs.append({
+                    "kind": "lifted_flat_edge_evidence",
+                    "edge": edge_name,
+                    "evidence": edge["evidence"],
+                })
     if raw.get("status") == "refuted" and not raw.get("anchor") and isinstance(raw.get("decision"), str):
         candidates = []
         for ref in evidence if isinstance(evidence, list) else []:

@@ -605,3 +605,88 @@ class ConvergenceTests(unittest.TestCase):
 
         self.assertEqual(report_t["investigation_mode"], "targeted_scenario")
         self.assertNotIn("mode_carryover", targeted_payloads[2][1])
+
+    def test_lossless_edge_normalization_and_field_path_validation_errors(self):
+        from convergence import checked_record, correction_record
+        from repository import Sources
+
+        (self.source / "worker.py").write_text(
+            "def flush(queue, events):\n"
+            "    if not queue:\n"
+            "        return\n"
+            "    events.clear()\n"
+            "    return True\n",
+            encoding="utf-8",
+        )
+        with open_repository(self.source, kind="directory") as repo:
+            sources = Sources(repo)
+            repo.read_file("worker.py", 1, 5)
+
+            # 1. Flat {read_id, start, end} WITH anchor/identity/observation is losslessly lifted
+            flat_complete = {
+                "id": "I1",
+                "phase": "response_cleanup",
+                "question": "Does flush clear events early?",
+                "resource": "events",
+                "configuration": "async_queue",
+                "status": "supported",
+                "observation": "events.clear() runs before draining queue",
+                "decision": "flush clears events prematurely",
+                "evidence": [{"read_id": "target:R1", "start": 1, "end": 5}],
+                "call_chain": {
+                    "resource": "events",
+                    "configuration": "async_queue",
+                    "edges": {
+                        name: {
+                            "read_id": "target:R1",
+                            "start": 1,
+                            "end": 5,
+                            "anchor": "events.clear()",
+                            "identity": "events",
+                            "observation": f"{name} behavior",
+                        }
+                        for name in ("activation", "producer", "handoff", "consumer", "guard")
+                    },
+                },
+            }
+            checked = checked_record(sources, flat_complete, issue=True)
+            self.assertEqual(checked["status"], "supported")
+            self.assertTrue(any(r["kind"] == "lifted_flat_edge_evidence" for r in checked["protocol_repairs"]))
+
+            # 2. Missing anchor on an edge reports exact field path + expected_edge_shape in correction_record
+            flat_incomplete = {
+                **flat_complete,
+                "call_chain": {
+                    "resource": "events",
+                    "configuration": "async_queue",
+                    "edges": {
+                        name: {"read_id": "target:R1", "start": 1, "end": 5}
+                        for name in ("activation", "producer", "handoff", "consumer", "guard")
+                    },
+                },
+            }
+            with self.assertRaises(ValueError) as ctx:
+                checked_record(sources, flat_incomplete, issue=True)
+            self.assertIn("call_chain.edges.activation.anchor", str(ctx.exception))
+            corr = correction_record(sources, flat_incomplete, ctx.exception)
+            self.assertIn("expected_edge_shape", corr)
+
+            # 3. Fabricated read_id is still strictly rejected with exact field path
+            bad_id = {
+                **flat_complete,
+                "call_chain": {
+                    "resource": "events",
+                    "configuration": "async_queue",
+                    "edges": {
+                        "activation": {
+                            "evidence": {"read_id": "target:R999", "start": 1, "end": 5},
+                            "anchor": "events.clear()",
+                            "identity": "events",
+                            "observation": "bad",
+                        },
+                    },
+                },
+            }
+            with self.assertRaises(ValueError) as bad_ctx:
+                checked_record(sources, bad_id, issue=True)
+            self.assertIn("call_chain.edges.activation.evidence", str(bad_ctx.exception))

@@ -60,19 +60,30 @@ def call_chain(sources, value, *, require_closed=False, salvage=False):
             edges[name] = {"gap": text_field(edge["gap"], f"{name} gap")}
             continue
         try:
-            citation = sources.cite(edge.get("evidence"))
-            anchor = text_field(edge.get("anchor"), f"{name} anchor")
+            raw_evidence = edge.get("evidence")
+            if not isinstance(raw_evidence, dict):
+                got_keys = sorted(edge.keys())
+                raise ValueError(
+                    f"call_chain.edges.{name}.evidence is missing (got edge keys {got_keys}); "
+                    'expected {"evidence": {"read_id": "...", "start": 1, "end": 5}, '
+                    '"anchor": "<exact whole behavior line>", "identity": "...", "observation": "..."}'
+                )
+            try:
+                citation = sources.cite(raw_evidence)
+            except (ValueError, TypeError, KeyError) as cite_err:
+                raise ValueError(f"call_chain.edges.{name}.evidence: {cite_err}") from cite_err
+            anchor = text_field(edge.get("anchor"), f"call_chain.edges.{name}.anchor")
             displayed = re.fullmatch(r"(\d+)\s*\|\s?(.*)", anchor)
             if displayed:
                 line, statement = int(displayed[1]), displayed[2].strip()
                 if citation["start"] <= line <= citation["end"] and statement == citation["code"].splitlines()[line - citation["start"]].strip():
                     anchor = statement
             if anchor not in [line.strip() for line in citation["code"].splitlines()]:
-                raise ValueError(f"call_chain {name} anchor must quote a whole line within its evidence")
+                raise ValueError(f"call_chain.edges.{name}.anchor must quote a whole line within its evidence")
             if re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)", anchor):
-                raise ValueError(f"call_chain {name} needs behavior or dispatch, not a declaration/import/comment")
+                raise ValueError(f"call_chain.edges.{name}.anchor needs behavior or dispatch, not a declaration/import/comment")
             edges[name] = {"evidence": citation, "anchor": anchor,
-                           **{key: text_field(edge.get(key), f"{name} {key}") for key in ("identity", "observation")}}
+                           **{key: text_field(edge.get(key), f"call_chain.edges.{name}.{key}") for key in ("identity", "observation")}}
         except (ValueError, TypeError, KeyError) as error:
             if not salvage:
                 raise
