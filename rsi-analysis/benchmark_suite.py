@@ -14,13 +14,16 @@ Pools:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from pr_sharding import is_production_path, split_production_paths
@@ -254,15 +257,297 @@ def summarize_suite_grades(grades: list[dict]) -> dict:
     }
 
 
+_PR_NUM_IN_SUBJECT_RE = re.compile(r"\(#(\d+)\)\s*$")
+
+
+def _git_out(repo_dir: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo_dir), *args],
+        text=True,
+        errors="replace",
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def mine_rolling_pr_pool_from_git(
+    repo_dir: Path,
+    *,
+    repo_slug: str = "vllm-project/vllm-ascend",
+    branch_ref: str = "refs/rsi/bench-main",
+    positive_limit: int = 30,
+    negative_limit: int = 20,
+    scan_commits: int = 800,
+    exclude_numbers: set[int] | None = None,
+) -> list[dict]:
+    """Mine causally-verified (orig_pr -> fix_pr) positives and clean negatives directly from local git log (zero API calls)."""
+    excluded = set(exclude_numbers or ())
+    raw = _git_out(
+        repo_dir,
+        "log",
+        "--first-parent",
+        f"-n{scan_commits}",
+        "--format=%H%x1f%P%x1f%ct%x1f%s%x1f%b%x1e",
+        branch_ref,
+    )
+    commits_by_pr: dict[int, dict] = {}
+    ordered_commits: list[dict] = []
+    for rec in raw.split("\x1e"):
+        rec = rec.strip()
+        if not rec:
+            continue
+        parts = rec.split("\x1f")
+        if len(parts) < 5:
+            continue
+        sha, parents_str, ts_str, subject, body = parts[:5]
+        parents = parents_str.split()
+        if not parents:
+            continue
+        m_num = _PR_NUM_IN_SUBJECT_RE.search(subject.strip())
+        if not m_num:
+            continue
+        pr_num = int(m_num.group(1))
+        entry = {
+            "pr_num": pr_num,
+            "sha": sha,
+            "base_sha": parents[0],
+            "ts": int(ts_str),
+            "subject": subject.strip(),
+            "body": body.strip(),
+        }
+        commits_by_pr[pr_num] = entry
+        ordered_commits.append(entry)
+
+    files_cache: dict[str, list[str]] = {}
+
+    def _prod_files(sha: str) -> list[str]:
+        if sha not in files_cache:
+            out = _git_out(repo_dir, "diff-tree", "--no-commit-id", "--name-only", "-r", sha)
+            prod, _ = split_production_paths([ln.strip() for ln in out.splitlines() if ln.strip()])
+            files_cache[sha] = prod
+        return files_cache[sha]
+
+    positives: list[dict] = []
+    negatives: list[dict] = []
+    referenced_origs: set[int] = set()
+    repo_short = repo_slug.split("/")[-1]
+
+    for fix in ordered_commits:
+        subj = fix["subject"]
+        body = fix["body"]
+        is_revert = bool(_REVERT_TITLE_RE.search(subj))
+        is_fix = is_revert or bool(re.search(r"\b(?:bugfix|fix|fixes)\b", subj, re.I))
+        if not is_fix:
+            continue
+        cand_nums = [int(n) for n in _REF_RE.findall(body)]
+        rev_m = _REVERT_TITLE_RE.search(subj)
+        if rev_m:
+            cand_nums.insert(0, int(rev_m.group(1) or rev_m.group(2)))
+        for orig_num in dict.fromkeys(cand_nums):
+            referenced_origs.add(orig_num)
+            if len(positives) >= positive_limit:
+                continue
+            if orig_num == fix["pr_num"] or orig_num in excluded or orig_num not in commits_by_pr:
+                continue
+            orig = commits_by_pr[orig_num]
+            # Strict temporal causality: fix must be newer than orig
+            if fix["ts"] <= orig["ts"]:
+                continue
+            orig_prod = _prod_files(orig["sha"])
+            fix_prod = _prod_files(fix["sha"])
+            if not orig_prod:
+                continue
+            overlap = sorted(set(orig_prod) & set(fix_prod))
+            if not overlap and not is_revert:
+                continue
+            excluded.add(orig_num)
+            positives.append({
+                "id": f"{repo_short}-pr-{orig_num}",
+                "kind": "pr_positive",
+                "repo_path": str(repo_dir),
+                "base_sha": orig["base_sha"],
+                "head_sha": orig["sha"],
+                "target_url": f"https://github.com/{repo_slug}/pull/{orig_num}",
+                "title": orig["subject"],
+                "expected_decision": "REQUEST_CHANGES",
+                "ground_truth": {
+                    "fix_pr_number": fix["pr_num"],
+                    "fix_pr_url": f"https://github.com/{repo_slug}/pull/{fix['pr_num']}",
+                    "fix_pr_title": subj,
+                    "is_revert": is_revert,
+                    "overlap_files": overlap if overlap else orig_prod,
+                },
+            })
+            break
+
+    # Sample clean negative controls (not referenced as bug-introducing by any later PR)
+    for item in ordered_commits:
+        if len(negatives) >= negative_limit:
+            break
+        num = item["pr_num"]
+        if num in excluded or num in referenced_origs:
+            continue
+        if _REVERT_TITLE_RE.search(item["subject"]):
+            continue
+        prod = _prod_files(item["sha"])
+        if not (1 <= len(prod) <= 8):
+            continue
+        excluded.add(num)
+        negatives.append({
+            "id": f"{repo_short}-pr-{num}-clean",
+            "kind": "pr_negative",
+            "repo_path": str(repo_dir),
+            "base_sha": item["base_sha"],
+            "head_sha": item["sha"],
+            "target_url": f"https://github.com/{repo_slug}/pull/{num}",
+            "title": item["subject"],
+            "expected_decision": "APPROVE",
+            "ground_truth": {"prod_files": prod},
+        })
+
+    return positives + negatives
+
+
+def run_suite_batch(
+    suite_path: Path,
+    *,
+    out_dir: Path,
+    provider: str = "antigravity",
+    model: str = "gemini-4-neon-medium",
+    workers: int = 4,
+    max_turns: int = 25,
+) -> dict:
+    """Run all cases in a benchmark suite in parallel (resumable), grading and diagnosing incrementally."""
+    from self_iterate import diagnose_runs
+
+    suite = json.loads(suite_path.read_text(encoding="utf-8"))
+    cases = [
+        *suite.get("regression_pool", []),
+        *suite.get("rolling_blind_pool", []),
+    ]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+    state = {
+        "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "total": len(cases),
+        "completed": 0,
+        "failed": 0,
+        "skipped_cached": 0,
+        "errors": [],
+    }
+
+    def _flush_progress():
+        grades = []
+        rep_paths = []
+        for c in cases:
+            rp = out_dir / f"{c['id']}_report.json"
+            if rp.is_file():
+                try:
+                    rep = json.loads(rp.read_text(encoding="utf-8"))
+                    grades.append(grade_case_report(rep, c))
+                    rep_paths.append(rp)
+                except (OSError, ValueError):
+                    continue
+        scorecard = summarize_suite_grades(grades)
+        diag = diagnose_runs(rep_paths, suite_scorecard=scorecard)
+        (out_dir / "suite_scorecard.json").write_text(json.dumps(scorecard, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "diagnosis.json").write_text(json.dumps(diag, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "progress.json").write_text(
+            json.dumps({**state, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                        "recall": scorecard["recall"], "false_positives": scorecard["false_positives"],
+                        "total_controller_errors": scorecard["total_controller_errors"]},
+                       ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return scorecard, diag
+
+    def _run_one(case: dict):
+        cid = case["id"]
+        rep_path = out_dir / f"{cid}_report.json"
+        ckpt_path = out_dir / f"{cid}.ckpt.json"
+        if rep_path.is_file() and rep_path.stat().st_size > 100:
+            try:
+                json.loads(rep_path.read_text(encoding="utf-8"))
+                with lock:
+                    state["completed"] += 1
+                    state["skipped_cached"] += 1
+                return
+            except ValueError:
+                pass
+        if ckpt_path.exists():
+            ckpt_path.unlink()
+
+        if case.get("repo_path") and case.get("base_sha") and case.get("head_sha"):
+            cmd = [
+                sys.executable, str(HERE / "main.py"),
+                case["repo_path"],
+                "--ref", case["head_sha"],
+                "--base", case["base_sha"],
+            ]
+        else:
+            cmd = [sys.executable, str(HERE / "main.py"), case["target_url"]]
+
+        cmd.extend([
+            "--community", "off",
+            "--provider", provider,
+            "--model", model,
+            "--max-turns", str(max_turns),
+            "--checkpoint", str(ckpt_path),
+        ])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        with lock:
+            if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+                rep_path.write_text(proc.stdout, encoding="utf-8")
+                state["completed"] += 1
+            else:
+                state["failed"] += 1
+                state["errors"].append({
+                    "case_id": cid,
+                    "returncode": proc.returncode,
+                    "stderr_tail": (proc.stderr or "")[-300:],
+                })
+            _flush_progress()
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = [pool.submit(_run_one, c) for c in cases]
+        for fut in as_completed(futs):
+            try:
+                fut.result()
+            except Exception as exc:
+                with lock:
+                    state["failed"] += 1
+                    state["errors"].append({"error": str(exc)})
+                    _flush_progress()
+
+    scorecard, diag = _flush_progress()
+    return {"progress": state, "scorecard": scorecard, "diagnosis": diag}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Rolling 3-pool PR benchmark miner and strict grader")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_mine = sub.add_parser("mine", help="Mine a fresh causally-verified rolling PR blind pool from GitHub")
+    p_mine = sub.add_parser("mine", help="Mine a fresh causally-verified rolling PR blind pool from GitHub API")
     p_mine.add_argument("--repo", default="vllm-project/vllm-ascend", help="GitHub owner/repo")
     p_mine.add_argument("--positives", type=int, default=4)
     p_mine.add_argument("--negatives", type=int, default=2)
     p_mine.add_argument("--output", type=Path, required=True)
+
+    p_mgit = sub.add_parser("mine-git", help="Mine a large rolling PR pool directly from local git log (zero API calls)")
+    p_mgit.add_argument("--repo-dir", type=Path, required=True)
+    p_mgit.add_argument("--repo-slug", default="vllm-project/vllm-ascend")
+    p_mgit.add_argument("--branch-ref", default="refs/rsi/bench-main")
+    p_mgit.add_argument("--positives", type=int, default=30)
+    p_mgit.add_argument("--negatives", type=int, default=20)
+    p_mgit.add_argument("--scan-commits", type=int, default=800)
+    p_mgit.add_argument("--output", type=Path, required=True)
+
+    p_run = sub.add_parser("run", help="Run a benchmark suite in parallel (resumable) with live grading & diagnosis")
+    p_run.add_argument("--suite", type=Path, required=True)
+    p_run.add_argument("--out-dir", type=Path, required=True)
+    p_run.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
+    p_run.add_argument("--model", default="gemini-4-neon-medium")
+    p_run.add_argument("--workers", type=int, default=4)
+    p_run.add_argument("--max-turns", type=int, default=25)
 
     p_grade = sub.add_parser("grade", help="Grade existing blind report JSONs against a benchmark suite JSON")
     p_grade.add_argument("--suite", type=Path, required=True)
@@ -276,6 +561,39 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"mined": len(cases), "output": str(args.output)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "mine-git":
+        cases = mine_rolling_pr_pool_from_git(
+            args.repo_dir,
+            repo_slug=args.repo_slug,
+            branch_ref=args.branch_ref,
+            positive_limit=args.positives,
+            negative_limit=args.negatives,
+            scan_commits=args.scan_commits,
+        )
+        pos_cnt = sum(1 for c in cases if c["kind"] == "pr_positive")
+        neg_cnt = sum(1 for c in cases if c["kind"] == "pr_negative")
+        payload = {"repo": args.repo_slug, "rolling_blind_pool": cases}
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"mined": len(cases), "positives": pos_cnt, "negatives": neg_cnt, "output": str(args.output)},
+                         ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "run":
+        res = run_suite_batch(
+            args.suite,
+            out_dir=args.out_dir,
+            provider=args.provider,
+            model=args.model,
+            workers=args.workers,
+            max_turns=args.max_turns,
+        )
+        print(json.dumps({"progress": res["progress"], "recall": res["scorecard"]["recall"],
+                          "false_positives": res["scorecard"]["false_positives"],
+                          "total_controller_errors": res["scorecard"]["total_controller_errors"]},
+                         ensure_ascii=False, indent=2))
         return 0
 
     suite = json.loads(args.suite.read_text(encoding="utf-8"))
