@@ -21,9 +21,19 @@ class PRReviewTests(unittest.TestCase):
         self.assertEqual(url_spec["url"], "https://github.com/vllm-project/vllm-ascend/pull/13314")
 
         short_spec = parse_pr_spec("vllm-project/vllm#48330")
+        self.assertEqual(short_spec["kind"], "pr")
         self.assertEqual(short_spec["owner"], "vllm-project")
         self.assertEqual(short_spec["repo"], "vllm")
         self.assertEqual(short_spec["number"], 48330)
+
+        cmp_spec = parse_pr_spec("https://github.com/vllm-project/vllm-ascend/compare/main...feat/kv-fix")
+        self.assertEqual(cmp_spec["kind"], "compare")
+        self.assertEqual(cmp_spec["base_ref"], "main")
+        self.assertEqual(cmp_spec["head_ref"], "feat/kv-fix")
+
+        branch_spec = parse_pr_spec("https://github.com/vllm-project/vllm-ascend/tree/release/v0.25.1")
+        self.assertEqual(branch_spec["kind"], "branch")
+        self.assertEqual(branch_spec["branch"], "release/v0.25.1")
 
         self.assertIsNone(parse_pr_spec("/Users/guoqing/Desktop/workspaces/rsi"))
         self.assertIsNone(parse_pr_spec("./vllm-ascend"))

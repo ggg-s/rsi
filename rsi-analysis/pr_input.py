@@ -1,4 +1,4 @@
-"""Automatic PR input detection, GitHub PR checkout caching, and PR stability verdict."""
+"""Automatic remote GitHub PR / branch / compare input detection and PR stability verdict."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -15,27 +16,74 @@ _PR_URL_RE = re.compile(
 _PR_SHORTHAND_RE = re.compile(
     r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)#(?P<number>[0-9]+)$"
 )
+_COMPARE_URL_RE = re.compile(
+    r"^https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/compare/(?P<spec>.+?)/?$"
+)
+_TREE_URL_RE = re.compile(
+    r"^https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/tree/(?P<branch>.+?)/?$"
+)
 
 PR_ATTRIBUTIONS = ("introduced_by_pr", "amplified_by_pr", "pre_existing")
 
 
 def parse_pr_spec(value: str | Path) -> dict | None:
-    """Return parsed GitHub PR coordinates if `value` is a PR URL or owner/repo#num, else None."""
+    """Parse a remote GitHub PR, compare, or branch URL (or owner/repo#num); return None for local paths."""
     text = str(value or "").strip()
     if not text:
         return None
+
     match = _PR_URL_RE.match(text) or _PR_SHORTHAND_RE.match(text)
-    if not match:
-        return None
-    owner = match.group("owner")
-    repo = match.group("repo")
-    number = int(match.group("number"))
-    return {
-        "owner": owner,
-        "repo": repo,
-        "number": number,
-        "url": f"https://github.com/{owner}/{repo}/pull/{number}",
-    }
+    if match:
+        owner = match.group("owner")
+        repo = match.group("repo")
+        number = int(match.group("number"))
+        return {
+            "kind": "pr",
+            "owner": owner,
+            "repo": repo,
+            "number": number,
+            "url": f"https://github.com/{owner}/{repo}/pull/{number}",
+        }
+
+    cmp_match = _COMPARE_URL_RE.match(text)
+    if cmp_match:
+        owner = cmp_match.group("owner")
+        repo = cmp_match.group("repo")
+        raw_spec = urllib.parse.unquote(cmp_match.group("spec").split("?", 1)[0].split("#", 1)[0])
+        if "..." in raw_spec:
+            base_ref, head_ref = raw_spec.split("...", 1)
+        elif ".." in raw_spec:
+            base_ref, head_ref = raw_spec.split("..", 1)
+        else:
+            return None
+        base_ref, head_ref = base_ref.strip(), head_ref.strip()
+        if not base_ref or not head_ref:
+            return None
+        return {
+            "kind": "compare",
+            "owner": owner,
+            "repo": repo,
+            "base_ref": base_ref,
+            "head_ref": head_ref,
+            "url": f"https://github.com/{owner}/{repo}/compare/{base_ref}...{head_ref}",
+        }
+
+    tree_match = _TREE_URL_RE.match(text)
+    if tree_match:
+        owner = tree_match.group("owner")
+        repo = tree_match.group("repo")
+        branch = urllib.parse.unquote(tree_match.group("branch").split("?", 1)[0].split("#", 1)[0]).strip("/")
+        if not branch:
+            return None
+        return {
+            "kind": "branch",
+            "owner": owner,
+            "repo": repo,
+            "branch": branch,
+            "url": f"https://github.com/{owner}/{repo}/tree/{branch}",
+        }
+
+    return None
 
 
 def _github_json(url: str, timeout: int = 30) -> dict:
@@ -62,58 +110,146 @@ def _run_git(cwd: Path | None, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def fetch_pr_checkout(spec: dict, *, cache_root: Path | None = None) -> dict:
-    """Fetch PR metadata and ensure both base and head commits exist in a local cached Git repo."""
-    owner, repo, number = spec["owner"], spec["repo"], spec["number"]
-    api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}"
-    meta = _github_json(api_url)
-    base_info = meta.get("base") or {}
-    head_info = meta.get("head") or {}
-    base_sha = base_info.get("sha")
-    head_sha = head_info.get("sha")
-    if not base_sha or not head_sha:
-        raise ValueError(f"GitHub PR {owner}/{repo}#{number} did not return base/head SHAs")
-
+def _ensure_cached_bare_repo(owner: str, repo: str, cache_root: Path | None = None) -> Path:
     root = cache_root or (Path.home() / ".cache" / "rsi-analysis" / "pr_repos")
     root.mkdir(parents=True, exist_ok=True)
     repo_dir = root / f"{owner}__{repo}"
     remote_url = f"https://github.com/{owner}/{repo}.git"
-
     if not (repo_dir / ".git").exists() and not (repo_dir / "HEAD").exists():
-        # Bare clone keeps checkout fast and clean (Repository reads directly from Git objects).
         _run_git(None, "clone", "--bare", "--filter=blob:none", remote_url, str(repo_dir))
+    return repo_dir
 
-    # Fetch the exact PR head ref and base commit (or base branch ref)
-    _run_git(repo_dir, "fetch", "--no-tags", "origin", f"refs/pull/{number}/head:refs/rsi/pr-{number}-head")
-    base_ref = base_info.get("ref")
-    try:
-        _run_git(repo_dir, "rev-parse", "--verify", f"{base_sha}^{{commit}}")
-    except subprocess.CalledProcessError:
+
+def _fetch_ref_sha(repo_dir: Path, ref_name: str, local_tag: str) -> str:
+    """Fetch a branch name, tag, or commit SHA from origin and return its resolved commit SHA."""
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", local_tag)
+    for refspec in (
+        f"refs/heads/{ref_name}:refs/rsi/{safe_tag}",
+        f"refs/tags/{ref_name}:refs/rsi/{safe_tag}",
+        ref_name,
+    ):
         try:
-            _run_git(repo_dir, "fetch", "--no-tags", "origin", base_sha)
+            _run_git(repo_dir, "fetch", "--no-tags", "origin", refspec)
+            target = f"refs/rsi/{safe_tag}" if ":" in refspec else "FETCH_HEAD"
+            return _run_git(repo_dir, "rev-parse", f"{target}^{{commit}}")
         except subprocess.CalledProcessError:
-            if base_ref:
-                _run_git(repo_dir, "fetch", "--no-tags", "origin", f"refs/heads/{base_ref}:refs/rsi/pr-{number}-base")
+            continue
+    return _run_git(repo_dir, "rev-parse", "--verify", f"{ref_name}^{{commit}}")
 
-    # Resolve head commit from the fetched PR ref (matches head_sha unless PR updated mid-flight)
-    resolved_head = _run_git(repo_dir, "rev-parse", f"refs/rsi/pr-{number}-head")
-    return {
-        "repo_path": str(repo_dir),
-        "base": base_sha,
-        "ref": resolved_head,
-        "pr_metadata": {
-            "url": meta.get("html_url") or spec["url"],
-            "owner": owner,
-            "repo": repo,
-            "number": number,
-            "title": str(meta.get("title") or "").strip(),
-            "body": str(meta.get("body") or "").strip()[:1500],
-            "base_ref": base_ref,
-            "head_ref": head_info.get("ref"),
-            "base_sha": base_sha,
-            "head_sha": resolved_head,
-        },
-    }
+
+def _detect_default_branch(owner: str, repo: str, repo_dir: Path) -> str:
+    try:
+        meta = _github_json(f"https://api.github.com/repos/{owner}/{repo}")
+        if meta.get("default_branch"):
+            return str(meta["default_branch"])
+    except Exception:
+        pass
+    try:
+        sym = _run_git(repo_dir, "symbolic-ref", "--short", "HEAD")
+        if sym:
+            return sym
+    except subprocess.CalledProcessError:
+        pass
+    return "main"
+
+
+def fetch_pr_checkout(spec: dict, *, cache_root: Path | None = None) -> dict:
+    """Fetch a GitHub PR, compare range, or branch into a local cached bare Git repo."""
+    owner, repo = spec["owner"], spec["repo"]
+    kind = spec.get("kind", "pr")
+    repo_dir = _ensure_cached_bare_repo(owner, repo, cache_root)
+
+    if kind == "pr":
+        number = spec["number"]
+        meta = _github_json(f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}")
+        base_info = meta.get("base") or {}
+        head_info = meta.get("head") or {}
+        base_sha = base_info.get("sha")
+        head_sha = head_info.get("sha")
+        if not base_sha or not head_sha:
+            raise ValueError(f"GitHub PR {owner}/{repo}#{number} did not return base/head SHAs")
+
+        _run_git(repo_dir, "fetch", "--no-tags", "origin", f"refs/pull/{number}/head:refs/rsi/pr-{number}-head")
+        base_ref = base_info.get("ref")
+        try:
+            _run_git(repo_dir, "rev-parse", "--verify", f"{base_sha}^{{commit}}")
+        except subprocess.CalledProcessError:
+            try:
+                _run_git(repo_dir, "fetch", "--no-tags", "origin", base_sha)
+            except subprocess.CalledProcessError:
+                if base_ref:
+                    _run_git(repo_dir, "fetch", "--no-tags", "origin", f"refs/heads/{base_ref}:refs/rsi/pr-{number}-base")
+
+        resolved_head = _run_git(repo_dir, "rev-parse", f"refs/rsi/pr-{number}-head")
+        return {
+            "repo_path": str(repo_dir),
+            "base": base_sha,
+            "ref": resolved_head,
+            "pr_metadata": {
+                "kind": "pr",
+                "url": meta.get("html_url") or spec["url"],
+                "owner": owner,
+                "repo": repo,
+                "number": number,
+                "title": str(meta.get("title") or "").strip(),
+                "body": str(meta.get("body") or "").strip()[:1500],
+                "base_ref": base_ref,
+                "head_ref": head_info.get("ref"),
+                "base_sha": base_sha,
+                "head_sha": resolved_head,
+            },
+        }
+
+    if kind == "compare":
+        base_ref, head_ref = spec["base_ref"], spec["head_ref"]
+        base_sha = _fetch_ref_sha(repo_dir, base_ref, f"cmp-base-{base_ref}")
+        head_sha = _fetch_ref_sha(repo_dir, head_ref, f"cmp-head-{head_ref}")
+        return {
+            "repo_path": str(repo_dir),
+            "base": base_sha,
+            "ref": head_sha,
+            "pr_metadata": {
+                "kind": "compare",
+                "url": spec["url"],
+                "owner": owner,
+                "repo": repo,
+                "base_ref": base_ref,
+                "head_ref": head_ref,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+            },
+        }
+
+    if kind == "branch":
+        branch = spec["branch"]
+        default_branch = _detect_default_branch(owner, repo, repo_dir)
+        head_sha = _fetch_ref_sha(repo_dir, branch, f"branch-{branch}")
+        if branch == default_branch:
+            # Default branch -> full broad_blind (or targeted_scenario) scan, not pr_diff
+            return {
+                "repo_path": str(repo_dir),
+                "base": None,
+                "ref": head_sha,
+                "pr_metadata": None,
+            }
+        base_sha = _fetch_ref_sha(repo_dir, default_branch, f"default-{default_branch}")
+        return {
+            "repo_path": str(repo_dir),
+            "base": base_sha,
+            "ref": head_sha,
+            "pr_metadata": {
+                "kind": "branch",
+                "url": spec["url"],
+                "owner": owner,
+                "repo": repo,
+                "base_ref": default_branch,
+                "head_ref": branch,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+            },
+        }
+
+    raise ValueError(f"Unsupported remote spec kind: {kind!r}")
 
 
 def build_pr_verdict(report: dict) -> dict:
