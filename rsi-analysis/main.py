@@ -442,7 +442,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             if _shard_scope is not None
             else (prod_paths if prod_paths else (comparison.paths if comparison else []))
         )
-        candidates = plan_paths(repo, set(active_changed) if comparison else changed_set)
+        candidates = [] if investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
         context = {
             "scenario": scenario,
             "investigation_mode": investigation_mode,
@@ -458,7 +458,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             ),
             **({"pr_metadata": pr_metadata} if pr_metadata else {}),
             "candidate_paths": candidates,
-            "contract_leads": contract_leads(repo, set(active_changed) if comparison else changed_set),
+            "contract_leads": {} if investigation_mode == "pr_diff" else contract_leads(repo, changed_set),
             **({"scenario_leads": scenario_leads(sources, scenario)} if scenario else {}),
             "lifecycle_phases": LIFECYCLE_PHASES,
             "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},

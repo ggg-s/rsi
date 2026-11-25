@@ -177,7 +177,7 @@ class Repository:
             ["git", "--no-pager", "--no-replace-objects", "-C", self.path, *args],
             stdout=stdout,
             stderr=subprocess.PIPE,
-            timeout=20,
+            timeout=90,
         )
         if result.returncode not in allowed:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
