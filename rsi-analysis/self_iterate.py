@@ -19,11 +19,13 @@ import csv
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from convergence import _unwrap_json_envelope
 from method_library import MethodLibrary
@@ -224,6 +226,163 @@ def _atomic_copy(src: Path, dst: Path) -> None:
             os.unlink(tmp)
 
 
+def diagnose_runs(
+    report_paths: list[Path],
+    *,
+    suite_scorecard: dict | None = None,
+) -> dict:
+    """Automatically diagnose protocol, flow, and method gaps from reports and optional suite scorecard."""
+    protocol_errors: Counter[str] = Counter()
+    protocol_examples: dict[str, list[str]] = {}
+    flow_issues: list[dict] = []
+    method_issues: list[dict] = []
+    loaded_count = 0
+
+    for path in report_paths:
+        if not path.is_file():
+            continue
+        try:
+            rep = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        loaded_count += 1
+        label = path.name
+        stats = rep.get("analysis_stats") or {}
+        ctrl_errs = int(stats.get("controller_errors") or 0)
+        inv_status = rep.get("investigation_status")
+        reason = rep.get("interruption_reason")
+
+        for corr in rep.get("pending_corrections") or []:
+            raw_err = str(corr.get("error") or "").strip()
+            if not raw_err:
+                continue
+            # Normalize dynamic IDs/numbers into stable error signatures
+            sig = re.sub(r"\b(?:target|upstream):R\d+\b", "<READ_ID>", raw_err)
+            sig = re.sub(r"\b\d+\b", "<N>", sig)[:140]
+            protocol_errors[sig] += 1
+            protocol_examples.setdefault(sig, [])
+            if label not in protocol_examples[sig]:
+                protocol_examples[sig].append(label)
+
+        if inv_status != "converged" or ctrl_errs >= 5:
+            flow_issues.append({
+                "report": label,
+                "investigation_status": inv_status,
+                "interruption_reason": reason,
+                "controller_errors": ctrl_errs,
+                "rounds": int(rep.get("model_rounds") or 0),
+                "open_issues": int((rep.get("issue_summary") or {}).get("open") or 0),
+            })
+
+    if suite_scorecard is not None:
+        for case in suite_scorecard.get("cases") or []:
+            outcome = case.get("outcome")
+            if outcome in ("MISS", "PARTIAL_OTHER_DEFECT", "FALSE_POSITIVE"):
+                method_issues.append({
+                    "case_id": case.get("case_id"),
+                    "outcome": outcome,
+                    "expected": case.get("expected_decision"),
+                    "actual": case.get("actual_decision"),
+                    "rounds": case.get("rounds"),
+                    "controller_errors": case.get("controller_errors"),
+                })
+
+    action_items: list[dict] = []
+    for sig, count in protocol_errors.most_common(5):
+        action_items.append({
+            "layer": "protocol",
+            "priority": "high" if count >= 3 else "medium",
+            "symptom": sig,
+            "count": count,
+            "affected_reports": protocol_examples.get(sig, []),
+            "suggested_action": "Inspect evidence_protocol.py / lifecycle.py normalization or field-path error hint for this recurring validation error.",
+        })
+    for item in flow_issues:
+        action_items.append({
+            "layer": "flow",
+            "priority": "high" if item["investigation_status"] != "converged" else "medium",
+            "symptom": f"{item['report']}: status={item['investigation_status']} reason={item['interruption_reason']} errors={item['controller_errors']}",
+            "affected_reports": [item["report"]],
+            "suggested_action": "Inspect convergence.py repair isolation, sharding budget, or self-convergence handoff.",
+        })
+    for item in method_issues:
+        action_items.append({
+            "layer": "method",
+            "priority": "high",
+            "symptom": f"{item['case_id']}: outcome={item['outcome']} (expected={item['expected']}, actual={item['actual']})",
+            "affected_cases": [item["case_id"]],
+            "suggested_action": (
+                "Analyze missed bug mechanism and distill a domain-agnostic method/directive update (never overfit names)."
+                if item["outcome"] != "FALSE_POSITIVE"
+                else "Tighten countercheck/guard verification to eliminate false positive on clean PR."
+            ),
+        })
+
+    return {
+        "reports_analyzed": loaded_count,
+        "protocol_error_signatures": [
+            {"signature": sig, "count": cnt, "reports": protocol_examples.get(sig, [])}
+            for sig, cnt in protocol_errors.most_common(10)
+        ],
+        "flow_issues": flow_issues,
+        "method_issues": method_issues,
+        "action_items": action_items,
+    }
+
+
+def validate_worktree_patch(
+    repo_root: Path,
+    patch_path: Path,
+    *,
+    run_tests: bool = True,
+) -> dict:
+    """Validate a candidate code/prompt patch inside an isolated git worktree without touching HEAD."""
+    reasons: list[str] = []
+    tests_ok = True
+    if not patch_path.is_file():
+        return {"passed": False, "tests_ok": False, "reasons": [f"Patch file not found: {patch_path}"]}
+
+    with TemporaryDirectory(prefix="rsi_wt_") as tmp_dir:
+        wt_path = Path(tmp_dir) / "worktree"
+        added = False
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(wt_path), "HEAD"],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode != 0:
+                reasons.append(f"Failed to create isolated git worktree: {proc.stderr.strip()}")
+                return {"passed": False, "tests_ok": False, "reasons": reasons}
+            added = True
+
+            ap = subprocess.run(
+                ["git", "-C", str(wt_path), "apply", str(patch_path.resolve())],
+                capture_output=True, text=True, timeout=30,
+            )
+            if ap.returncode != 0:
+                reasons.append(f"Candidate patch failed to apply cleanly: {ap.stderr.strip()}")
+                return {"passed": False, "tests_ok": False, "reasons": reasons}
+
+            if run_tests:
+                test_dir = wt_path / "rsi-analysis" if (wt_path / "rsi-analysis").is_dir() else wt_path
+                env = {**os.environ, "PYTHONPATH": str(test_dir)}
+                tp = subprocess.run(
+                    [sys.executable, "-m", "unittest", "discover", "-s", str(test_dir), "-p", "test_*.py"],
+                    capture_output=True, text=True, env=env, timeout=180,
+                )
+                tests_ok = tp.returncode == 0
+                if not tests_ok:
+                    tail = "\n".join((tp.stderr or tp.stdout).splitlines()[-8:])
+                    reasons.append(f"Worktree unit tests failed:\n{tail}")
+        finally:
+            if added:
+                subprocess.run(
+                    ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)],
+                    capture_output=True, text=True, timeout=60,
+                )
+    return {"passed": len(reasons) == 0, "tests_ok": tests_ok, "reasons": reasons}
+
+
 def evaluate_gate(
     methods_base: Path,
     current_store: Path,
@@ -231,8 +390,12 @@ def evaluate_gate(
     *,
     baseline_score: dict | None = None,
     candidate_score: dict | None = None,
+    baseline_suite: dict | None = None,
+    candidate_suite: dict | None = None,
     mock_gate_path: Path | None = None,
     mock_hardening_root: Path | None = None,
+    worktree_patch: Path | None = None,
+    repo_root: Path | None = None,
     run_tests: bool = True,
     promote: bool = False,
     log_path: Path | None = None,
@@ -291,6 +454,32 @@ def evaluate_gate(
             if cand_hits < base_hits:
                 reasons.append(f"Recall regressed: candidate hits={cand_hits} < baseline hits={base_hits}")
 
+    # 4. Rolling/regression benchmark suite A/B gate (when suite scorecards are provided)
+    if candidate_suite is not None:
+        suite_fp = int(candidate_suite.get("false_positives") or 0)
+        if suite_fp > 0:
+            reasons.append(f"Benchmark suite false-positive hard gate violated: false_positives={suite_fp}")
+        if baseline_suite is not None:
+            base_rec = float(baseline_suite.get("recall") or 0.0)
+            cand_rec = float(candidate_suite.get("recall") or 0.0)
+            if cand_rec < base_rec:
+                reasons.append(f"Benchmark suite recall regressed: candidate={cand_rec} < baseline={base_rec}")
+            base_err = int(baseline_suite.get("total_controller_errors") or 0)
+            cand_err = int(candidate_suite.get("total_controller_errors") or 0)
+            if cand_err > base_err:
+                reasons.append(
+                    f"Benchmark suite controller_errors regressed: candidate={cand_err} > baseline={base_err}"
+                )
+
+    # 5. Isolated git worktree code/prompt patch gate (optional)
+    worktree_res: dict | None = None
+    if worktree_patch is not None and not reasons:
+        worktree_res = validate_worktree_patch(
+            repo_root or HERE.parent, worktree_patch, run_tests=run_tests
+        )
+        if not worktree_res["passed"]:
+            reasons.extend(worktree_res["reasons"])
+
     passed = len(reasons) == 0
     decision = "promoted" if (passed and promote) else ("passed_dry_run" if passed else "rejected")
     generation = _next_generation(log_path) if log_path else 1
@@ -320,6 +509,9 @@ def evaluate_gate(
         ),
         "baseline_score": baseline_score,
         "candidate_score": candidate_score,
+        **({"baseline_suite": baseline_suite} if baseline_suite is not None else {}),
+        **({"candidate_suite": candidate_suite} if candidate_suite is not None else {}),
+        **({"worktree_gate": worktree_res} if worktree_res is not None else {}),
     }
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -366,11 +558,19 @@ def main(argv: list[str] | None = None) -> int:
     p_gate.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
     p_gate.add_argument("--baseline-score", type=Path, help="Optional baseline score JSON")
     p_gate.add_argument("--candidate-score", type=Path, help="Optional candidate score JSON")
+    p_gate.add_argument("--baseline-suite", type=Path, help="Optional baseline benchmark suite scorecard JSON")
+    p_gate.add_argument("--candidate-suite", type=Path, help="Optional candidate benchmark suite scorecard JSON")
+    p_gate.add_argument("--worktree-patch", type=Path, help="Optional code/prompt patch validated in isolated git worktree")
     p_gate.add_argument("--mock-gate", type=Path, help="Optional rsi-mock v8.5+ gate.json that must mine clean")
     p_gate.add_argument("--mock-hardening-root", type=Path, help="Optional path to rsi-mock/mock-hardening")
     p_gate.add_argument("--skip-tests", action="store_true", help="Skip unittest discovery")
     p_gate.add_argument("--promote", action="store_true", help="Atomically promote candidate to --methods-store on pass")
     p_gate.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
+
+    p_diag = sub.add_parser("diagnose", help="Automatically diagnose protocol, flow, and method gaps from reports")
+    p_diag.add_argument("--reports", type=Path, nargs="+", required=True, help="Report JSON file(s) or directory")
+    p_diag.add_argument("--suite-scorecard", type=Path, help="Optional benchmark_suite.py grade JSON")
+    p_diag.add_argument("--output", type=Path, help="Optional path to write diagnosis JSON")
 
     p_hist = sub.add_parser("history", help="Print evolution ledger from iteration_log.jsonl")
     p_hist.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
@@ -412,15 +612,36 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "diagnose":
+        paths: list[Path] = []
+        for entry in args.reports:
+            if entry.is_dir():
+                paths.extend(sorted(entry.glob("*_report.json")))
+            else:
+                paths.append(entry)
+        sc_suite = json.loads(args.suite_scorecard.read_text(encoding="utf-8")) if args.suite_scorecard else None
+        diag = diagnose_runs(paths, suite_scorecard=sc_suite)
+        out = json.dumps(diag, ensure_ascii=False, indent=2)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(out + "\n", encoding="utf-8")
+        print(out)
+        return 0
+
     if args.command == "gate":
         base_sc = json.loads(args.baseline_score.read_text(encoding="utf-8")) if args.baseline_score else None
         cand_sc = json.loads(args.candidate_score.read_text(encoding="utf-8")) if args.candidate_score else None
+        base_su = json.loads(args.baseline_suite.read_text(encoding="utf-8")) if args.baseline_suite else None
+        cand_su = json.loads(args.candidate_suite.read_text(encoding="utf-8")) if args.candidate_suite else None
         res = evaluate_gate(
             args.methods_base,
             args.methods_store,
             args.candidate_store,
             baseline_score=base_sc,
             candidate_score=cand_sc,
+            baseline_suite=base_su,
+            candidate_suite=cand_su,
+            worktree_patch=args.worktree_patch,
             mock_gate_path=args.mock_gate,
             mock_hardening_root=args.mock_hardening_root,
             run_tests=not args.skip_tests,

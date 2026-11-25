@@ -1,0 +1,172 @@
+"""Unit tests for the complete RSI outer loop (benchmark_suite.py + self_iterate.py)."""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from benchmark_suite import grade_case_report, summarize_suite_grades, verify_causal_pair
+from self_iterate import diagnose_runs, evaluate_gate, validate_worktree_patch
+
+
+class RSIClosedLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.methods_base = Path(__file__).with_name("methods.json")
+
+    def test_verify_causal_pair_rejects_inverted_timeline_and_no_overlap(self):
+        # Inverted timeline (like #20856 created 12 days BEFORE #21949) must be rejected
+        bad_time = verify_causal_pair(
+            {"merged": True, "created_at": "2026-11-16T04:00:00Z", "merged_at": "2026-11-17T13:00:00Z"},
+            {"title": "[BugFix] old fix", "created_at": "2026-11-04T03:00:00Z", "merged_at": "2026-11-24T03:00:00Z"},
+            ["pkg/a.py"],
+            ["pkg/a.py"],
+        )
+        self.assertFalse(bad_time["valid"])
+        self.assertIn("temporal_order_violated_created_at", bad_time["reasons"])
+
+        # No production file overlap (only tests overlap) must be rejected
+        no_overlap = verify_causal_pair(
+            {"merged": True, "created_at": "2026-11-01T00:00:00Z", "merged_at": "2026-11-02T00:00:00Z"},
+            {"title": "[BugFix] unrelated", "created_at": "2026-11-05T00:00:00Z", "merged_at": "2026-11-06T00:00:00Z"},
+            ["pkg/a.py", "tests/test_a.py"],
+            ["pkg/b.py", "tests/test_a.py"],
+        )
+        self.assertFalse(no_overlap["valid"])
+        self.assertIn("no_production_file_overlap", no_overlap["reasons"])
+
+        # True causal pair passes
+        good = verify_causal_pair(
+            {"merged": True, "created_at": "2026-11-01T00:00:00Z", "merged_at": "2026-11-02T00:00:00Z"},
+            {"title": "[BugFix] fix a", "created_at": "2026-11-05T00:00:00Z", "merged_at": "2026-11-06T00:00:00Z"},
+            ["pkg/a.py", "tests/test_a.py"],
+            ["pkg/a.py"],
+        )
+        self.assertTrue(good["valid"])
+        self.assertEqual(good["overlap_files"], ["pkg/a.py"])
+
+    def test_strict_grading_and_diagnose_runs_clusters_protocol_flow_and_method_gaps(self):
+        pos_case = {
+            "id": "pr-100",
+            "kind": "pr_positive",
+            "expected_decision": "REQUEST_CHANGES",
+            "ground_truth": {"overlap_files": ["pkg/sched.py"], "is_revert": False},
+        }
+        neg_case = {
+            "id": "pr-200-clean",
+            "kind": "pr_negative",
+            "expected_decision": "APPROVE",
+            "ground_truth": {"prod_files": ["pkg/clean.py"]},
+        }
+
+        rep_miss = {
+            "investigation_status": "interrupted",
+            "interruption_reason": "no_new_state_or_tool_requests",
+            "model_rounds": 21,
+            "analysis_stats": {"controller_errors": 6, "current_run_repair_calls": 2},
+            "issue_summary": {"open": 1, "supported": 0, "refuted": 0, "blocked": 0},
+            "pr_verdict": {"decision": "APPROVE"},
+            "issues": [],
+            "pending_corrections": [
+                {"error": "Evidence must contain a valid read_id"},
+                {"error": "Evidence must contain a valid read_id"},
+                {"error": "Evidence must contain a valid read_id"},
+            ],
+        }
+        rep_clean = {
+            "investigation_status": "converged",
+            "model_rounds": 12,
+            "analysis_stats": {"controller_errors": 0, "current_run_repair_calls": 0},
+            "pr_verdict": {"decision": "APPROVE"},
+            "issues": [],
+            "pending_corrections": [],
+        }
+
+        p1 = self.root / "pr-100_report.json"
+        p2 = self.root / "pr-200-clean_report.json"
+        p1.write_text(json.dumps(rep_miss), encoding="utf-8")
+        p2.write_text(json.dumps(rep_clean), encoding="utf-8")
+
+        suite_sc = summarize_suite_grades([
+            grade_case_report(rep_miss, pos_case),
+            grade_case_report(rep_clean, neg_case),
+        ])
+        self.assertEqual(suite_sc["recall"], 0.0)
+        self.assertEqual(suite_sc["false_positives"], 0)
+        self.assertEqual(suite_sc["missed_case_ids"], ["pr-100"])
+
+        diag = diagnose_runs([p1, p2], suite_scorecard=suite_sc)
+        self.assertEqual(diag["reports_analyzed"], 2)
+        self.assertEqual(diag["protocol_error_signatures"][0]["count"], 3)
+        self.assertEqual(len(diag["flow_issues"]), 1)
+        self.assertEqual(len(diag["method_issues"]), 1)
+        layers = {item["layer"] for item in diag["action_items"]}
+        self.assertEqual(layers, {"protocol", "flow", "method"})
+
+    def test_ab_suite_gate_and_isolated_worktree_patch_validation(self):
+        # Create a mini git repo to test isolated git worktree patch verification
+        repo_dir = self.root / "mini_repo"
+        repo_dir.mkdir()
+        def git(*args):
+            subprocess.run(["git", *args], cwd=str(repo_dir), check=True, capture_output=True)
+
+        git("init", "-b", "main")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        (repo_dir / "mod.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+        (repo_dir / "test_mod.py").write_text(
+            "import unittest\nfrom mod import val\n"
+            "class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(val(), 2)\n",
+            encoding="utf-8",
+        )
+        git("add", ".")
+        git("commit", "-m", "base")
+
+        patch_file = self.root / "fix.patch"
+        patch_file.write_text(
+            "diff --git a/mod.py b/mod.py\n"
+            "--- a/mod.py\n"
+            "+++ b/mod.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def val():\n"
+            "-    return 1\n"
+            "+    return 2\n",
+            encoding="utf-8",
+        )
+
+        wt_res = validate_worktree_patch(repo_dir, patch_file, run_tests=True)
+        self.assertTrue(wt_res["passed"])
+        # Original working tree must remain completely untouched
+        self.assertIn("return 1", (repo_dir / "mod.py").read_text(encoding="utf-8"))
+
+        # Test A/B suite gate rejects recall regression or controller_errors increase
+        live_store = self.root / "live.json"
+        cand_store = self.root / "cand.json"
+        cand_store.write_text("[]\n", encoding="utf-8")
+
+        bad = evaluate_gate(
+            self.methods_base, live_store, cand_store,
+            baseline_suite={"recall": 0.8, "false_positives": 0, "total_controller_errors": 2},
+            candidate_suite={"recall": 0.6, "false_positives": 0, "total_controller_errors": 5},
+            run_tests=False, promote=True,
+        )
+        self.assertFalse(bad["passed"])
+        self.assertFalse(live_store.exists())
+
+        good = evaluate_gate(
+            self.methods_base, live_store, cand_store,
+            baseline_suite={"recall": 0.8, "false_positives": 0, "total_controller_errors": 2},
+            candidate_suite={"recall": 1.0, "false_positives": 0, "total_controller_errors": 0},
+            worktree_patch=patch_file, repo_root=repo_dir,
+            run_tests=False, promote=True,
+        )
+        self.assertTrue(good["passed"])
+        self.assertTrue(good["worktree_gate"]["passed"])
+        self.assertTrue(live_store.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

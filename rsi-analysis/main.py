@@ -908,7 +908,9 @@ def main():
             upstream = None
             if upstream_path:
                 upstream = stack.enter_context(open_repository(upstream_path, args.upstream_ref, name="upstream", kind=upstream_kind))
-            return run_analysis(args, repo, upstream, pr_metadata=pr_metadata)
+            if pr_metadata is not None:
+                return run_analysis(args, repo, upstream, pr_metadata=pr_metadata)
+            return run_analysis(args, repo, upstream)
     except (OSError, ValueError, subprocess.TimeoutExpired, shutil.Error) as error:
         print(f"rsi-analysis: {error}", file=sys.stderr)
         return 1
