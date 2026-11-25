@@ -184,6 +184,11 @@ def checked_record(sources, raw, *, issue):
                 "evidence": citations(sources, check.get("evidence"), required=True)}
             if check["outcome"] == "refutes" and status != "refuted":
                 raise ValueError("A countercheck that refutes this hypothesis must be recorded as refuted")
+        if raw.get("attribution") not in (None, ""):
+            attr = raw["attribution"]
+            if attr not in ("introduced_by_pr", "amplified_by_pr", "pre_existing"):
+                raise ValueError("attribution must be introduced_by_pr, amplified_by_pr or pre_existing")
+            row["attribution"] = attr
     else:
         row["boundaries"] = [text_field(entry, "boundary") for entry in
                              items(raw.get("boundaries", []), "boundaries", minimum=int(status == "checked"), maximum=16)]
@@ -306,7 +311,7 @@ def state_summary(issues, coverage):
     def summary(row):
         result = {key: row[key] for key in ("status", "observation", "id", "phase", "question",
                                            "configuration", "resource", "next_read", "blocker", "boundaries",
-                                           "observed_modes", "decision", "initial_question", "initial_resource",
+                                           "observed_modes", "attribution", "decision", "initial_question", "initial_resource",
                                            "initial_configuration", "next_evidence", "reopen_reason") if key in row}
         if "countercheck" in row:
             result["countercheck"] = {**row["countercheck"], "evidence": [

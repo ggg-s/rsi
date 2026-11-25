@@ -23,6 +23,7 @@ from lifecycle_survey import survey_lifecycle
 from method_library import MethodLibrary
 from model_context import INVESTIGATION_TOOL, compact_messages
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads
+from pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from repository import Comparison, Sources, discover_vllm_sources, open_repository
 
 
@@ -306,7 +307,7 @@ def merge_stage_reviews(saved, incoming):
 
 def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=None, previous_release=None,
             community=None, library=None, max_seconds=None, max_stagnant_rounds=None,
-            checkpoint=None, resume=False, legacy_fixed_rounds=False):
+            checkpoint=None, resume=False, legacy_fixed_rounds=False, pr_metadata=None):
     prompt = Path(__file__).with_name("analyze.md").read_text(encoding="utf-8")
     patterns = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf-8"))
     library = library or MethodLibrary(Path(__file__).with_name("methods.json"), Path(__file__).with_name("learned_methods.json"))
@@ -367,12 +368,19 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
     }
     if not legacy_fixed_rounds:
         candidates = plan_paths(repo, changed_set)
+        investigation_mode = (
+            "pr_diff"
+            if comparison is not None
+            else ("targeted_scenario" if scenario else "broad_blind")
+        )
         context = {
             "scenario": scenario,
-            "investigation_mode": "targeted_scenario" if scenario else "broad_blind",
+            "investigation_mode": investigation_mode,
             "scope": "joint_runtime" if upstream else "target_snapshot",
             "snapshots": snapshots,
             "comparison": comparison.description if comparison else None,
+            **({"changed_paths": comparison.paths[:80]} if comparison else {}),
+            **({"pr_metadata": pr_metadata} if pr_metadata else {}),
             "candidate_paths": candidates,
             "contract_leads": contract_leads(repo, changed_set),
             **({"scenario_leads": scenario_leads(sources, scenario)} if scenario else {}),
@@ -384,6 +392,21 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         }
         extra_tools["get_evidence"] = lambda read_id, start, end: evidence_excerpt(sources, read_id, start, end)
         converge_prompt = Path(__file__).with_name("converge.md").read_text(encoding="utf-8")
+        if investigation_mode == "pr_diff":
+            converge_prompt += (
+                "\n\n## PR / Diff Stability Directive (investigation_mode=pr_diff)\n"
+                "A diff comparison (PR or branch comparison) was automatically detected. Anchor your review "
+                "on changed_paths using read_change together with full-file target and baseline reads:\n"
+                "1. Focus deeply on the request-lifecycle phases touched or transitively impacted by the diff "
+                "(callers, consumers, shared state/locks/buffers, cleanup/rollback paths). Mark clearly "
+                "unaffected lifecycle phases not_applicable with a brief code-backed note rather than "
+                "scanning unrelated subsystems.\n"
+                "2. Compare target against baseline to attribute every issue accurately via optional "
+                "attribution: 'introduced_by_pr', 'amplified_by_pr', or 'pre_existing'.\n"
+                "3. Prioritize PR regression hazards: broken caller/consumer contracts or signatures, "
+                "asymmetric null/cleanup/rollback guards on new branches, boundary/edge-case regressions, "
+                "and unintended interactions with async/parallel/speculative/offload modes.\n"
+            )
         if scenario:
             converge_prompt += (
                 "\n\n## Targeted Scenario Directive (investigation_mode=targeted_scenario)\n"
@@ -402,7 +425,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 "misconfigured, or mutually exclusive), explain why and recommend concrete parameter "
                 "adjustments, plus any missing config-time validation guard if the framework fails silently.\n"
             )
-        else:
+        elif investigation_mode == "broad_blind":
             converge_prompt += (
                 "\n\n## Broad Blind Lifecycle Mode-Coverage Directive (investigation_mode=broad_blind)\n"
                 "No specific startup command was supplied. Do not stop at a single default happy path per "
@@ -426,6 +449,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         report["analysis_mode"] = comparison.mode if comparison else "snapshot"
         if comparison:
             report["comparison"] = comparison.description
+            report["changed_paths"] = comparison.paths
+            report["pr_verdict"] = build_pr_verdict(report)
+        if pr_metadata:
+            report["pr_metadata"] = pr_metadata
         return report
     lifecycle = None
     saved_reviews = {}
@@ -767,6 +794,14 @@ def main():
     if args.model_timeout is not None and args.model_timeout <= 0:
         parser.error("--model-timeout must be positive")
     try:
+        pr_metadata = None
+        pr_spec = parse_pr_spec(args.repository)
+        if pr_spec is not None:
+            fetched = fetch_pr_checkout(pr_spec)
+            args.repository = fetched["repo_path"]
+            args.base = args.base or fetched["base"]
+            args.ref = args.ref or fetched["ref"]
+            pr_metadata = fetched["pr_metadata"]
         with ExitStack() as stack:
             pair = discover_vllm_sources(args.repository) if not args.upstream else None
             target_path, upstream_path = pair or (args.repository, args.upstream)
@@ -815,7 +850,7 @@ def run_analysis(args, repo, upstream):
                      previous_release=args.previous_release, community=community, library=library,
                      max_seconds=args.max_seconds or None,
                      max_stagnant_rounds=args.max_stagnant_rounds or None,
-                     checkpoint=args.checkpoint, resume=args.resume)
+                     checkpoint=args.checkpoint, resume=args.resume, pr_metadata=pr_metadata)
     report["model_provider"] = args.provider
     report["model_configuration"] = {"model": model.model}
     if args.provider in ("codex", "antigravity"):
