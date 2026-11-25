@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -24,6 +25,13 @@ from method_library import MethodLibrary
 from model_context import INVESTIGATION_TOOL, compact_messages
 from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads
 from pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
+from pr_sharding import (
+    cluster_pr_paths,
+    extract_changed_symbols,
+    find_untouched_consumers,
+    merge_shard_reports,
+    split_production_paths,
+)
 from repository import Comparison, Sources, discover_vllm_sources, open_repository
 
 
@@ -307,7 +315,8 @@ def merge_stage_reviews(saved, incoming):
 
 def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=None, previous_release=None,
             community=None, library=None, max_seconds=None, max_stagnant_rounds=None,
-            checkpoint=None, resume=False, legacy_fixed_rounds=False, pr_metadata=None):
+            checkpoint=None, resume=False, legacy_fixed_rounds=False, pr_metadata=None,
+            model_factory=None, _shard_scope=None):
     prompt = Path(__file__).with_name("analyze.md").read_text(encoding="utf-8")
     patterns = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf-8"))
     library = library or MethodLibrary(Path(__file__).with_name("methods.json"), Path(__file__).with_name("learned_methods.json"))
@@ -367,22 +376,108 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         for name, snapshot in sources.repositories.items()
     }
     if not legacy_fixed_rounds:
-        candidates = plan_paths(repo, changed_set)
         investigation_mode = (
             "pr_diff"
             if comparison is not None
             else ("targeted_scenario" if scenario else "broad_blind")
         )
+        prod_paths, non_prod_paths = split_production_paths(comparison.paths) if comparison else ([], [])
+        if (
+            investigation_mode == "pr_diff"
+            and _shard_scope is None
+            and not resume
+            and len(prod_paths) > 6
+            and model_factory is not None
+        ):
+            clusters = cluster_pr_paths(prod_paths, max_clusters=4)
+            if len(clusters) >= 2:
+                per_shard_turns = max(20, (max_turns // len(clusters)) + 10) if max_turns else None
+
+                def _run_shard(cluster):
+                    shard_ckpt = None
+                    if checkpoint is not None:
+                        ckpt_p = Path(checkpoint)
+                        shard_ckpt = ckpt_p.with_name(f"{ckpt_p.stem}_{cluster['shard_id']}{ckpt_p.suffix}")
+                    with ExitStack() as shard_stack:
+                        s_repo = shard_stack.enter_context(
+                            open_repository(repo.source_info["path"], repo.commit, kind=repo.source_info["kind"])
+                        )
+                        s_up = None
+                        if upstream is not None:
+                            s_up = shard_stack.enter_context(
+                                open_repository(
+                                    upstream.source_info["path"],
+                                    upstream.commit,
+                                    name="upstream",
+                                    kind=upstream.source_info["kind"],
+                                )
+                            )
+                        s_cmp = Comparison(s_repo, base or previous_release, previous_release=bool(previous_release))
+                        s_syms = extract_changed_symbols(s_cmp, cluster["paths"])
+                        s_consumers = find_untouched_consumers(s_repo, set(s_cmp.paths), s_syms)
+                        s_rep = analyze(
+                            s_repo,
+                            model_factory(),
+                            per_shard_turns,
+                            upstream=s_up,
+                            scenario=scenario,
+                            base=base,
+                            previous_release=previous_release,
+                            community=community,
+                            library=library,
+                            max_seconds=max_seconds,
+                            max_stagnant_rounds=max_stagnant_rounds,
+                            checkpoint=shard_ckpt,
+                            resume=False,
+                            pr_metadata=pr_metadata,
+                            _shard_scope={
+                                "shard_id": cluster["shard_id"],
+                                "subsystem": cluster["subsystem"],
+                                "paths": cluster["paths"],
+                                "changed_symbols": s_syms,
+                                "untouched_consumers": s_consumers,
+                            },
+                        )
+                        return {**cluster, "untouched_consumers": s_consumers, "report": s_rep}
+
+                with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
+                    shard_results = list(pool.map(_run_shard, clusters))
+                return merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
+
+        active_changed = (
+            _shard_scope["paths"]
+            if _shard_scope is not None
+            else (prod_paths if prod_paths else (comparison.paths if comparison else []))
+        )
+        changed_symbols = (
+            _shard_scope["changed_symbols"]
+            if _shard_scope is not None and "changed_symbols" in _shard_scope
+            else (extract_changed_symbols(comparison, active_changed) if comparison else [])
+        )
+        untouched_consumers = (
+            _shard_scope["untouched_consumers"]
+            if _shard_scope is not None and "untouched_consumers" in _shard_scope
+            else (find_untouched_consumers(repo, set(comparison.paths), changed_symbols) if comparison else [])
+        )
+        candidates = plan_paths(repo, set(active_changed) if comparison else changed_set)
         context = {
             "scenario": scenario,
             "investigation_mode": investigation_mode,
             "scope": "joint_runtime" if upstream else "target_snapshot",
             "snapshots": snapshots,
             "comparison": comparison.description if comparison else None,
-            **({"changed_paths": comparison.paths[:80]} if comparison else {}),
+            **({"changed_paths": active_changed[:80]} if comparison else {}),
+            **({"non_production_changed_count": len(non_prod_paths)} if comparison and non_prod_paths else {}),
+            **({"changed_symbols": changed_symbols} if changed_symbols else {}),
+            **({"untouched_external_consumers": untouched_consumers} if untouched_consumers else {}),
+            **(
+                {"shard_scope": {"shard_id": _shard_scope["shard_id"], "subsystem": _shard_scope["subsystem"]}}
+                if _shard_scope is not None
+                else {}
+            ),
             **({"pr_metadata": pr_metadata} if pr_metadata else {}),
             "candidate_paths": candidates,
-            "contract_leads": contract_leads(repo, changed_set),
+            "contract_leads": contract_leads(repo, set(active_changed) if comparison else changed_set),
             **({"scenario_leads": scenario_leads(sources, scenario)} if scenario else {}),
             "lifecycle_phases": LIFECYCLE_PHASES,
             "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
@@ -406,10 +501,12 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 "3. Prioritize PR regression hazards: broken caller/consumer contracts or signatures, "
                 "asymmetric null/cleanup/rollback guards on new branches, boundary/edge-case regressions, "
                 "and unintended interactions with async/parallel/speculative/offload modes.\n"
-                "4. Granularity/scope migration check: whenever a PR shifts a property (e.g., dtype, format, "
-                "block size, stride, or mode) from a global/shared config to a per-layer, per-group, or "
-                "per-owner spec, search BEYOND changed_paths for untouched downstream consumers (such as "
-                "allocation, reshape, or execution paths) that still read the old global config.\n"
+                "4. Granularity/scope migration & minimal heterogeneous counterexample check: inspect "
+                "untouched_external_consumers (files OUTSIDE changed_paths that reference changed_symbols). "
+                "Whenever a PR shifts a property (e.g., dtype, format, block size, stride, or quant mode) "
+                "from a global/shared config to a per-layer, per-group, or per-owner spec, test a minimal "
+                "heterogeneous pair (e.g., main/target layer=A while draft/secondary layer=B) through BOTH "
+                "changed_paths and untouched_external_consumers to catch mixed-spec mismatches.\n"
             )
         if scenario:
             converge_prompt += (
@@ -836,16 +933,19 @@ def main():
 
 
 def run_analysis(args, repo, upstream, pr_metadata=None):
-    if args.provider == "codex":
-        model = CodexModel(args.model, timeout=args.model_timeout or 180,
-                           reasoning_effort=args.reasoning_effort, base_url=args.codex_base_url)
-    elif args.provider == "antigravity":
-        model = AntigravityModel(args.model, timeout=args.model_timeout or 180,
-                                 reasoning_effort=args.reasoning_effort)
-    else:
+    def make_model():
+        if args.provider == "codex":
+            return CodexModel(args.model, timeout=args.model_timeout or 180,
+                              reasoning_effort=args.reasoning_effort, base_url=args.codex_base_url)
+        if args.provider == "antigravity":
+            return AntigravityModel(args.model, timeout=args.model_timeout or 180,
+                                    reasoning_effort=args.reasoning_effort)
         model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
         model_name = args.model or os.getenv("RSI_MODEL", "")
-        model = ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"), timeout=args.model_timeout or 90, json_mode=args.json_mode)
+        return ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"),
+                         timeout=args.model_timeout or 90, json_mode=args.json_mode)
+
+    model = make_model()
     scenario = text_field(args.scenario, "scenario") if args.scenario is not None else None
     library = MethodLibrary(Path(__file__).with_name("methods.json"), args.methods_store)
     community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget,
@@ -854,7 +954,8 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
                      previous_release=args.previous_release, community=community, library=library,
                      max_seconds=args.max_seconds or None,
                      max_stagnant_rounds=args.max_stagnant_rounds or None,
-                     checkpoint=args.checkpoint, resume=args.resume, pr_metadata=pr_metadata)
+                     checkpoint=args.checkpoint, resume=args.resume, pr_metadata=pr_metadata,
+                     model_factory=make_model)
     report["model_provider"] = args.provider
     report["model_configuration"] = {"model": model.model}
     if args.provider in ("codex", "antigravity"):

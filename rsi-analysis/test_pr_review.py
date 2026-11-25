@@ -138,6 +138,86 @@ class PRReviewTests(unittest.TestCase):
             self.assertEqual(report["issues"][0]["attribution"], "introduced_by_pr")
             self.assertEqual(report["pr_verdict"]["decision"], "NEEDS_DYNAMIC_VERIFY")
 
+    def test_large_pr_auto_extracts_untouched_consumers_and_shards_map_reduce(self):
+        from pr_sharding import cluster_pr_paths, split_production_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=str(repo_dir), check=True, capture_output=True)
+
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+
+            # Create 8 production files across 2 subsystems + 1 untouched external consumer + 1 test file
+            for rel, content in [
+                ("pkg/attn/a1.py", "def build_cache_spec(cfg):\n    return cfg.global_cache_dtype\n"),
+                ("pkg/attn/a2.py", "def helper_a2():\n    return 1\n"),
+                ("pkg/attn/a3.py", "def helper_a3():\n    return 2\n"),
+                ("pkg/attn/a4.py", "def helper_a4():\n    return 3\n"),
+                ("pkg/worker/w1.py", "def run_worker():\n    return 1\n"),
+                ("pkg/worker/w2.py", "def run_worker2():\n    return 2\n"),
+                ("pkg/worker/w3.py", "def run_worker3():\n    return 3\n"),
+                ("pkg/consumer/reshape.py", "def reshape_cache(cfg, spec):\n    return cfg.global_cache_dtype, build_cache_spec(cfg)\n"),
+                ("tests/test_attn.py", "def test_dummy():\n    assert True\n"),
+            ]:
+                p = repo_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "base")
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo_dir), text=True).strip()
+
+            # PR modifies 7 production files across 2 subsystems + 1 test file (leaving pkg/consumer/reshape.py untouched!)
+            for rel, content in [
+                ("pkg/attn/a1.py", "def build_cache_spec(cfg, layer_dtype):\n    return layer_dtype\n"),
+                ("pkg/attn/a2.py", "def helper_a2():\n    return 11\n"),
+                ("pkg/attn/a3.py", "def helper_a3():\n    return 22\n"),
+                ("pkg/attn/a4.py", "def helper_a4():\n    return 33\n"),
+                ("pkg/worker/w1.py", "def run_worker():\n    return 11\n"),
+                ("pkg/worker/w2.py", "def run_worker2():\n    return 22\n"),
+                ("pkg/worker/w3.py", "def run_worker3():\n    return 33\n"),
+                ("tests/test_attn.py", "def test_dummy():\n    assert 1 == 1\n"),
+            ]:
+                (repo_dir / rel).write_text(content, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "large refactor")
+
+            prod, non_prod = split_production_paths([
+                "pkg/attn/a1.py", "pkg/attn/a2.py", "pkg/attn/a3.py", "pkg/attn/a4.py",
+                "pkg/worker/w1.py", "pkg/worker/w2.py", "pkg/worker/w3.py", "tests/test_attn.py",
+            ])
+            self.assertEqual(len(prod), 7)
+            self.assertEqual(non_prod, ["tests/test_attn.py"])
+            self.assertEqual(len(cluster_pr_paths(prod)), 2)
+
+            seen_shards = []
+
+            def make_fake_model():
+                class ShardModel:
+                    def respond(self, messages):
+                        ctx = json.loads(messages[1]["content"])
+                        seen_shards.append(ctx)
+                        return json.dumps({"calls": [{"tool": "list_files", "args": {}}]})
+                return ShardModel()
+
+            community = Community(enabled=False)
+            with open_repository(repo_dir) as repo:
+                report = analyze(
+                    repo, make_fake_model(), 10, base=base_sha, community=community,
+                    model_factory=make_fake_model,
+                )
+
+            self.assertTrue(report["pr_sharding"]["enabled"])
+            self.assertEqual(report["pr_sharding"]["shard_count"], 2)
+            # The pkg/attn shard must automatically surface untouched external consumer pkg/consumer/reshape.py!
+            attn_ctx = next(c for c in seen_shards if c.get("shard_scope", {}).get("subsystem") == "pkg/attn")
+            consumer_paths = [row["path"] for row in attn_ctx.get("untouched_external_consumers", [])]
+            self.assertIn("pkg/consumer/reshape.py", consumer_paths)
+
 
 if __name__ == "__main__":
     unittest.main()
