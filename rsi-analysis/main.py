@@ -27,6 +27,7 @@ from paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, sc
 from pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from pr_sharding import (
     cluster_pr_paths,
+    extract_changed_line_ranges,
     extract_changed_symbols,
     find_untouched_consumers,
     merge_shard_reports,
@@ -414,7 +415,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                             )
                         s_cmp = Comparison(s_repo, base or previous_release, previous_release=bool(previous_release))
                         s_syms = extract_changed_symbols(s_cmp, cluster["paths"])
-                        s_consumers = find_untouched_consumers(s_repo, set(s_cmp.paths), s_syms)
+                        s_ranges = extract_changed_line_ranges(s_cmp, s_cmp.paths)
+                        s_consumers = find_untouched_consumers(s_repo, set(s_cmp.paths), s_syms, changed_ranges=s_ranges)
                         s_rep = analyze(
                             s_repo,
                             model_factory(),
@@ -457,7 +459,16 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         untouched_consumers = (
             _shard_scope["untouched_consumers"]
             if _shard_scope is not None and "untouched_consumers" in _shard_scope
-            else (find_untouched_consumers(repo, set(comparison.paths), changed_symbols) if comparison else [])
+            else (
+                find_untouched_consumers(
+                    repo,
+                    set(comparison.paths),
+                    changed_symbols,
+                    changed_ranges=extract_changed_line_ranges(comparison, comparison.paths),
+                )
+                if comparison
+                else []
+            )
         )
         candidates = plan_paths(repo, set(active_changed) if comparison else changed_set)
         context = {

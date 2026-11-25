@@ -28,6 +28,36 @@ _GENERIC_SYMBOLS = frozenset({
 _DEF_RE = re.compile(r"^[+-]\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]{5,})\b")
 _ATTR_ASSIGN_RE = re.compile(r"^[+-]\s*self\.([A-Za-z_][A-Za-z0-9_]{6,})\s*(?::[^=]+)?=")
 _ATTR_ACCESS_RE = re.compile(r"\.([a-z][a-z0-9_]{7,})\b")
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def extract_changed_line_ranges(comparison, paths: list[str], *, pad: int = 15) -> dict[str, list[tuple[int, int]]]:
+    """Return modified target-side line ranges (padded by ±pad) per changed file."""
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for path in paths:
+        if not is_production_path(path):
+            continue
+        file_ranges: list[tuple[int, int]] = []
+        offset = 0
+        while offset is not None and offset < 2400:
+            try:
+                chunk = comparison.read_change(path, offset=offset)
+            except (ValueError, KeyError, OSError):
+                break
+            for line in chunk.get("lines") or ():
+                m = _HUNK_RE.match(line)
+                if m:
+                    start = int(m.group(1))
+                    count = int(m.group(2)) if m.group(2) is not None else 1
+                    file_ranges.append((max(1, start - pad), start + max(count, 1) + pad))
+            offset = chunk.get("next_offset")
+        if file_ranges:
+            ranges[path] = file_ranges
+    return ranges
+
+
+def _in_ranges(line: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(lo <= line <= hi for lo, hi in ranges)
 
 
 def is_production_path(path: str) -> bool:
@@ -95,41 +125,48 @@ def find_untouched_consumers(
     changed_set: set[str],
     symbols: list[str],
     *,
+    changed_ranges: dict[str, list[tuple[int, int]]] | None = None,
     limit: int = 16,
 ) -> list[dict]:
-    """Find production files OUTSIDE `changed_set` that reference symbols changed by the PR."""
+    """Find untouched production consumers referencing changed symbols (including untouched functions inside large changed files)."""
     if not symbols:
         return []
     pattern = "|".join(re.escape(sym) for sym in symbols)
     compiled = [(sym, re.compile(r"\b" + re.escape(sym) + r"\b")) for sym in symbols]
-    by_path: dict[str, dict] = {}
-    for hit in repo.grep(pattern, ["-E"], SOURCE_GLOBS, per_file=6):
+    by_region: dict[tuple[str, int], dict] = {}
+    for hit in repo.grep(pattern, ["-E"], SOURCE_GLOBS, per_file=10):
         path = hit["path"]
-        if path in changed_set or not is_production_path(path):
+        line_no = int(hit["line"])
+        if not is_production_path(path):
             continue
+        if path in changed_set:
+            if changed_ranges is None or _in_ranges(line_no, changed_ranges.get(path, [])):
+                continue
         preview = hit["preview"].strip()
         if preview.startswith(("#", "//", "*")):
             continue
         matched = [sym for sym, rx in compiled if rx.search(preview)]
         if not matched:
             continue
-        slot = by_path.get(path)
+        region_key = (path, line_no // 60 if path in changed_set else 0)
+        slot = by_region.get(region_key)
         if slot is None:
-            by_path[path] = {
+            by_region[region_key] = {
                 "path": path,
-                "line": hit["line"],
+                "line": line_no,
+                "same_file_untouched_region": path in changed_set,
                 "matched_symbols": list(matched),
                 "preview": preview[:160],
-                "_score": len(matched) * 4 + site_score(hit),
+                "_score": len(matched) * 4 + site_score(hit) + (2 if path in changed_set else 0),
             }
         else:
             for sym in matched:
                 if sym not in slot["matched_symbols"]:
                     slot["matched_symbols"].append(sym)
                     slot["_score"] += 3
-    ranked = sorted(by_path.values(), key=lambda row: (-row["_score"], row["path"]))
+    ranked = sorted(by_region.values(), key=lambda row: (-row["_score"], row["path"], row["line"]))
     return [
-        {k: row[k] for k in ("path", "line", "matched_symbols", "preview")}
+        {k: row[k] for k in ("path", "line", "same_file_untouched_region", "matched_symbols", "preview")}
         for row in ranked[:limit]
     ]
 

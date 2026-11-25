@@ -361,7 +361,15 @@ class Comparison:
         self.target = target
         self.mode = "release_to_release" if previous_release else "branch_from_merge_base"
         requested = target.git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").decode("ascii").strip()
-        base = requested if previous_release else target.git("merge-base", requested, target.commit).decode("ascii").strip()
+        if previous_release:
+            base = requested
+        else:
+            try:
+                base = target.git("merge-base", requested, target.commit).decode("ascii").strip()
+            except ValueError:
+                # Shallow PR checkouts may not reach a common ancestor beyond fetch depth;
+                # fall back directly to the pinned base commit.
+                base = requested
         self.baseline = Repository(target.path, base, "baseline")
         self.description = {"mode": self.mode, "requested_ref": revision, "requested_commit": requested,
                             "baseline_commit": base, "target_commit": target.commit}
