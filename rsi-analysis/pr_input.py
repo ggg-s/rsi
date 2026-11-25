@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -116,12 +117,15 @@ def _ensure_cached_bare_repo(owner: str, repo: str, cache_root: Path | None = No
     repo_dir = root / f"{owner}__{repo}"
     remote_url = f"https://github.com/{owner}/{repo}.git"
     if not (repo_dir / ".git").exists() and not (repo_dir / "HEAD").exists():
-        _run_git(None, "clone", "--bare", "--filter=blob:none", remote_url, str(repo_dir))
+        # Bare init + shallow full-blob fetch: downloads only the PR/branch commits
+        # in seconds while keeping all file blobs local so `git grep` runs in milliseconds.
+        _run_git(None, "init", "--bare", str(repo_dir))
+        _run_git(repo_dir, "remote", "add", "origin", remote_url)
     return repo_dir
 
 
 def _fetch_ref_sha(repo_dir: Path, ref_name: str, local_tag: str) -> str:
-    """Fetch a branch name, tag, or commit SHA from origin and return its resolved commit SHA."""
+    """Fetch a branch name, tag, or commit SHA from origin (full blobs, shallow depth) and return its commit SHA."""
     safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", local_tag)
     for refspec in (
         f"refs/heads/{ref_name}:refs/rsi/{safe_tag}",
@@ -129,7 +133,7 @@ def _fetch_ref_sha(repo_dir: Path, ref_name: str, local_tag: str) -> str:
         ref_name,
     ):
         try:
-            _run_git(repo_dir, "fetch", "--no-tags", "origin", refspec)
+            _run_git(repo_dir, "fetch", "--no-tags", "--depth=20", "origin", refspec)
             target = f"refs/rsi/{safe_tag}" if ":" in refspec else "FETCH_HEAD"
             return _run_git(repo_dir, "rev-parse", f"{target}^{{commit}}")
         except subprocess.CalledProcessError:
@@ -157,7 +161,16 @@ def fetch_pr_checkout(spec: dict, *, cache_root: Path | None = None) -> dict:
     """Fetch a GitHub PR, compare range, or branch into a local cached bare Git repo."""
     owner, repo = spec["owner"], spec["repo"]
     kind = spec.get("kind", "pr")
-    repo_dir = _ensure_cached_bare_repo(owner, repo, cache_root)
+    root = cache_root or (Path.home() / ".cache" / "rsi-analysis" / "pr_repos")
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / f"{owner}__{repo}.lock"
+    with lock_path.open("a", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        return _fetch_pr_checkout_locked(spec, root, owner, repo, kind)
+
+
+def _fetch_pr_checkout_locked(spec: dict, root: Path, owner: str, repo: str, kind: str) -> dict:
+    repo_dir = _ensure_cached_bare_repo(owner, repo, root)
 
     if kind == "pr":
         number = spec["number"]
@@ -169,16 +182,16 @@ def fetch_pr_checkout(spec: dict, *, cache_root: Path | None = None) -> dict:
         if not base_sha or not head_sha:
             raise ValueError(f"GitHub PR {owner}/{repo}#{number} did not return base/head SHAs")
 
-        _run_git(repo_dir, "fetch", "--no-tags", "origin", f"refs/pull/{number}/head:refs/rsi/pr-{number}-head")
+        _run_git(repo_dir, "fetch", "--no-tags", "--depth=20", "origin", f"refs/pull/{number}/head:refs/rsi/pr-{number}-head")
         base_ref = base_info.get("ref")
         try:
             _run_git(repo_dir, "rev-parse", "--verify", f"{base_sha}^{{commit}}")
         except subprocess.CalledProcessError:
             try:
-                _run_git(repo_dir, "fetch", "--no-tags", "origin", base_sha)
+                _run_git(repo_dir, "fetch", "--no-tags", "--depth=20", "origin", base_sha)
             except subprocess.CalledProcessError:
                 if base_ref:
-                    _run_git(repo_dir, "fetch", "--no-tags", "origin", f"refs/heads/{base_ref}:refs/rsi/pr-{number}-base")
+                    _run_git(repo_dir, "fetch", "--no-tags", "--depth=20", "origin", f"refs/heads/{base_ref}:refs/rsi/pr-{number}-base")
 
         resolved_head = _run_git(repo_dir, "rev-parse", f"refs/rsi/pr-{number}-head")
         return {

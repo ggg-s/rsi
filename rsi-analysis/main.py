@@ -825,13 +825,13 @@ def main():
             upstream = None
             if upstream_path:
                 upstream = stack.enter_context(open_repository(upstream_path, args.upstream_ref, name="upstream", kind=upstream_kind))
-            return run_analysis(args, repo, upstream)
+            return run_analysis(args, repo, upstream, pr_metadata=pr_metadata)
     except (OSError, ValueError, subprocess.TimeoutExpired, shutil.Error) as error:
         print(f"rsi-analysis: {error}", file=sys.stderr)
         return 1
 
 
-def run_analysis(args, repo, upstream):
+def run_analysis(args, repo, upstream, pr_metadata=None):
     if args.provider == "codex":
         model = CodexModel(args.model, timeout=args.model_timeout or 180,
                            reasoning_effort=args.reasoning_effort, base_url=args.codex_base_url)
