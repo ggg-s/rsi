@@ -1,0 +1,14 @@
+# Local workspaces, extracted source snapshots, downloads, and reports
+downloads/
+sources/
+reports/
+rsi-mock/
+
+# OS / Editor / Python artifacts
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.lock
