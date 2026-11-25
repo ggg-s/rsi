@@ -406,6 +406,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 "3. Prioritize PR regression hazards: broken caller/consumer contracts or signatures, "
                 "asymmetric null/cleanup/rollback guards on new branches, boundary/edge-case regressions, "
                 "and unintended interactions with async/parallel/speculative/offload modes.\n"
+                "4. Granularity/scope migration check: whenever a PR shifts a property (e.g., dtype, format, "
+                "block size, stride, or mode) from a global/shared config to a per-layer, per-group, or "
+                "per-owner spec, search BEYOND changed_paths for untouched downstream consumers (such as "
+                "allocation, reshape, or execution paths) that still read the old global config.\n"
             )
         if scenario:
             converge_prompt += (
