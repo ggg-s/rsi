@@ -41,6 +41,7 @@ def _default_run_analysis(
     provider: str = "antigravity",
     model_name: str | None = None,
     base_ref: str | None = None,
+    previous_release: str | None = None,
     target_ref: str | None = None,
     upstream: Path | None = None,
     scenario: str | None = None,
@@ -48,6 +49,9 @@ def _default_run_analysis(
     timeout: int = 1800,
 ) -> Path:
     """Invoke `main.py` as a subprocess and write its JSON report to `report_out`."""
+    ckpt_path = report_out.with_suffix(".ckpt.json")
+    if ckpt_path.exists():
+        ckpt_path.unlink()
     cmd = [
         sys.executable,
         str(HERE / "main.py"),
@@ -58,11 +62,15 @@ def _default_run_analysis(
         provider,
         "--community",
         community,
+        "--checkpoint",
+        str(ckpt_path),
     ]
     if model_name:
         cmd.extend(["--model", model_name])
     if base_ref:
         cmd.extend(["--base", base_ref])
+    elif previous_release:
+        cmd.extend(["--previous-release", previous_release])
     if target_ref:
         cmd.extend(["--ref", target_ref])
     if upstream:
@@ -70,6 +78,7 @@ def _default_run_analysis(
     if scenario:
         cmd.extend(["--scenario", scenario])
 
+    print(f"[inner_loop] running main.py -> {report_out.name} (ckpt={ckpt_path.name})", file=sys.stderr, flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -96,6 +105,7 @@ def run_inner_loop(
     provider: str = "antigravity",
     model_name: str | None = None,
     base_ref: str | None = None,
+    previous_release: str | None = None,
     target_ref: str | None = None,
     upstream: Path | None = None,
     scenario: str | None = None,
@@ -125,6 +135,7 @@ def run_inner_loop(
             provider=provider,
             model_name=model_name,
             base_ref=base_ref,
+            previous_release=previous_release,
             target_ref=target_ref,
             upstream=upstream,
             scenario=scenario,
@@ -140,9 +151,11 @@ def run_inner_loop(
         round_dir.mkdir(parents=True, exist_ok=True)
 
         # Stage 1: Static analysis with current live methods_store
+        print(f"[inner_loop] round {iteration}/{max_iterations} stage 1/5: static analysis", file=sys.stderr, flush=True)
         baseline_report = _run_analyzer(methods_store, round_dir / "baseline_report.json")
 
         # Stage 2: Dynamic reproduction & verification in isolated repo copy
+        print(f"[inner_loop] round {iteration}/{max_iterations} stage 2/5: auto_repro verification", file=sys.stderr, flush=True)
         repro = verify_report(
             report_path=baseline_report,
             target_repo=target_repo,
@@ -193,6 +206,7 @@ def run_inner_loop(
             break
 
         # Stage 3: Reflection & candidate method adjustment
+        print(f"[inner_loop] round {iteration}/{max_iterations} stage 3/5: reflection & evolution", file=sys.stderr, flush=True)
         candidate_store = round_dir / "candidate_learned_methods.json"
         reflection = reflect_and_evolve(
             report_path=verified_report_path,
@@ -213,6 +227,7 @@ def run_inner_loop(
             break
 
         # Stage 4: Re-run static analysis with candidate_store & score against verified manifest
+        print(f"[inner_loop] round {iteration}/{max_iterations} stage 4/5: candidate re-analysis", file=sys.stderr, flush=True)
         candidate_report = _run_analyzer(candidate_store, round_dir / "candidate_report.json")
         candidate_score = score_run(candidate_report, manifest_path, target=target_label)
         round_record["candidate_report"] = str(candidate_report)
@@ -272,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Model name for analysis, probe synthesis, and reflection")
     parser.add_argument("--base", dest="base_ref", help="Optional git base ref for PR/branch diff analysis")
+    parser.add_argument("--previous-release", dest="previous_release", help="Optional git ref for direct diff without merge-base")
     parser.add_argument("--ref", dest="target_ref", help="Optional git target ref")
     parser.add_argument("--upstream", type=Path, help="Optional upstream repository path")
     parser.add_argument("--scenario", help="Optional deployment scenario hint")
@@ -296,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         provider=args.provider,
         model_name=args.model,
         base_ref=args.base_ref,
+        previous_release=args.previous_release,
         target_ref=args.target_ref,
         upstream=args.upstream,
         scenario=args.scenario,

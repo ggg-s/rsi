@@ -57,8 +57,16 @@ def resolve_executor(
     if executor != "auto":
         raise ValueError(f"Unsupported executor: {executor}")
 
-    pkgs = mock_runtime_pkgs or Path("/workspace/rsi-mock/mock-runtime/mock_packages")
-    hardening = mock_hardening_root or Path("/workspace/rsi-mock/mock-hardening")
+    pkgs = mock_runtime_pkgs or (
+        Path("/workspace/rsi-mock/mock-runtime/mock_packages")
+        if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
+        else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
+    )
+    hardening = mock_hardening_root or (
+        Path("/workspace/rsi-mock/mock-hardening")
+        if Path("/workspace/rsi-mock/mock-hardening").is_dir()
+        else HERE.parent / "rsi-mock/mock-hardening"
+    )
     vllm = vllm_src or Path("/vllm-workspace/vllm")
 
     is_vllm_ascend = (target_repo / "vllm_ascend").is_dir()
@@ -388,14 +396,24 @@ def verify_report(
                         if not has_patch:
                             raise RuntimeError("rsimock executor requires a non-empty fix_patch")
                         gate_out = case_dir / "gate.json"
+                        default_pkgs = (
+                            Path("/workspace/rsi-mock/mock-runtime/mock_packages")
+                            if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
+                            else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
+                        )
+                        default_hard = (
+                            Path("/workspace/rsi-mock/mock-hardening")
+                            if Path("/workspace/rsi-mock/mock-hardening").is_dir()
+                            else HERE.parent / "rsi-mock/mock-hardening"
+                        )
                         exec_res = run_rsimock_closed_loop(
                             pr_id=case_id,
                             pr_repo=target_repo,
                             case_script=script_path,
                             fix_patch=patch_path,
                             gate_out=gate_out,
-                            mock_runtime_pkgs=mock_runtime_pkgs or Path("/workspace/rsi-mock/mock-runtime/mock_packages"),
-                            mock_hardening_root=mock_hardening_root or Path("/workspace/rsi-mock/mock-hardening"),
+                            mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
+                            mock_hardening_root=mock_hardening_root or default_hard,
                             vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
                         )
                     else:
@@ -403,6 +421,11 @@ def verify_report(
                             target_repo=target_repo,
                             case_script=script_path,
                             fix_patch=patch_path if has_patch else None,
+                        )
+                    before_st = str((exec_res.get("before_fix") or {}).get("status") or "").upper()
+                    if before_st == "ERROR" and attempt < max(1, max_attempts):
+                        raise RuntimeError(
+                            f"Probe returned status=ERROR: {(exec_res.get('before_fix') or {}).get('detail', '')}"
                         )
                     last_err = None
                     break
