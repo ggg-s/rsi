@@ -229,6 +229,32 @@ class AutoReproTests(unittest.TestCase):
                 "local",
             )
 
+    def test_select_verification_level_routing(self) -> None:
+        from mock_bridge import triage_issue
+
+        # 1. Hardware-only -> L4 skip_hardware
+        hw_issue = {"phase": "kv_transfer", "question": "hccl multistream deadlock on 910B"}
+        p_hw = auto_repro.select_verification_level(hw_issue, triage_issue(hw_issue), "rsimock")
+        self.assertEqual((p_hw["level"], p_hw["execution_mode"]), ("L4", "skip_hardware"))
+
+        # 2. HTTP / ingress with live serve -> L3; without live serve -> L2 fallback
+        http_issue = {"phase": "ingress", "question": "router X-data-parallel-rank header dropped on /v1/completions"}
+        p_l3 = auto_repro.select_verification_level(
+            http_issue, triage_issue(http_issue), "rsimock", http_serve_available=True
+        )
+        self.assertEqual((p_l3["level"], p_l3["execution_mode"]), ("L3", "rsimock_http"))
+        p_l2_fb = auto_repro.select_verification_level(
+            http_issue, triage_issue(http_issue), "rsimock", http_serve_available=False
+        )
+        self.assertEqual((p_l2_fb["level"], p_l2_fb["execution_mode"]), ("L2", "rsimock_module"))
+
+        # 3. KV offload under rsimock -> L2; under local -> L1
+        kv_issue = {"phase": "kv_transfer", "question": "kv offload block sync race"}
+        p_kv_mock = auto_repro.select_verification_level(kv_issue, triage_issue(kv_issue), "rsimock")
+        self.assertEqual((p_kv_mock["level"], p_kv_mock["execution_mode"]), ("L2", "rsimock_module"))
+        p_kv_local = auto_repro.select_verification_level(kv_issue, triage_issue(kv_issue), "local")
+        self.assertEqual((p_kv_local["level"], p_kv_local["execution_mode"]), ("L1", "local_unit"))
+
 
 if __name__ == "__main__":
     unittest.main()

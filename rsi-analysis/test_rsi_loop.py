@@ -405,6 +405,109 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertEqual(json.loads(live_store.read_text(encoding="utf-8")), [])
         self.assertEqual(len(json.loads(cand_store.read_text(encoding="utf-8"))), 2)
 
+    def test_necessity_gate_and_skip_merge_add_dedup(self) -> None:
+        from self_iterate import assess_evolution_necessity, evolve_candidate
+
+        existing_rule = {
+            "method_id": "symmetry_and_sibling_parity",
+            "id": "sibling_backend_stream_sync_parity",
+            "phases": ["kv_transfer", "prefill"],
+            "when": "当统一调度层封装多个同级存储后端，且流同步屏障被限定在单一后端名称分支内时。",
+            "countercheck": "若同级后端已自行执行等价流同步，则不构成竞态。",
+            "example": "同步拉取前仅对单一后端同步计算流，遗漏同级后端导致块清零覆盖。",
+            "steps": ["定位按后端名称分支执行计算流同步的调用点。", "枚举同级后端检查是否遗漏流同步。"],
+            "sources": [{"case_id": "pr-22488"}],
+            "validation": "mock_verified",
+        }
+
+        # 1. Necessity gate: already covered + 0 FP + clean flow -> SKIP
+        covered_packet = {
+            "confirmed_issues": [{
+                "id": "I1",
+                "phase": "kv_transfer",
+                "question": "统一调度层封装多个同级存储后端时，流同步屏障限定在单一后端名称分支内导致遗漏流同步",
+                "decision": "同步拉取前仅对单一后端同步计算流，遗漏同级后端",
+            }],
+            "refuted_false_positives": [],
+            "missed_confirmed_ids": [],
+            "diagnosis": {"flow_issues": []},
+            "existing_refinements": [existing_rule],
+        }
+        nec_skip = assess_evolution_necessity(covered_packet)
+        self.assertFalse(nec_skip["needed"])
+        self.assertEqual(nec_skip["recommended_action"], "SKIP")
+
+        # 2. Necessity gate: any refuted FP or missed bug -> EVOLVE
+        fp_packet = {**covered_packet, "refuted_false_positives": [{"id": "I2", "phase": "prefill"}]}
+        nec_evolve = assess_evolution_necessity(fp_packet)
+        self.assertTrue(nec_evolve["needed"])
+        self.assertEqual(nec_evolve["recommended_action"], "EVOLVE")
+
+        # 3. SKIP / MERGE / ADD semantic dedup in evolve_candidate
+        live_store = self.root / "dedup_live.json"
+        live_store.write_text(json.dumps([existing_rule], ensure_ascii=False, indent=2), encoding="utf-8")
+        cand_store = self.root / "dedup_cand.json"
+
+        proposals = [
+            # Near-duplicate under a different ID -> auto SKIP (no rule bloat)
+            {
+                "method_id": "symmetry_and_sibling_parity",
+                "case_ids": ["pr-dup"],
+                "refinement": {
+                    "id": "duplicate_backend_sync_rule",
+                    "phases": ["kv_transfer", "prefill"],
+                    "when": "当统一调度层封装多个同级存储后端，且流同步屏障被限定在单一后端名称分支内时。",
+                    "countercheck": "若同级后端已自行执行等价流同步，则不构成竞态。",
+                    "example": "同步拉取前仅对单一后端同步计算流，遗漏同级后端。",
+                    "steps": ["定位按后端名称分支执行计算流同步的调用点。", "枚举同级后端检查是否遗漏流同步。"],
+                },
+            },
+            # Explicit MERGE strengthening existing rule with a new step -> merges into existing ID
+            {
+                "action": "MERGE",
+                "target_id": "sibling_backend_stream_sync_parity",
+                "method_id": "symmetry_and_sibling_parity",
+                "case_ids": ["pr-23195"],
+                "refinement": {
+                    "id": "sibling_backend_stream_sync_parity",
+                    "phases": ["kv_transfer", "decode"],
+                    "when": "同级存储后端流同步屏障一致性检查。",
+                    "countercheck": "若目标块未参与异步清零则无竞态。",
+                    "example": "补充 decode 阶段核对。",
+                    "steps": ["核对异步加载线程是否跨线程持有独立计算流上下文。"],
+                },
+            },
+            # Brand-new orthogonal pattern -> ADD
+            {
+                "action": "ADD",
+                "method_id": "cursor_and_flow_conservation",
+                "case_ids": ["pr-new"],
+                "refinement": {
+                    "id": "scale_compressed_block_stride",
+                    "phases": ["prefill"],
+                    "when": "Writing token-to-block mappings into a compressed cache table.",
+                    "countercheck": "Skip if table stride is already normalized to uncompressed block size.",
+                    "example": "Unscaled slot index overflows compressed block table.",
+                    "steps": ["Verify slot stride divides by compression ratio before indexing."],
+                },
+            },
+        ]
+
+        evo = evolve_candidate(proposals, self.methods_base, live_store, cand_store)
+        self.assertEqual(evo["rejected"], [])
+        self.assertEqual(len(evo["skipped_duplicates"]), 1)
+        self.assertEqual(evo["skipped_duplicates"][0]["matched_existing_id"], "sibling_backend_stream_sync_parity")
+        actions = {(a["id"], a["action"]) for a in evo["accepted"]}
+        self.assertIn(("sibling_backend_stream_sync_parity", "MERGE"), actions)
+        self.assertIn(("scale_compressed_block_stride", "ADD"), actions)
+
+        # Final candidate store has 2 rules (1 merged + 1 added, NOT 3!)
+        final_rules = json.loads(cand_store.read_text(encoding="utf-8"))
+        self.assertEqual(len(final_rules), 2)
+        merged = next(r for r in final_rules if r["id"] == "sibling_backend_stream_sync_parity")
+        self.assertEqual(len(merged["steps"]), 3)
+        self.assertIn("decode", merged["phases"])
+
 
 if __name__ == "__main__":
     unittest.main()

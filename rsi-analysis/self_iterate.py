@@ -156,6 +156,141 @@ def _load_proposals_from_model(
     return parsed
 
 
+def _tokenize_semantics(text: str) -> set[str]:
+    """Extract normalized English words and Chinese bigrams for lightweight semantic overlap checks."""
+    lowered = str(text or "").lower()
+    en_tokens = {tok for tok in re.findall(r"[a-z][a-z0-9_]{2,}", lowered)}
+    zh_runs = re.findall(r"[\u4e00-\u9fff]+", lowered)
+    zh_tokens: set[str] = set()
+    for run in zh_runs:
+        if len(run) == 1:
+            zh_tokens.add(run)
+        else:
+            for i in range(len(run) - 1):
+                zh_tokens.add(run[i : i + 2])
+    return en_tokens | zh_tokens
+
+
+def _jaccard_similarity(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = a | b
+    return round(len(a & b) / len(union), 4) if union else 0.0
+
+
+def _refinement_signature_tokens(entry: dict) -> set[str]:
+    blob = " ".join([
+        str(entry.get("id") or ""),
+        str(entry.get("when") or ""),
+        str(entry.get("countercheck") or ""),
+        " ".join(str(s) for s in (entry.get("steps") or [])),
+    ])
+    return _tokenize_semantics(blob)
+
+
+def assess_evolution_necessity(packet: dict) -> dict:
+    """Decide whether this run warrants modifying learned_methods.json (shared by inner & outer loops)."""
+    confirmed = packet.get("confirmed_issues") or []
+    refuted_fp = packet.get("refuted_false_positives") or []
+    missed = packet.get("missed_confirmed_ids") or []
+    diag = packet.get("diagnosis") or {}
+    flow_issues = diag.get("flow_issues") or []
+    existing = packet.get("existing_refinements") or []
+
+    if not confirmed and not refuted_fp and not missed:
+        return {"needed": False, "recommended_action": "SKIP", "reasons": ["no_verified_feedback"]}
+
+    reasons: list[str] = []
+    if missed:
+        reasons.append(f"missed_confirmed={len(missed)}")
+    if refuted_fp:
+        reasons.append(f"refuted_false_positives={len(refuted_fp)}")
+    if flow_issues:
+        reasons.append(f"flow_issues={len(flow_issues)}")
+
+    # Check whether confirmed issues represent a genuinely uncovered mechanism vs already covered by existing rules
+    uncovered_confirmed: list[str] = []
+    for issue in confirmed:
+        issue_phase = str(issue.get("phase") or "")
+        issue_tokens = _tokenize_semantics(" ".join([
+            str(issue.get("question") or ""),
+            str(issue.get("decision") or ""),
+            str(issue.get("observation") or ""),
+        ]))
+        best_sim = 0.0
+        for ex in existing:
+            ex_phases = set(ex.get("phases") or [])
+            if issue_phase and ex_phases and issue_phase not in ex_phases:
+                continue
+            sim = _jaccard_similarity(issue_tokens, _refinement_signature_tokens(ex))
+            if sim > best_sim:
+                best_sim = sim
+        if best_sim < 0.35:
+            uncovered_confirmed.append(str(issue.get("id") or ""))
+
+    if uncovered_confirmed:
+        reasons.append(f"novel_confirmed_patterns={uncovered_confirmed}")
+
+    if not reasons:
+        return {
+            "needed": False,
+            "recommended_action": "SKIP",
+            "reasons": ["all_confirmed_already_covered_with_zero_fp_and_clean_flow"],
+        }
+    return {"needed": True, "recommended_action": "EVOLVE", "reasons": reasons}
+
+
+def _find_semantic_match(
+    method_id: str,
+    refinement: dict,
+    existing_entries: list[dict],
+) -> tuple[dict | None, float]:
+    """Find the closest existing refinement under the same method_id by semantic similarity."""
+    cand_tokens = _refinement_signature_tokens(refinement)
+    cand_phases = set(refinement.get("phases") or [])
+    best_entry: dict | None = None
+    best_sim = 0.0
+    for ex in existing_entries:
+        if ex.get("method_id") != method_id:
+            continue
+        if ex.get("id") == refinement.get("id"):
+            return ex, 1.0
+        ex_phases = set(ex.get("phases") or [])
+        phase_overlap = bool(cand_phases & ex_phases) if (cand_phases and ex_phases) else True
+        sim = _jaccard_similarity(cand_tokens, _refinement_signature_tokens(ex))
+        if phase_overlap and sim > best_sim:
+            best_sim = sim
+            best_entry = ex
+    return best_entry, best_sim
+
+
+def _merge_refinement(existing: dict, incoming: dict) -> dict:
+    """Merge incoming steps/countercheck/phases into an existing refinement without bloating rule count."""
+    merged_phases = list(dict.fromkeys([*(existing.get("phases") or []), *(incoming.get("phases") or [])]))[:6]
+    merged_steps = list(existing.get("steps") or [])
+    for step in incoming.get("steps") or []:
+        step_tokens = _tokenize_semantics(step)
+        if not any(_jaccard_similarity(step_tokens, _tokenize_semantics(s)) >= 0.65 for s in merged_steps):
+            merged_steps.append(step)
+    merged_steps = merged_steps[:5]
+
+    existing_cc = str(existing.get("countercheck") or "").strip()
+    incoming_cc = str(incoming.get("countercheck") or "").strip()
+    if incoming_cc and _jaccard_similarity(_tokenize_semantics(existing_cc), _tokenize_semantics(incoming_cc)) < 0.65:
+        merged_cc = f"{existing_cc}；{incoming_cc}" if existing_cc else incoming_cc
+    else:
+        merged_cc = existing_cc or incoming_cc
+
+    return {
+        "id": existing["id"],
+        "phases": merged_phases or list(existing.get("phases") or []),
+        "when": str(existing.get("when") or incoming.get("when") or ""),
+        "steps": merged_steps,
+        "countercheck": merged_cc,
+        "example": str(existing.get("example") or incoming.get("example") or ""),
+    }
+
+
 def build_reflection_packet(
     report_path: Path,
     manifest_path: Path,
@@ -214,11 +349,18 @@ def build_reflection_packet(
 
     existing_entries = MethodLibrary(methods_base, current_store).load() if current_store.is_file() else []
     existing_summary = [
-        {"method_id": e.get("method_id"), "id": e.get("id"), "phases": e.get("phases"), "when": e.get("when")}
+        {
+            "method_id": e.get("method_id"),
+            "id": e.get("id"),
+            "phases": e.get("phases"),
+            "when": e.get("when"),
+            "countercheck": e.get("countercheck"),
+            "steps": e.get("steps"),
+        }
         for e in existing_entries
     ]
 
-    return {
+    packet = {
         "target": target,
         "scorecard": score,
         "confirmed_issues": confirmed_issues,
@@ -232,6 +374,8 @@ def build_reflection_packet(
         "allowed_phases": list(LIFECYCLE_PHASES),
         "existing_refinements": existing_summary,
     }
+    packet["evolution_necessity"] = assess_evolution_necessity(packet)
+    return packet
 
 
 def _build_reflection_proposer(provider: str, model_name: str | None):
@@ -259,14 +403,16 @@ def _build_reflection_proposer(provider: str, model_name: str | None):
             "1. From `confirmed_issues` and `missed_confirmed_ids`, distill general structural detection steps.\n"
             "2. From `refuted_false_positives`, distill stricter `countercheck` / guard-verification rules "
             "so future runs do NOT raise false positives on already-guarded code.\n"
-            "3. Avoid duplicating `existing_refinements` unless extending an existing refinement ID.\n"
+            "3. For each insight, explicitly decide `action`: 'SKIP' (already covered by `existing_refinements`), "
+            "'MERGE' (strengthen an existing refinement's `steps` or `countercheck` by setting `target_id` to its `id`), "
+            "or 'ADD' (genuinely new structural blind spot or FP pattern not covered by `existing_refinements`).\n"
             "STRICT ANTI-OVERFITTING RULES:\n"
             "- NEVER include specific model/project names (DeepSeek, Qwen, GLM, Llama, Mooncake, DSpark) "
             "or CamelCase class names.\n"
             "- `method_id` MUST be one of " + json.dumps(packet["allowed_method_ids"]) + ".\n"
             "- `phases` MUST be 1..6 distinct entries from " + json.dumps(packet["allowed_phases"]) + ".\n"
             "- Return ONLY a raw JSON array of objects: "
-            '[{"method_id": "...", "case_ids": ["..."], "refinement": '
+            '[{"action": "ADD|MERGE|SKIP", "target_id": "optional_existing_id", "method_id": "...", "case_ids": ["..."], "refinement": '
             '{"id": "snake_case_id", "phases": [...], "when": "...", "steps": ["..."], "countercheck": "...", "example": "..."}}].'
         )
         user_payload = dict(packet)
@@ -305,7 +451,8 @@ def reflect_and_evolve(
         methods_base=methods_base,
         current_store=current_store,
     )
-    if not packet["confirmed_issues"] and not packet["refuted_false_positives"] and not packet["missed_confirmed_ids"]:
+    necessity = packet.get("evolution_necessity") or assess_evolution_necessity(packet)
+    if not necessity.get("needed"):
         candidate_store.parent.mkdir(parents=True, exist_ok=True)
         if current_store.is_file():
             shutil.copy2(current_store, candidate_store)
@@ -313,28 +460,35 @@ def reflect_and_evolve(
             candidate_store.write_text("[]\n", encoding="utf-8")
         return {
             "skipped": True,
-            "reason": "no_verified_feedback_for_reflection",
+            "reason": ";".join(necessity.get("reasons") or ["evolution_not_needed"]),
+            "necessity": necessity,
             "attempts": 0,
             "candidate_store": str(candidate_store),
             "accepted": [],
+            "skipped_duplicates": [],
             "rejected": [],
             "packet_summary": {
-                "confirmed_count": 0,
-                "refuted_fp_count": 0,
-                "missed_confirmed_count": 0,
+                "confirmed_count": len(packet["confirmed_issues"]),
+                "refuted_fp_count": len(packet["refuted_false_positives"]),
+                "missed_confirmed_count": len(packet["missed_confirmed_ids"]),
             },
         }
 
     prop_fn = proposer or _build_reflection_proposer(provider, model_name)
     rejection_feedback: list[dict] | None = None
-    last_evo: dict = {"candidate_store": str(candidate_store), "accepted": [], "rejected": []}
+    last_evo: dict = {
+        "candidate_store": str(candidate_store),
+        "accepted": [],
+        "skipped_duplicates": [],
+        "rejected": [],
+    }
     attempts_used = 0
 
     for attempt in range(1, max(1, max_attempts) + 1):
         attempts_used = attempt
         proposals = prop_fn(packet, rejection_feedback)
         last_evo = evolve_candidate(proposals, methods_base, current_store, candidate_store)
-        if last_evo["accepted"] and not last_evo["rejected"]:
+        if (last_evo["accepted"] or last_evo.get("skipped_duplicates")) and not last_evo["rejected"]:
             break
         if last_evo["rejected"]:
             rejection_feedback = last_evo["rejected"]
@@ -342,10 +496,13 @@ def reflect_and_evolve(
             break
 
     return {
-        "skipped": False,
+        "skipped": not bool(last_evo["accepted"]),
+        "reason": None if last_evo["accepted"] else "all_proposals_skipped_or_rejected",
+        "necessity": necessity,
         "attempts": attempts_used,
         "candidate_store": last_evo["candidate_store"],
         "accepted": last_evo["accepted"],
+        "skipped_duplicates": last_evo.get("skipped_duplicates") or [],
         "rejected": last_evo["rejected"],
         "packet_summary": {
             "confirmed_count": len(packet["confirmed_issues"]),
@@ -362,8 +519,11 @@ def evolve_candidate(
     methods_base: Path,
     current_store: Path,
     candidate_store: Path,
+    *,
+    dedup_skip_threshold: float = 0.72,
+    dedup_merge_threshold: float = 0.45,
 ) -> dict:
-    """Apply proposals onto an isolated candidate store copy, enforcing anti-overfitting checks."""
+    """Apply proposals onto an isolated candidate store copy with SKIP/MERGE/ADD semantic dedup & anti-overfitting checks."""
     candidate_store.parent.mkdir(parents=True, exist_ok=True)
     if current_store.is_file():
         shutil.copy2(current_store, candidate_store)
@@ -371,17 +531,81 @@ def evolve_candidate(
         candidate_store.write_text("[]\n", encoding="utf-8")
 
     lib = MethodLibrary(methods_base, candidate_store)
-    accepted, rejected = [], []
+    accepted, skipped_duplicates, rejected = [], [], []
     for item in proposals:
         try:
+            if not isinstance(item, dict):
+                raise TypeError("Each proposal must be a JSON object")
+            raw_action = str(item.get("action") or "").strip().upper()
+            if raw_action == "SKIP":
+                skipped_duplicates.append({
+                    "method_id": item.get("method_id"),
+                    "id": (item.get("refinement") or {}).get("id"),
+                    "action": "SKIP",
+                    "reason": "proposer_marked_skip",
+                })
+                continue
+
             method_id = item["method_id"]
             refinement = item["refinement"]
             case_ids = item.get("case_ids") or ["verified-run"]
-            res = lib.record_local(method_id, refinement, case_ids)
+            existing_entries = lib.load()
+
+            # Resolve explicit MERGE target or semantic match against existing rules
+            target_id = str(item.get("target_id") or "").strip()
+            matched_entry: dict | None = None
+            similarity = 0.0
+            if target_id:
+                matched_entry = next(
+                    (e for e in existing_entries if e.get("method_id") == method_id and e.get("id") == target_id),
+                    None,
+                )
+                if matched_entry is not None:
+                    similarity = _jaccard_similarity(
+                        _refinement_signature_tokens(refinement),
+                        _refinement_signature_tokens(matched_entry),
+                    )
+            if matched_entry is None:
+                matched_entry, similarity = _find_semantic_match(method_id, refinement, existing_entries)
+
+            resolved_action = "ADD"
+            final_refinement = refinement
+            if matched_entry is not None:
+                is_same_id = matched_entry.get("id") == refinement.get("id")
+                if not is_same_id and raw_action != "MERGE" and similarity >= dedup_skip_threshold:
+                    skipped_duplicates.append({
+                        "method_id": method_id,
+                        "id": refinement.get("id"),
+                        "action": "SKIP",
+                        "matched_existing_id": matched_entry.get("id"),
+                        "similarity": similarity,
+                        "reason": "semantic_duplicate_of_existing_refinement",
+                    })
+                    continue
+                if raw_action == "MERGE" or (not is_same_id and similarity >= dedup_merge_threshold):
+                    resolved_action = "MERGE"
+                    final_refinement = _merge_refinement(matched_entry, refinement)
+                elif is_same_id:
+                    resolved_action = "MERGE"
+                    final_refinement = _merge_refinement(matched_entry, refinement)
+
+            res = lib.record_local(method_id, final_refinement, case_ids)
+            if not res["changed"]:
+                skipped_duplicates.append({
+                    "method_id": method_id,
+                    "id": final_refinement["id"],
+                    "action": "SKIP",
+                    "matched_existing_id": final_refinement["id"],
+                    "similarity": 1.0,
+                    "reason": "unchanged_after_merge",
+                })
+                continue
             accepted.append({
                 "method_id": method_id,
-                "id": refinement["id"],
+                "id": final_refinement["id"],
+                "action": resolved_action,
                 "changed": res["changed"],
+                **({"merged_into": matched_entry["id"], "similarity": similarity} if resolved_action == "MERGE" and matched_entry else {}),
             })
         except (KeyError, TypeError, ValueError) as exc:
             rejected.append({
@@ -391,6 +615,7 @@ def evolve_candidate(
     return {
         "candidate_store": str(candidate_store),
         "accepted": accepted,
+        "skipped_duplicates": skipped_duplicates,
         "rejected": rejected,
     }
 
@@ -899,13 +1124,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         cand_path = args.methods_store.with_name(f".candidate_{os.getpid()}_learned_methods.json")
         try:
-            proposals = _load_proposals_from_model(
-                args.report, args.manifest, target=args.target,
-                provider=args.provider, model_name=args.model, methods_base=args.methods_base,
+            evo = reflect_and_evolve(
+                report_path=args.report,
+                manifest_path=args.manifest,
+                methods_base=args.methods_base,
+                current_store=args.methods_store,
+                candidate_store=cand_path,
+                target=args.target,
+                provider=args.provider,
+                model_name=args.model,
             )
-            evo = evolve_candidate(proposals, args.methods_base, args.methods_store, cand_path)
-            if not evo["accepted"]:
-                print(json.dumps({"skipped": True, "reason": "no_accepted_refinements", "evolve": evo}, ensure_ascii=False, indent=2))
+            if evo.get("skipped") or not evo.get("accepted"):
+                print(json.dumps({"skipped": True, "reason": evo.get("reason") or "no_accepted_refinements", "evolve": evo}, ensure_ascii=False, indent=2))
                 return 0
             gate_res = evaluate_gate(
                 args.methods_base, args.methods_store, cand_path,

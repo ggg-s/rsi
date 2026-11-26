@@ -79,6 +79,74 @@ def resolve_executor(
     return "local"
 
 
+_L3_HTTP_CUES = (
+    "/v1/completions",
+    "/v1/chat/completions",
+    "vllm serve",
+    "openai_serving",
+    "api_server",
+    "http",
+    "ingress",
+    "router",
+    "x-data-parallel-rank",
+)
+
+
+def select_verification_level(
+    issue: dict,
+    triage: dict,
+    resolved_executor: str,
+    *,
+    http_serve_available: bool = False,
+) -> dict:
+    """Automatically choose L1/L2/L3/L4 verification level based on issue semantics and runtime capabilities."""
+    route = str(triage.get("route") or "")
+    if route == "real-npu":
+        return {
+            "level": "L4",
+            "execution_mode": "skip_hardware",
+            "reason": "real_npu_hardware_only",
+        }
+
+    phase = str(issue.get("phase") or "").lower()
+    blob = " ".join(
+        str(issue.get(k) or "")
+        for k in ("phase", "question", "resource", "configuration", "observation", "decision")
+    ).lower()
+    needs_http_l3 = phase == "ingress" or any(cue in blob for cue in _L3_HTTP_CUES)
+
+    if resolved_executor == "rsimock":
+        if needs_http_l3:
+            if http_serve_available:
+                return {
+                    "level": "L3",
+                    "execution_mode": "rsimock_http",
+                    "reason": "http_serving_or_router_lifecycle",
+                }
+            return {
+                "level": "L2",
+                "execution_mode": "rsimock_module",
+                "reason": "http_cues_fallback_to_L2_without_live_serve",
+            }
+        if route == "l4-and-real-npu":
+            return {
+                "level": "L1",
+                "execution_mode": "rsimock_module",
+                "reason": "deterministic_config_or_budget_guard_in_rsimock",
+            }
+        return {
+            "level": "L2",
+            "execution_mode": "rsimock_module",
+            "reason": "full_pr_repo_rsimock_closed_loop",
+        }
+
+    return {
+        "level": "L1",
+        "execution_mode": "local_unit",
+        "reason": "isolated_local_python_probe",
+    }
+
+
 def _extract_issue_snippets(target_repo: Path, issue: dict, max_files: int = 4, max_chars: int = 8000) -> list[dict]:
     """Read bounded source excerpts around files referenced in an issue's evidence/repair/call_chain."""
     paths_with_lines: dict[str, list[tuple[int, int]]] = {}
@@ -162,7 +230,9 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
         "`detail` (concise observed evidence), `entry` (module.symbol), `observed`, `expected`.\n"
         "4. If the target code genuinely does NOT have the bug, `run_e2e('before_fix')` MUST honestly return "
         "`status='NOT_TRIGGERED'`.\n"
-        "5. Return ONLY a raw JSON object: "
+        "5. Respect `verification_plan`: for L2/L3 `rsimock_*` runs, `torch`, `torch.npu`, `vllm`, and `vllm_ascend` "
+        "are ALREADY booted by `rsi-mock` — import them directly without installing global sys.meta_path stub finders.\n"
+        "6. Return ONLY a raw JSON object: "
         '{"case_script": "<python source>", "fix_patch": "<unified diff or empty string>", "entry": "<module.symbol>"}.'
     )
 
@@ -174,6 +244,7 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
                           "observation", "decision", "repair")
                 if k in issue
             },
+            "verification_plan": issue.get("_verification_plan") or {},
             "source_snippets": snippets,
         }
         if previous_error:
@@ -357,12 +428,16 @@ def verify_report(
 
         issue_id = str(issue.get("id") or f"I{idx}").strip()
         triage = triage_issue(issue)
+        http_serve_available = bool(os.getenv("RSI_MOCK_SERVE_URL"))
+        level_plan = select_verification_level(
+            issue, triage, resolved_executor, http_serve_available=http_serve_available
+        )
         case_id = f"{target_label}-{issue_id.lower()}"
         case_dir = cases_dir / case_id
         case_dir.mkdir(parents=True, exist_ok=True)
 
         # Route hardware-only issues directly to UNREACHABLE without wasting CPU cycles
-        if triage["route"] == "real-npu":
+        if level_plan["execution_mode"] == "skip_hardware":
             verdict = "UNREACHABLE"
             note = triage["notes"]
             entry_point = triage["entry"]
@@ -373,6 +448,7 @@ def verify_report(
             if synth_fn is None:
                 synth_fn = _build_synthesizer(provider, model_name)
             snippets = _extract_issue_snippets(target_repo, issue)
+            issue_for_synth = {**issue, "_verification_plan": level_plan}
             last_err: str | None = None
             exec_res: dict | None = None
             entry_point = triage["entry"]
@@ -381,7 +457,7 @@ def verify_report(
 
             for attempt in range(1, max(1, max_attempts) + 1):
                 try:
-                    artifact = synth_fn(issue, snippets, last_err)
+                    artifact = synth_fn(issue_for_synth, snippets, last_err)
                     script_path.write_text(artifact["case_script"], encoding="utf-8")
                     raw_patch = str(artifact.get("fix_patch") or "")
                     has_patch = bool(raw_patch.strip())
@@ -457,7 +533,7 @@ def verify_report(
             "case_id": case_id,
             "target": target_label,
             "finding": issue_id,
-            "level": triage["level"],
+            "level": level_plan["level"],
             "entry": _sanitize_tsv(entry_point, max_len=120),
             "trigger_conditions": _sanitize_tsv(issue.get("configuration") or "default", max_len=140),
             "expected_symptom": _sanitize_tsv(issue.get("decision") or issue.get("question") or "defect", max_len=140),
@@ -473,6 +549,9 @@ def verify_report(
             "issue_id": issue_id,
             "case_id": case_id,
             "route": triage["route"],
+            "level": level_plan["level"],
+            "execution_mode": level_plan["execution_mode"],
+            "level_reason": level_plan["reason"],
             "verdict": verdict,
             "note": note,
             "before_fix": before_res,
