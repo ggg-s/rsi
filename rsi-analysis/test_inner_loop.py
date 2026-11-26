@@ -1,0 +1,234 @@
+"""End-to-end unit tests for Module 3 (`inner_loop.py`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import inner_loop
+
+HERE = Path(__file__).resolve().parent
+
+
+def _make_sample_repo(root: Path) -> Path:
+    repo = root / "target_repo"
+    pkg = repo / "engine"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cache.py").write_text(
+        "def append_slot(slots, max_slots, used):\n"
+        "    slots.append(0)\n"
+        "    return len(slots)\n"
+        "\n"
+        "def safe_divide(a, b):\n"
+        "    if b == 0:\n"
+        "        return 0\n"
+        "    return a / b\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def _sample_repro_synth(issue: dict, snippets: list[dict], prev_err: str | None) -> dict:
+    if issue["id"] == "I1":
+        return {
+            "entry": "engine.cache.append_slot",
+            "case_script": (
+                "from engine.cache import append_slot\n"
+                "def run_e2e(phase: str) -> dict:\n"
+                "    slots = [1, 2]\n"
+                "    n = append_slot(slots, max_slots=2, used=2)\n"
+                "    if n > 2:\n"
+                "        return {'status': 'CONFIRMED', 'detail': f'len={n}>2', 'entry': 'engine.cache.append_slot'}\n"
+                "    return {'status': 'NOT_TRIGGERED', 'detail': f'len={n}<=2', 'entry': 'engine.cache.append_slot'}\n"
+            ),
+            "fix_patch": (
+                "--- a/engine/cache.py\n"
+                "+++ b/engine/cache.py\n"
+                "@@ -1,3 +1,4 @@\n"
+                " def append_slot(slots, max_slots, used):\n"
+                "-    slots.append(0)\n"
+                "+    if used < max_slots:\n"
+                "+        slots.append(0)\n"
+                "     return len(slots)\n"
+            ),
+        }
+    return {
+        "entry": "engine.cache.safe_divide",
+        "case_script": (
+            "from engine.cache import safe_divide\n"
+            "def run_e2e(phase: str) -> dict:\n"
+            "    if safe_divide(10, 0) == 0:\n"
+            "        return {'status': 'NOT_TRIGGERED', 'detail': 'guarded', 'entry': 'engine.cache.safe_divide'}\n"
+            "    return {'status': 'CONFIRMED', 'detail': 'crashed', 'entry': 'engine.cache.safe_divide'}\n"
+        ),
+        "fix_patch": "",
+    }
+
+
+def _sample_reflect_proposer(pkt: dict, feedback: list[dict] | None) -> list[dict]:
+    return [
+        {
+            "method_id": "cursor_and_flow_conservation",
+            "case_ids": ["target_repo-i1"],
+            "refinement": {
+                "id": "guard_append_before_capacity_limit",
+                "phases": ["kv_transfer"],
+                "when": "A fixed-capacity buffer appends a dummy entry.",
+                "steps": ["Verify current length is strictly below max capacity before appending."],
+                "countercheck": "Check caller enforces slack before calling append.",
+                "example": "Unconditional append overflows max capacity.",
+            },
+        },
+        {
+            "method_id": "coordinate_and_scale_mapping",
+            "case_ids": ["target_repo-i2"],
+            "refinement": {
+                "id": "verify_inline_zero_denominator_guard",
+                "phases": ["prefill"],
+                "when": "Checking a potential zero-division in scaling helpers.",
+                "steps": ["Check all early-return zero guards before reporting division by zero."],
+                "countercheck": "Refute zero-division if an explicit zero guard returns a safe default.",
+                "example": "Early zero check prevents division by zero.",
+            },
+        },
+    ]
+
+
+class InnerLoopTests(unittest.TestCase):
+    def test_inner_loop_end_to_end_promote_and_converge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _make_sample_repo(root)
+            live_store = root / "learned_methods.json"
+            live_store.write_text("[]\n", encoding="utf-8")
+            log_path = root / "iteration_log.jsonl"
+
+            def fake_analyzer(target_repo: Path, store_path: Path, out_file: Path) -> Path:
+                entries = json.loads(store_path.read_text(encoding="utf-8")) if store_path.is_file() else []
+                has_fp_guard = any(e.get("id") == "verify_inline_zero_denominator_guard" for e in entries)
+                report = {
+                    "model_rounds": 6,
+                    "investigation_status": "converged",
+                    "analysis_stats": {"controller_errors": 0},
+                    "issues": [
+                        {
+                            "id": "I1",
+                            "phase": "kv_transfer",
+                            "status": "supported",
+                            "question": "append_slot overflows max_slots",
+                            "configuration": "used == max_slots",
+                            "decision": "overflow",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 1, "end_line": 3}],
+                        },
+                        {
+                            "id": "I2",
+                            "phase": "prefill",
+                            "status": "refuted" if has_fp_guard else "supported",
+                            "question": "safe_divide zero denominator",
+                            "configuration": "b == 0",
+                            "decision": "zero guard verified" if has_fp_guard else "crash",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 5, "end_line": 8}],
+                        },
+                    ],
+                }
+                out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                return out_file
+
+            summary = inner_loop.run_inner_loop(
+                target_repo=repo,
+                work_dir=root / "work",
+                methods_base=HERE / "methods.json",
+                methods_store=live_store,
+                log_path=log_path,
+                max_iterations=3,
+                run_tests=False,
+                analyzer=fake_analyzer,
+                repro_synthesizer=_sample_repro_synth,
+                reflect_proposer=_sample_reflect_proposer,
+            )
+
+            self.assertTrue(summary["converged"])
+            self.assertEqual(summary["stop_reason"], "promoted_and_converged")
+            self.assertEqual(summary["iterations_run"], 1)
+            self.assertEqual(summary["promoted_generations"], [1])
+
+            r1 = summary["rounds"][0]
+            self.assertEqual(r1["baseline_score"]["false_positives"], 1)
+            self.assertEqual(r1["candidate_score"]["false_positives"], 0)
+            self.assertEqual(r1["candidate_score"]["recall"], 1.0)
+            self.assertTrue(r1["gate"]["passed"])
+
+            # Live store was atomically promoted with both rules
+            promoted = json.loads(live_store.read_text(encoding="utf-8"))
+            self.assertEqual(len(promoted), 2)
+            # Ledger recorded promotion
+            ledger = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(ledger[0]["decision"], "promoted")
+            self.assertEqual(ledger[0]["generation"], 1)
+
+    def test_inner_loop_rejects_and_rolls_back_when_fp_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _make_sample_repo(root)
+            live_store = root / "learned_methods.json"
+            live_store.write_text("[]\n", encoding="utf-8")
+            log_path = root / "iteration_log.jsonl"
+
+            def stubborn_analyzer(target_repo: Path, store_path: Path, out_file: Path) -> Path:
+                # Always emits FP I2 even with candidate store -> gate MUST reject & roll back
+                report = {
+                    "model_rounds": 6,
+                    "investigation_status": "converged",
+                    "analysis_stats": {"controller_errors": 0},
+                    "issues": [
+                        {
+                            "id": "I1",
+                            "phase": "kv_transfer",
+                            "status": "supported",
+                            "question": "append_slot overflows max_slots",
+                            "decision": "overflow",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 1, "end_line": 3}],
+                        },
+                        {
+                            "id": "I2",
+                            "phase": "prefill",
+                            "status": "supported",
+                            "question": "safe_divide zero denominator",
+                            "decision": "crash",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 5, "end_line": 8}],
+                        },
+                    ],
+                }
+                out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                return out_file
+
+            summary = inner_loop.run_inner_loop(
+                target_repo=repo,
+                work_dir=root / "work",
+                methods_base=HERE / "methods.json",
+                methods_store=live_store,
+                log_path=log_path,
+                max_iterations=3,
+                run_tests=False,
+                analyzer=stubborn_analyzer,
+                repro_synthesizer=_sample_repro_synth,
+                reflect_proposer=_sample_reflect_proposer,
+            )
+
+            self.assertFalse(summary["converged"])
+            self.assertEqual(summary["stop_reason"], "gate_rejected_rolled_back")
+            self.assertEqual(summary["promoted_generations"], [])
+            # Live store remained completely untouched
+            self.assertEqual(json.loads(live_store.read_text(encoding="utf-8")), [])
+            ledger = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(ledger[0]["decision"], "rejected")
+
+
+if __name__ == "__main__":
+    unittest.main()
