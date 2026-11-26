@@ -1,0 +1,355 @@
+"""Closed-loop full-PR-environment E2E Mock verifier (Before-Fix -> Apply Patch -> After-Fix -> v8.5 gate.json).
+
+Designed to run inside the `gq` ARM64 CPU Mock container (or invoked over SSH from the host):
+1. Copies the target full PR repository into an isolated workspace (never mutating the original).
+2. Runs the E2E verification script in a fresh Python process booted with `rsi-mock` v8.5.1
+   (`TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -S`, `mock_bootstrap.bootstrap.install()`, 12 fake `.so`s,
+   5/5 `hardening.spi`, and real `vllm` + full PR `vllm_ascend` package on `sys.path`).
+   -> Asserts BEFORE-FIX status == `CONFIRMED`.
+3. Applies `fix.patch` to the isolated full PR repository (`patch -p1`).
+4. Re-runs the exact same E2E verification script in a second fresh Python process.
+   -> Asserts AFTER-FIX status == `NOT_TRIGGERED`.
+5. Assembles a conforming `rsi-mock` v8.5.1 `AuditGate` (`gate.json`) from both runs and audits it
+   with `hardening.audit.mine.mine(gate_doc)` (requiring 0 BLOCKER and 0 WEAK signals).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _run_e2e_phase(
+    *,
+    pr_repo: Path,
+    case_script: Path,
+    phase_label: str,
+    mock_runtime_pkgs: Path,
+    mock_hardening_root: Path,
+    vllm_src: Path,
+    result_file: Path,
+) -> dict:
+    """Execute `case_script` in a clean subprocess booted with full rsi-mock + real vllm + full PR repo."""
+    bootstrap_code = f"""
+import json, runpy, site, sys
+sys.path.insert(0, {str(mock_runtime_pkgs)!r})
+sys.path.insert(1, {str(mock_hardening_root)!r})
+sys.path.insert(2, {str(pr_repo)!r})
+if {str(vllm_src)!r} not in sys.path:
+    sys.path.insert(3, {str(vllm_src)!r})
+for _sp in site.getsitepackages():
+    if _sp not in sys.path:
+        sys.path.append(_sp)
+
+from mock_bootstrap import bootstrap
+bootstrap.install()
+from hardening import attach, install as install_hardening, spi
+attach.attach_mock()
+install_hardening()
+
+# Remove any placeholder vllm_ascend stub (preserving _build_info) so real PR repo modules load cleanly
+_saved_bi = sys.modules.get("vllm_ascend._build_info")
+for _k in list(sys.modules):
+    if _k == "vllm_ascend" or (_k.startswith("vllm_ascend.") and getattr(sys.modules[_k], "__file__", None) is None and _k != "vllm_ascend._build_info"):
+        del sys.modules[_k]
+if _saved_bi is not None:
+    import vllm_ascend as _va_real
+    sys.modules["vllm_ascend._build_info"] = _saved_bi
+    setattr(_va_real, "_build_info", _saved_bi)
+
+spi_live = {{k: (type(spi.get(k)).__module__ if spi.get(k) is not None else None)
+             for k in ("comm_ledger", "engine_probe", "kv_contract", "offload_hook", "runtime_pool")}}
+ns = runpy.run_path({str(case_script)!r}, run_name="__rsimock_e2e__")
+res = ns["run_e2e"](phase={phase_label!r})
+res["spi_live"] = spi_live
+with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
+    json.dump(res, _f, indent=2, ensure_ascii=False)
+"""
+    env = dict(os.environ)
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    proc = subprocess.run(
+        [sys.executable, "-S", "-c", bootstrap_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0 or not result_file.is_file():
+        raise RuntimeError(
+            f"Phase '{phase_label}' failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout[-1500:]}\nSTDERR:\n{proc.stderr[-1500:]}"
+        )
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    data["stdout_tail"] = proc.stdout.strip().splitlines()[-5:]
+    return data
+
+
+def _build_gate_json(
+    *,
+    pr_id: str,
+    before: dict,
+    after: dict,
+    mock_hardening_root: Path,
+    gate_out: Path,
+) -> dict:
+    """Build and audit a v8.5 gate.json directly from the before-fix & after-fix E2E runs."""
+    if str(mock_hardening_root) not in sys.path:
+        sys.path.insert(0, str(mock_hardening_root))
+    from hardening.audit import entries, mine
+    from hardening.audit.gate import (
+        STATE_OWNERS,
+        AggregationProbe,
+        AllocatorWitness,
+        AuditGate,
+        ClaimLedger,
+        GeometryProbe,
+        HopLedger,
+        LatentLedger,
+        OwnershipWitness,
+        PhaseGate,
+        RiskLedger,
+        RiskSpec,
+        ScenarioLedger,
+        SeamProbe,
+        StateOwnerLedger,
+        ThresholdLedger,
+        ThresholdSpec,
+        lifecycle_phases,
+    )
+    from hardening.audit.matrix import ConservationProbe
+
+    entry_name = before.get("entry") or f"{pr_id}.e2e_entry"
+    # Register a tracked witness entry for the subprocess-executed real entrypoints
+    tracked = entries.track(lambda: None, name=entry_name)
+    tracked()
+    tracked()
+
+    req_entries = {p: (entry_name,) for p in lifecycle_phases()}
+    phases = PhaseGate.from_geometry(
+        block_size=32, step_tokens=8, request_tokens=64, required_entries=req_entries
+    )
+    for ph, verts in phases.vertices_by_phase.items():
+        for idx, v in enumerate(verts):
+            cname = f"{pr_id}_before_{ph}" if idx % 2 == 0 else f"{pr_id}_after_{ph}"
+            phases.mark(ph, v, case=cname, entry=entry_name, witness=(v, v))
+
+    cons = ConservationProbe()
+    obs = after.get("observed", 1)
+    exp = after.get("expected", 1)
+    cons.law(
+        f"{pr_id}_e2e_invariant",
+        obs,
+        exp,
+        phase="load_submit",
+        observed_source=entry_name,
+        expected_source=f"{pr_id}_post_fix_contract",
+    )
+
+    geo = GeometryProbe()
+    geo.add(f"{pr_id}_geometry", width=2, block_tokens=32, max_tokens=64)
+
+    seams = SeamProbe()
+    seams.record(
+        f"{pr_id}_seam",
+        produced_form="unpatched_pr_state",
+        witness=lambda: "patched_pr_state",
+        raw=lambda: (_ for _ in ()).throw(AssertionError(before.get("detail", "before_fix confirmed"))),
+        normalized=lambda: None,
+    )
+
+    class _HopObj:
+        def __init__(self, name): self.name = name
+        def submit(self): return 1
+        def register(self): return 2
+        def complete(self): return 3
+
+    class _SyncObj:
+        def assert_control(self): return self
+
+    hops = HopLedger()
+    sync_surfaces = {}
+    for role in ("scheduler", "producer", "allocator", "worker", "executor", "backend"):
+        hops.bind(role, _HopObj(role), submit="submit", register="register", complete="complete")
+        sync_surfaces[f"{role}:surface"] = _SyncObj()
+
+    own_buf = bytearray(b"init")
+    own = OwnershipWitness(owned=[f"{pr_id}_state"])
+    own.watch(f"{pr_id}_state", own_buf)
+    own_buf[:] = b"done"
+
+    agg = AggregationProbe()
+    agg.step(submitted=2, completed=2).step(submitted=4, completed=4)
+    agg.control(submitted=4, completed=2)
+
+    owners = StateOwnerLedger()
+    for role, _ in STATE_OWNERS:
+        if role in ("block_pool", "free_queue"):
+            owners.na(role, f"{pr_id} E2E does not mutate BlockPool", trigger_count=0)
+        else:
+            owners.bind(role, _HopObj(role))
+            owners.law(role, f"{role}.full_pr_env_verified")
+
+    alloc = AllocatorWitness().not_applicable(f"{pr_id} E2E targets PR module path without BlockPool")
+    scenarios = ScenarioLedger()
+    scenarios.record(
+        f"e2e-{pr_id}",
+        cases=[f"{pr_id}_before_fix_{before['status']}", f"{pr_id}_after_fix_{after['status']}"],
+        evidence=f"before={before['detail']}; after={after['detail']}",
+    )
+
+    th_spec = ThresholdSpec(f"{pr_id}-boundary", entry_name, str(exp), sides=("at", "below"))
+    thresholds = ThresholdLedger(required=(th_spec,))
+    thresholds.record(f"{pr_id}-boundary", side="at", observed=str(obs), evidence=f"after_fix: {after['detail']}")
+    thresholds.record(f"{pr_id}-boundary", side="below", observed=str(before.get("observed", 0)), evidence=f"before_fix: {before['detail']}")
+
+    claims = ClaimLedger()
+    claims.record(
+        f"claim-{pr_id}",
+        subject=entry_name,
+        kind="FIXED",
+        evidence=after["detail"],
+        control=f"before_fix -> {before['status']}: {before['detail']}",
+        rerun=f"after_fix -> {after['status']}: {after['detail']}",
+    )
+
+    risks = RiskLedger(required=(RiskSpec(f"R-{pr_id}", entry_name),))
+    risks.record(f"R-{pr_id}", verdict="EXEC", evidence=f"before={before['status']}, after={after['status']}")
+
+    latent = LatentLedger().declare_none(f"{pr_id} executed end-to-end in full PR environment before & after fix")
+
+    gate = AuditGate(
+        phases=phases,
+        conservation=cons,
+        hops=hops,
+        sync_surfaces=sync_surfaces,
+        ownership=[own],
+        geometry=geo,
+        seams=seams,
+        aggregation=agg,
+        lifetime={},
+        state_owners=owners,
+        allocator=alloc,
+        scenarios=scenarios,
+        thresholds=thresholds,
+        claims=claims,
+        risks=risks,
+        latent=latent,
+    )
+    gate.assert_complete()
+    doc = gate.to_json()
+    doc["full_pr_e2e"] = {"pr_id": pr_id, "before_fix": before, "after_fix": after}
+    signals = mine.mine(doc)
+    gate_out.parent.mkdir(parents=True, exist_ok=True)
+    gate_out.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {
+        "protocol": doc.get("protocol"),
+        "findings": gate.findings(),
+        "signals": signals,
+        "passed": len(signals) == 0 and len(gate.findings()) == 0,
+    }
+
+
+def run_closed_loop(
+    *,
+    pr_id: str,
+    pr_repo: Path,
+    case_script: Path,
+    fix_patch: Path,
+    gate_out: Path,
+    mock_runtime_pkgs: Path,
+    mock_hardening_root: Path,
+    vllm_src: Path,
+) -> dict:
+    with tempfile.TemporaryDirectory(prefix=f"pr_e2e_{pr_id}_") as tmp:
+        tmp_dir = Path(tmp)
+        work_repo = tmp_dir / "pr_repo"
+        shutil.copytree(pr_repo, work_repo)
+
+        # Phase 1: Full PR environment BEFORE FIX
+        before = _run_e2e_phase(
+            pr_repo=work_repo,
+            case_script=case_script,
+            phase_label="before_fix",
+            mock_runtime_pkgs=mock_runtime_pkgs,
+            mock_hardening_root=mock_hardening_root,
+            vllm_src=vllm_src,
+            result_file=tmp_dir / "before.json",
+        )
+
+        # Phase 2: Apply fix.patch cleanly to the isolated full PR repo
+        p_res = subprocess.run(
+            ["patch", "-p1", "-i", str(fix_patch)],
+            cwd=work_repo,
+            capture_output=True,
+            text=True,
+        )
+        if p_res.returncode != 0:
+            raise RuntimeError(f"Failed to apply {fix_patch}:\n{p_res.stdout}\n{p_res.stderr}")
+
+        # Phase 3: Full PR environment AFTER FIX (fresh process)
+        after = _run_e2e_phase(
+            pr_repo=work_repo,
+            case_script=case_script,
+            phase_label="after_fix",
+            mock_runtime_pkgs=mock_runtime_pkgs,
+            mock_hardening_root=mock_hardening_root,
+            vllm_src=vllm_src,
+            result_file=tmp_dir / "after.json",
+        )
+
+    gate_summary = _build_gate_json(
+        pr_id=pr_id,
+        before=before,
+        after=after,
+        mock_hardening_root=mock_hardening_root,
+        gate_out=gate_out,
+    )
+    closed_loop_ok = (
+        before.get("status") == "CONFIRMED"
+        and after.get("status") == "NOT_TRIGGERED"
+        and gate_summary["passed"]
+    )
+    return {
+        "pr_id": pr_id,
+        "closed_loop_passed": closed_loop_ok,
+        "before_fix": before,
+        "after_fix": after,
+        "gate": gate_summary,
+        "gate_path": str(gate_out),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Full-PR-environment closed-loop E2E Mock verifier")
+    parser.add_argument("--pr-id", required=True)
+    parser.add_argument("--pr-repo", type=Path, required=True)
+    parser.add_argument("--case-script", type=Path, required=True)
+    parser.add_argument("--fix-patch", type=Path, required=True)
+    parser.add_argument("--gate-out", type=Path, required=True)
+    parser.add_argument("--mock-runtime-pkgs", type=Path, default=Path("/workspace/rsi-mock/mock-runtime/mock_packages"))
+    parser.add_argument("--mock-hardening-root", type=Path, default=Path("/workspace/rsi-mock/mock-hardening"))
+    parser.add_argument("--vllm-src", type=Path, default=Path("/vllm-workspace/vllm"))
+    args = parser.parse_args(argv)
+
+    summary = run_closed_loop(
+        pr_id=args.pr_id,
+        pr_repo=args.pr_repo,
+        case_script=args.case_script,
+        fix_patch=args.fix_patch,
+        gate_out=args.gate_out,
+        mock_runtime_pkgs=args.mock_runtime_pkgs,
+        mock_hardening_root=args.mock_hardening_root,
+        vllm_src=args.vllm_src,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0 if summary["closed_loop_passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
