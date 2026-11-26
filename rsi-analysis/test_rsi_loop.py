@@ -167,6 +167,59 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertTrue(good["worktree_gate"]["passed"])
         self.assertTrue(live_store.is_file())
 
+    def test_gen3_eof_clamp_deleted_paths_and_soft_navigation(self):
+        import subprocess
+        from main import run_tool
+        from pr_sharding import cluster_pr_paths
+        from repository import Comparison, Repository, Sources
+
+        repo_dir = self.root / "gen3_repo"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+        (repo_dir / "pkg").mkdir()
+        (repo_dir / "pkg" / "keep.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+        (repo_dir / "pkg" / "old.py").write_text("legacy = True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo_dir, check=True)
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+        (repo_dir / "pkg" / "keep.py").write_text("a = 10\nb = 2\nc = 3\n", encoding="utf-8")
+        (repo_dir / "pkg" / "old.py").unlink()
+        (repo_dir / "pkg" / "added.py").write_text("new_val = 42\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "head"], cwd=repo_dir, check=True)
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+        target = Repository(str(repo_dir), head_sha, "target")
+        comp = Comparison(target, base_sha)
+        self.assertEqual(comp.path_statuses["pkg/old.py"], "deleted")
+        self.assertEqual(comp.path_statuses["pkg/added.py"], "added")
+        self.assertEqual(comp.path_statuses["pkg/keep.py"], "modified")
+        self.assertEqual(comp.deleted_paths, ["pkg/old.py"])
+
+        # 1. EOF clamping via run_tool returns a valid read with soft note instead of tool_error
+        sources = Sources(target, baseline=comp.baseline)
+        clamped_resp = run_tool({"tool": "read_file", "args": {"repo": "target", "path": "pkg/keep.py", "start": 100, "end": 120}}, sources)
+        self.assertNotIn("tool_error", clamped_resp)
+        self.assertEqual(clamped_resp["result"]["end"], 3)
+        self.assertIn("clamped to file tail", clamped_resp["result"].get("note", ""))
+
+        # 2. Reading a deleted path in target via run_tool returns soft path_absent_in_snapshot (no tool_error)
+        resp = run_tool({"tool": "read_file", "args": {"repo": "target", "path": "pkg/old.py", "start": 1, "end": 5}}, sources)
+        self.assertNotIn("tool_error", resp)
+        self.assertEqual(resp["result"]["status"], "path_absent_in_snapshot")
+        self.assertEqual(resp["result"]["present_in"], ["baseline"])
+
+        # 3. cluster_pr_paths excludes deleted-only paths from creating standalone shards
+        clusters = cluster_pr_paths(
+            ["pkg/keep.py", "pkg/added.py", "csrc/deleted_a.cpp", "csrc/deleted_b.cpp"],
+            deleted_paths={"csrc/deleted_a.cpp", "csrc/deleted_b.cpp"},
+        )
+        all_clustered = [p for c in clusters for p in c["paths"]]
+        self.assertEqual(sorted(all_clustered), ["pkg/added.py", "pkg/keep.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

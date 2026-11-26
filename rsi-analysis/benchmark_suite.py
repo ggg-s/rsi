@@ -349,12 +349,15 @@ def mine_rolling_pr_pool_from_git(
             if orig_num == fix["pr_num"] or orig_num in excluded or orig_num not in commits_by_pr:
                 continue
             orig = commits_by_pr[orig_num]
-            # Strict temporal causality: fix must be newer than orig
-            if fix["ts"] <= orig["ts"]:
+            # Strict temporal & PR-ordering causality: fix must be newer and opened after orig
+            if fix["ts"] <= orig["ts"] or fix["pr_num"] <= orig_num:
                 continue
             orig_prod = _prod_files(orig["sha"])
             fix_prod = _prod_files(fix["sha"])
             if not orig_prod:
+                continue
+            # Skip pure tooling/CI harness PRs (e.g., all production paths under tools/)
+            if all(p.startswith("tools/") for p in orig_prod):
                 continue
             overlap = sorted(set(orig_prod) & set(fix_prod))
             if not overlap and not is_revert:
@@ -494,7 +497,10 @@ def run_suite_batch(
         ])
         if max_turns and max_turns > 0:
             cmd.extend(["--max-turns", str(max_turns)])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        # Scale subprocess timeout for large sharded PRs (>6 production files) so completed shards aren't killed prematurely
+        gt_files = (case.get("ground_truth") or {}).get("prod_files") or (case.get("ground_truth") or {}).get("overlap_files") or []
+        case_timeout = 3600 if len(gt_files) > 6 or case.get("kind") == "pr_positive" else 1800
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=case_timeout)
         with lock:
             if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
                 rep_path.write_text(proc.stdout, encoding="utf-8")

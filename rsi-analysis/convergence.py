@@ -509,7 +509,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     scope = {key: context.get(key) for key in ("scenario", "scope", "comparison")}
     histories = {}
     feedback = {}
-    total_calls = calls = errors = 0
+    total_calls = calls = errors = transport_errors = 0
     tool_history = {}
     repeated_rounds = 0
     stagnant_rounds = 0
@@ -624,6 +624,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "run_limits": {"model_calls": call_limit, "seconds": max_seconds,
                            "tokens": None, "source_characters": None},
             "analysis_stats": {"current_run_model_calls": calls, "controller_errors": errors,
+                               "transport_errors": transport_errors,
                                "current_run_repair_calls": sum(row.get("mode") == "repair"
                                    for row in (work_history[-calls:] if calls else [])),
                                "current_run_assessment_calls": sum(row.get("mode") == "assess"
@@ -743,7 +744,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             persist()
             return result("interrupted", reason="operator_interrupt")
         except ModelServiceError as error:
-            errors += 1
+            transport_errors += 1
             if error.status in (400, 401, 402, 403, 404, 413, 422):
                 persist()
                 return {**result("interrupted", reason="model_service_error"),
@@ -754,7 +755,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             persist()
             continue
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-            errors += 1
+            transport_errors += 1
             feedback = {**item_feedback.get(memory_key, {}), "error": str(error),
                         "instruction": "Continue from the saved evidence and investigation state."}
             item_feedback[memory_key] = feedback
@@ -837,9 +838,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             **correction_record(sources, raw, error)})
             focus_state = issues if focus["kind"] == "issue" else coverage
             if (focus.get("assessment") and focus["kind"] in ("issue", "phase")
-                    and focus_state.get(focus.get("id"), {}).get("status", "open") == "open" and not any(
-                    row["kind"] == ("issues" if focus["kind"] == "issue" else "coverage")
-                    and row["id"] == focus["id"] for row in work_entry["updated"])):
+                    and focus_state.get(focus.get("id"), {}).get("status", "open") == "open"
+                    and not any(
+                        row["kind"] == ("issues" if focus["kind"] == "issue" else "coverage")
+                        and row["id"] == focus["id"] for row in work_entry["updated"])):
                 raise ValueError("An issue assessment or phase assessment must submit a complete update for " + focus["id"] +
                     " before more source requests. Decide only if justified; otherwise keep open, explain the strongest counterevidence and the remaining discriminating edge.")
             calls_requested = items(action.get("calls", []), "calls", maximum=6)
@@ -880,11 +882,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     assessment_focus = {key: value for key, value in focus.items()
                                         if key in ("kind", "id")}
             if "finish" in action:
-                if calls_requested or feedback.get("update_errors"):
+                if feedback.get("update_errors"):
                     raise ValueError("Review the latest reads and correct update errors before completing")
-                review = complete(action["finish"])
-                persist()
-                return result("converged", review=review)
+                if calls_requested:
+                    feedback["finish_deferred"] = (
+                        "Executed the requested source calls first; review the returned results and submit finish "
+                        "without calls once all items are decided."
+                    )
+                else:
+                    review = complete(action["finish"])
+                    persist()
+                    return result("converged", review=review)
             if not updates and not calls_requested:
                 raise ValueError("Return updates, source calls, or a final coverage review")
         except RECOVERABLE + (AttributeError,) as error:

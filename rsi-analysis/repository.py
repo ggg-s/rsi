@@ -302,7 +302,7 @@ class Repository:
             raise ValueError("Specify a positive center line, or 1-based inclusive start/end")
         end = min(end, start + 79)
         lines = self._source_text(path).split("\n")
-        if lines[-1] == "":
+        if lines and lines[-1] == "":
             lines.pop()
         if (center or start) > len(lines):
             raise ValueError(f"Requested line is past the last line ({len(lines)})")
@@ -375,8 +375,19 @@ class Comparison:
                             "baseline_commit": base, "target_commit": target.commit}
         if not previous_release:
             self.description["merge_base"] = base
-        paths = target.git("diff", "--no-renames", "--name-only", "-z", base, target.commit, "--")
-        self.paths = [path.decode("utf-8", errors="surrogateescape") for path in paths.split(b"\0") if path]
+        raw_status = target.git("diff", "--no-renames", "--name-status", "-z", base, target.commit, "--")
+        tokens = [tok.decode("utf-8", errors="surrogateescape") for tok in raw_status.split(b"\0") if tok]
+        status_map = {"A": "added", "M": "modified", "D": "deleted", "T": "typechange", "C": "copied"}
+        self.paths = []
+        self.path_statuses = {}
+        idx = 0
+        while idx + 1 < len(tokens):
+            code = tokens[idx][:1]
+            path = tokens[idx + 1]
+            self.paths.append(path)
+            self.path_statuses[path] = status_map.get(code, "modified")
+            idx += 2
+        self.deleted_paths = [p for p in self.paths if self.path_statuses.get(p) == "deleted"]
 
     def list_changes(self, contains="", offset=0):
         if not isinstance(contains, str) or type(offset) is not int or offset < 0:

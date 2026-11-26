@@ -180,10 +180,19 @@ def _subsystem_key(path: str) -> str:
     return "root"
 
 
-def cluster_pr_paths(prod_paths: list[str], *, max_clusters: int = 4) -> list[dict]:
-    """Group production changed paths into balanced subsystem shards for parallel large-PR review."""
+def cluster_pr_paths(
+    prod_paths: list[str],
+    *,
+    max_clusters: int = 4,
+    deleted_paths: set[str] | list[str] | None = None,
+) -> list[dict]:
+    """Group active (non-deleted) production changed paths into balanced subsystem shards."""
+    deleted_set = set(deleted_paths or ())
+    active_paths = [p for p in prod_paths if p not in deleted_set]
+    if not active_paths:
+        active_paths = list(prod_paths)
     grouped: dict[str, list[str]] = defaultdict(list)
-    for path in sorted(prod_paths):
+    for path in sorted(active_paths):
         grouped[_subsystem_key(path)].append(path)
 
     clusters = [
@@ -215,6 +224,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
     inspected_upstream: set[str] = set()
     total_rounds = 0
     total_errors = 0
+    total_transport_errors = 0
     total_repairs = 0
     total_assessments = 0
     usage_totals: Counter[str] = Counter()
@@ -226,6 +236,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         total_rounds += int(rep.get("model_rounds") or 0)
         stats = rep.get("analysis_stats") or {}
         total_errors += int(stats.get("controller_errors") or 0)
+        total_transport_errors += int(stats.get("transport_errors") or 0)
         total_repairs += int(stats.get("current_run_repair_calls") or 0)
         total_assessments += int(stats.get("current_run_assessment_calls") or 0)
         for k, v in ((rep.get("model_usage") or {}).get("current_run") or {}).items():
@@ -304,6 +315,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         "analysis_stats": {
             "current_run_model_calls": total_rounds,
             "controller_errors": total_errors,
+            "transport_errors": total_transport_errors,
             "current_run_repair_calls": total_repairs,
             "current_run_assessment_calls": total_assessments,
         },

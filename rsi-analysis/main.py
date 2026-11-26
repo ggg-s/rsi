@@ -4,6 +4,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -380,14 +381,17 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             else ("targeted_scenario" if scenario else "broad_blind")
         )
         prod_paths, non_prod_paths = split_production_paths(comparison.paths) if comparison else ([], [])
+        deleted_paths = list(getattr(comparison, "deleted_paths", ()) or ()) if comparison else []
+        deleted_set = set(deleted_paths)
+        active_prod_paths = [p for p in prod_paths if p not in deleted_set]
         if (
             investigation_mode == "pr_diff"
             and _shard_scope is None
             and not resume
-            and len(prod_paths) > 6
+            and len(active_prod_paths) > 6
             and model_factory is not None
         ):
-            clusters = cluster_pr_paths(prod_paths, max_clusters=4)
+            clusters = cluster_pr_paths(active_prod_paths, max_clusters=4, deleted_paths=deleted_set)
             if len(clusters) >= 2:
                 per_shard_turns = max(20, (max_turns // len(clusters)) + 10) if max_turns else None
 
@@ -433,14 +437,24 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                         )
                         return {**cluster, "report": s_rep}
 
-                with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
+                max_shard_workers = max(1, min(len(clusters), int(os.environ.get("RSI_MAX_SHARD_WORKERS", "2"))))
+                with ThreadPoolExecutor(max_workers=max_shard_workers) as pool:
                     shard_results = list(pool.map(_run_shard, clusters))
                 return merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
 
         active_changed = (
             _shard_scope["paths"]
             if _shard_scope is not None
-            else (prod_paths if prod_paths else (comparison.paths if comparison else []))
+            else (active_prod_paths if active_prod_paths else (prod_paths if prod_paths else (comparison.paths if comparison else [])))
+        )
+        non_modified_statuses = (
+            {
+                p: st
+                for p, st in (getattr(comparison, "path_statuses", None) or {}).items()
+                if st != "modified" and (p in active_changed or st == "deleted")
+            }
+            if comparison
+            else {}
         )
         candidates = [] if investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
         context = {
@@ -450,6 +464,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             "snapshots": snapshots,
             "comparison": comparison.description if comparison else None,
             **({"changed_paths": active_changed[:80]} if comparison else {}),
+            **({"deleted_paths": deleted_paths[:40]} if comparison and deleted_paths else {}),
+            **({"changed_path_statuses": dict(list(non_modified_statuses.items())[:60])} if non_modified_statuses else {}),
             **({"non_production_changed_count": len(non_prod_paths)} if comparison and non_prod_paths else {}),
             **(
                 {"shard_scope": {"shard_id": _shard_scope["shard_id"], "subsystem": _shard_scope["subsystem"]}}
@@ -489,6 +505,20 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 "(including untouched functions in large changed files) to find every site still reading "
                 "OLD source A, and test a minimal heterogeneous pair (entity 1=A vs entity 2=B) to verify "
                 "whether producer and all consumers still agree.\n"
+                "5. Strict regression gate for 'amplified_by_pr' and partial-fix attribution: only attribute "
+                "a fault located in untouched code as 'amplified_by_pr' (blocking) when the PR explicitly "
+                "removes a safety gate that previously blocked the broken execution mode or regresses a "
+                "previously working configuration. If the PR only extends a target allowlist or fixes an "
+                "earlier/single stage while leaving a pre-existing downstream or sibling limitation "
+                "unchanged, attribute that limitation as 'pre_existing' (non-blocking).\n"
+                "6. Reachable-caller, valid-input, and same-commit co-delivery countercheck: before marking "
+                "a missing input, layout, or bounds check as supported/blocking, verify that at least one "
+                "real in-tree caller or valid production configuration can trigger it. Refute or downgrade "
+                "if: (a) every real caller already satisfies the precondition, (b) the trigger requires "
+                "invalid user input that still fails fast at startup (merely shifting error site/clarity), "
+                "(c) the trigger requires physically implausible single-step scale, or (d) a compiled native "
+                "operator and its direct Python wrapper are co-delivered in the same PR (do not assume "
+                "stale-binary version skew for in-repo co-delivered extensions).\n"
             )
         if scenario:
             converge_prompt += (
@@ -798,10 +828,50 @@ def run_tool(call, sources, extra_tools=None):
         if repo_name not in sources.repositories:
             raise ValueError("Requested repository is unavailable")
         repo = sources.repositories[repo_name]
+        if name == "read_file" and isinstance(args.get("path"), str) and args["path"] not in repo.files:
+            missing_path = args["path"]
+            present_in = [other for other, other_repo in sources.repositories.items() if missing_path in other_repo.files]
+            if present_in:
+                hint = (
+                    f"Path does not exist in repo='{repo_name}' (likely added or deleted by the diff), "
+                    f"but exists in {present_in}. Use repo='{present_in[0]}' or read_change instead."
+                )
+            else:
+                hint = (
+                    f"Path is not a tracked file in repo='{repo_name}'. "
+                    "Use list_files or search_code to locate the actual path."
+                )
+            return {
+                "tool": name,
+                "repo": repo_name,
+                "result": {
+                    "path": missing_path,
+                    "status": "path_absent_in_snapshot",
+                    "present_in": present_in,
+                    "hint": hint,
+                },
+            }
         read_matches = args.pop("read_matches", 0) if name == "find_definitions" else 0
         if type(read_matches) is not int or not 0 <= read_matches <= 2:
             raise ValueError("read_matches must be an integer from 0 through 2")
-        result = getattr(repo, name)(**args)
+        try:
+            result = getattr(repo, name)(**args)
+        except ValueError as err:
+            # Soft EOF clamping for LLM read_file calls: clamp to file tail instead of triggering controller_errors
+            if name == "read_file" and "Requested line is past the last line (" in str(err):
+                m_eof = re.search(r"last line \((\d+)\)", str(err))
+                total_lines = int(m_eof.group(1)) if m_eof else 0
+                if total_lines > 0:
+                    span = 40
+                    if isinstance(args.get("start"), int) and isinstance(args.get("end"), int) and args["end"] >= args["start"]:
+                        span = min(args["end"] - args["start"], 79)
+                    tail_start = max(1, total_lines - span)
+                    result = repo.read_file(args["path"], tail_start, total_lines)
+                    result["note"] = f"Requested line was past EOF ({total_lines}); clamped to file tail {tail_start}..{total_lines}."
+                else:
+                    raise
+            else:
+                raise
         if read_matches:
             result["reads"] = []
             implementations = [hit for hit in result["matches"] if hit.get("kind") in ("implementation", "class")]
