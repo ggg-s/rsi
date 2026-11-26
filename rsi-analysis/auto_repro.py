@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Inner-loop Stage 2: Automatic reproduction probe synthesis and isolated verification.
+
+Given an `rsi-analysis` JSON report and the target local repository:
+1. Triages supported/open/runtime_unverified issues using `mock_bridge.triage_issue`.
+   - Hardware-only routes (`real-npu`) are recorded as `UNREACHABLE` without CPU execution.
+2. For each executable issue, extracts grounded source context from the target repo and
+   asks a synthesizer (LLM or pluggable callable) to emit:
+   - `case_script.py`: defines `run_e2e(phase: str) -> dict` returning
+     `{"status": "CONFIRMED" | "NOT_TRIGGERED" | "ERROR", "detail": str, "entry": str, ...}`
+   - optional `fix.patch`: unified diff (`patch -p1`) to verify `after_fix == NOT_TRIGGERED`
+3. Executes in an isolated temporary copy of `target_repo` (never mutating the original):
+   - `--executor local`: clean subprocess with `target_repo` on `sys.path`
+   - `--executor rsimock`: delegates to `pr_mock_e2e.run_closed_loop` with full `rsi-mock`
+     bootstrap + v8.5 `gate.json` auditing
+   Includes bounded retry (`--max-attempts`) when a probe fails with a harness/syntax error.
+4. Writes:
+   - `manifest.tsv` (standard `mock_bridge.MANIFEST_COLUMNS`, directly consumable by `self_iterate.py`)
+   - `repro_summary.json` (structured per-issue verdicts and artifact paths)
+   - `report_verified.json` (copy of input report annotated with `runtime_verdict` and
+     `verified_real_bug: true` on `CONFIRMED` issues for dual-layer `benchmark_suite.py` grading)
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Callable
+
+from convergence import _unwrap_json_envelope
+from mock_bridge import MANIFEST_COLUMNS, _default_fingerprint, _sanitize_tsv, triage_issue
+from pr_mock_e2e import run_closed_loop as run_rsimock_closed_loop
+
+HERE = Path(__file__).resolve().parent
+
+
+def _extract_issue_snippets(target_repo: Path, issue: dict, max_files: int = 4, max_chars: int = 8000) -> list[dict]:
+    """Read bounded source excerpts around files referenced in an issue's evidence/repair/call_chain."""
+    paths_with_lines: dict[str, list[tuple[int, int]]] = {}
+
+    def _add_ref(ref: object) -> None:
+        if not isinstance(ref, dict):
+            return
+        raw_path = str(ref.get("path") or "").strip()
+        if not raw_path:
+            return
+        start = int(ref.get("start_line") or ref.get("line") or 1)
+        end = int(ref.get("end_line") or start + 30)
+        paths_with_lines.setdefault(raw_path, []).append((max(1, start - 15), end + 20))
+
+    for ev in issue.get("evidence") or []:
+        _add_ref(ev)
+    repair = issue.get("repair")
+    if isinstance(repair, dict):
+        _add_ref(repair.get("site"))
+    chain = issue.get("call_chain")
+    if isinstance(chain, dict):
+        for edge in (chain.get("edges") or {}).values():
+            if isinstance(edge, dict):
+                _add_ref(edge.get("evidence"))
+
+    snippets: list[dict] = []
+    used_chars = 0
+    for rel_path, ranges in list(paths_with_lines.items())[:max_files]:
+        candidate = (target_repo / rel_path).resolve()
+        try:
+            candidate.relative_to(target_repo.resolve())
+        except ValueError:
+            continue
+        if not candidate.is_file():
+            continue
+        lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+        lo = max(1, min(r[0] for r in ranges))
+        hi = min(len(lines), max(r[1] for r in ranges))
+        excerpt = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(lo, hi + 1))
+        if used_chars + len(excerpt) > max_chars:
+            excerpt = excerpt[: max(0, max_chars - used_chars)]
+        used_chars += len(excerpt)
+        snippets.append({
+            "path": rel_path,
+            "start_line": lo,
+            "end_line": hi,
+            "code": excerpt,
+        })
+        if used_chars >= max_chars:
+            break
+    return snippets
+
+
+def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict, list[dict], str | None], dict]:
+    """Build an LLM-backed probe + patch synthesizer."""
+    if provider == "antigravity":
+        from antigravity_model import AntigravityModel
+        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180)
+    elif provider == "codex":
+        from codex_model import CodexModel
+        model = CodexModel(model_name, timeout=180)
+    else:
+        from main import ChatModel
+        model = ChatModel(
+            os.getenv("RSI_MODEL_URL", ""),
+            model_name or os.getenv("RSI_MODEL", ""),
+            os.getenv("RSI_API_KEY"),
+            timeout=120,
+        )
+
+    sys_prompt = (
+        "You are an automated reliability verification engineer. "
+        "Given a static-analysis issue and grounded source excerpts from the target repository, "
+        "produce a minimal, deterministic, self-contained Python reproduction probe (`case_script`) "
+        "and an optional minimal unified diff (`fix_patch`, applicable via `patch -p1`).\n"
+        "STRICT CONTRACT:\n"
+        "1. `case_script` MUST define `def run_e2e(phase: str) -> dict:`.\n"
+        "2. `run_e2e(phase)` MUST execute the REAL target code imported from the repository (never fake the bug).\n"
+        "3. Return dict keys: `status` ('CONFIRMED' if the claimed bug reproduces, 'NOT_TRIGGERED' if the real code "
+        "handles the scenario cleanly without the bug, 'ERROR' only on unexpected harness failure), "
+        "`detail` (concise observed evidence), `entry` (module.symbol), `observed`, `expected`.\n"
+        "4. If the target code genuinely does NOT have the bug, `run_e2e('before_fix')` MUST honestly return "
+        "`status='NOT_TRIGGERED'`.\n"
+        "5. Return ONLY a raw JSON object: "
+        '{"case_script": "<python source>", "fix_patch": "<unified diff or empty string>", "entry": "<module.symbol>"}.'
+    )
+
+    def _synthesize(issue: dict, snippets: list[dict], previous_error: str | None) -> dict:
+        payload: dict = {
+            "issue": {
+                k: issue.get(k)
+                for k in ("id", "phase", "status", "question", "resource", "configuration",
+                          "observation", "decision", "repair")
+                if k in issue
+            },
+            "source_snippets": snippets,
+        }
+        if previous_error:
+            payload["previous_harness_error"] = previous_error[-1500:]
+        raw = model.respond([
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ])
+        parsed = json.loads(_unwrap_json_envelope(raw))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("case_script"), str):
+            raise ValueError("Synthesizer must return a JSON object with a string 'case_script'")
+        return parsed
+
+    return _synthesize
+
+
+def _run_local_phase(
+    *,
+    work_repo: Path,
+    case_script: Path,
+    phase_label: str,
+    result_file: Path,
+    timeout: int = 120,
+) -> dict:
+    """Run `case_script.run_e2e(phase=phase_label)` in a clean local Python subprocess."""
+    runner = f"""
+import json, runpy, sys
+sys.path.insert(0, {str(work_repo)!r})
+ns = runpy.run_path({str(case_script)!r}, run_name="__auto_repro__")
+if "run_e2e" not in ns or not callable(ns["run_e2e"]):
+    raise RuntimeError("case_script must define callable run_e2e(phase)")
+res = ns["run_e2e"](phase={phase_label!r})
+if not isinstance(res, dict) or "status" not in res:
+    raise RuntimeError("run_e2e must return a dict containing 'status'")
+with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
+    json.dump(res, _f, indent=2, ensure_ascii=False)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", runner],
+        cwd=work_repo,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0 or not result_file.is_file():
+        raise RuntimeError(
+            f"Local phase '{phase_label}' failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout[-1000:]}\nSTDERR:\n{proc.stderr[-1000:]}"
+        )
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    data["stdout_tail"] = proc.stdout.strip().splitlines()[-5:]
+    return data
+
+
+def _execute_local_closed_loop(
+    *,
+    target_repo: Path,
+    case_script: Path,
+    fix_patch: Path | None,
+    timeout: int = 120,
+) -> dict:
+    """Copy target_repo to a temp dir, run before_fix, optionally patch -p1, and run after_fix."""
+    with tempfile.TemporaryDirectory(prefix="auto_repro_") as tmp:
+        tmp_dir = Path(tmp)
+        work_repo = tmp_dir / "repo"
+        shutil.copytree(
+            target_repo,
+            work_repo,
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".venv", "venv"),
+        )
+        before = _run_local_phase(
+            work_repo=work_repo,
+            case_script=case_script,
+            phase_label="before_fix",
+            result_file=tmp_dir / "before.json",
+            timeout=timeout,
+        )
+        after: dict | None = None
+        patch_applied = False
+        patch_error: str | None = None
+        if before.get("status") == "CONFIRMED" and fix_patch is not None and fix_patch.is_file():
+            patch_text = fix_patch.read_text(encoding="utf-8").strip()
+            if patch_text:
+                p_res = subprocess.run(
+                    ["patch", "-p1", "-i", str(fix_patch)],
+                    cwd=work_repo,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if p_res.returncode == 0:
+                    patch_applied = True
+                    after = _run_local_phase(
+                        work_repo=work_repo,
+                        case_script=case_script,
+                        phase_label="after_fix",
+                        result_file=tmp_dir / "after.json",
+                        timeout=timeout,
+                    )
+                else:
+                    patch_error = (p_res.stdout + "\n" + p_res.stderr).strip()[-800:]
+
+    return {
+        "before_fix": before,
+        "after_fix": after,
+        "patch_applied": patch_applied,
+        "patch_error": patch_error,
+        "gate": None,
+        "gate_path": None,
+    }
+
+
+def _classify_verdict(exec_res: dict) -> tuple[str, str]:
+    """Map raw before/after execution results into objective manifest verdicts."""
+    before = exec_res.get("before_fix") or {}
+    after = exec_res.get("after_fix")
+    b_status = str(before.get("status") or "").upper()
+    b_detail = str(before.get("detail") or "")
+
+    if b_status == "CONFIRMED":
+        if after is not None:
+            a_status = str(after.get("status") or "").upper()
+            a_detail = str(after.get("detail") or "")
+            if a_status == "NOT_TRIGGERED":
+                return "CONFIRMED", f"before=CONFIRMED ({b_detail}); after_fix=NOT_TRIGGERED ({a_detail})"
+            return "CONFIRMED", f"before=CONFIRMED ({b_detail}); fix_patch did not clear bug (after={a_status}: {a_detail})"
+        return "CONFIRMED", f"before=CONFIRMED ({b_detail})"
+    if b_status == "NOT_TRIGGERED":
+        return "REFUTED", f"before=NOT_TRIGGERED ({b_detail})"
+    return "INCONCLUSIVE", f"before={b_status or 'UNKNOWN'} ({b_detail})"
+
+
+def verify_report(
+    *,
+    report_path: Path,
+    target_repo: Path,
+    out_dir: Path,
+    target_name: str | None = None,
+    executor: str = "local",
+    synthesizer: Callable[[dict, list[dict], str | None], dict] | None = None,
+    provider: str = "antigravity",
+    model_name: str | None = None,
+    max_attempts: int = 2,
+    mock_runtime_pkgs: Path | None = None,
+    mock_hardening_root: Path | None = None,
+    vllm_src: Path | None = None,
+) -> dict:
+    """Verify actionable issues in `report_path` against `target_repo` and emit manifest + verified report."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    issues = report.get("issues") or []
+    target_label = target_name or target_repo.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cases_dir = out_dir / "cases"
+    cases_dir.mkdir(parents=True, exist_ok=True)
+
+    synth_fn = synthesizer
+    manifest_rows: list[dict] = []
+    results: list[dict] = []
+    verified_report = copy.deepcopy(report)
+    verified_by_id = {
+        str(row.get("id") or "").strip(): row
+        for row in (verified_report.get("issues") or [])
+        if row.get("id")
+    }
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    fingerprint = _default_fingerprint(report)
+
+    for idx, issue in enumerate(issues, start=1):
+        status = str(issue.get("status") or "").strip().lower()
+        if status not in ("supported", "open", "runtime_unverified", "blocked"):
+            continue
+        if status == "blocked" and (issue.get("blocker") or {}).get("kind") != "runtime_evidence":
+            continue
+
+        issue_id = str(issue.get("id") or f"I{idx}").strip()
+        triage = triage_issue(issue)
+        case_id = f"{target_label}-{issue_id.lower()}"
+        case_dir = cases_dir / case_id
+        case_dir.mkdir(parents=True, exist_ok=True)
+
+        # Route hardware-only issues directly to UNREACHABLE without wasting CPU cycles
+        if triage["route"] == "real-npu":
+            verdict = "UNREACHABLE"
+            note = triage["notes"]
+            entry_point = triage["entry"]
+            gate_path = None
+            before_res = None
+            after_res = None
+        else:
+            if synth_fn is None:
+                synth_fn = _build_synthesizer(provider, model_name)
+            snippets = _extract_issue_snippets(target_repo, issue)
+            last_err: str | None = None
+            exec_res: dict | None = None
+            entry_point = triage["entry"]
+            script_path = case_dir / "case_script.py"
+            patch_path = case_dir / "fix.patch"
+
+            for attempt in range(1, max(1, max_attempts) + 1):
+                try:
+                    artifact = synth_fn(issue, snippets, last_err)
+                    script_path.write_text(artifact["case_script"], encoding="utf-8")
+                    raw_patch = str(artifact.get("fix_patch") or "")
+                    has_patch = bool(raw_patch.strip())
+                    if has_patch:
+                        patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
+                    elif patch_path.exists():
+                        patch_path.unlink()
+                    if artifact.get("entry"):
+                        entry_point = str(artifact["entry"])
+
+                    if executor == "rsimock":
+                        if not has_patch:
+                            raise RuntimeError("rsimock executor requires a non-empty fix_patch")
+                        gate_out = case_dir / "gate.json"
+                        exec_res = run_rsimock_closed_loop(
+                            pr_id=case_id,
+                            pr_repo=target_repo,
+                            case_script=script_path,
+                            fix_patch=patch_path,
+                            gate_out=gate_out,
+                            mock_runtime_pkgs=mock_runtime_pkgs or Path("/workspace/rsi-mock/mock-runtime/mock_packages"),
+                            mock_hardening_root=mock_hardening_root or Path("/workspace/rsi-mock/mock-hardening"),
+                            vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
+                        )
+                    else:
+                        exec_res = _execute_local_closed_loop(
+                            target_repo=target_repo,
+                            case_script=script_path,
+                            fix_patch=patch_path if has_patch else None,
+                        )
+                    last_err = None
+                    break
+                except Exception as exc:  # noqa: BLE001 - bounded probe synthesis/harness retry
+                    last_err = f"attempt {attempt}: {exc}"
+
+            if exec_res is None:
+                verdict = "INCONCLUSIVE"
+                note = _sanitize_tsv(f"probe_failed: {last_err}", max_len=180)
+                gate_path = None
+                before_res = None
+                after_res = None
+            else:
+                verdict, detail_note = _classify_verdict(exec_res)
+                note = _sanitize_tsv(detail_note, max_len=180)
+                gate_path = exec_res.get("gate_path")
+                before_res = exec_res.get("before_fix")
+                after_res = exec_res.get("after_fix")
+
+        # Annotate copy of report so benchmark_suite.py can distinguish EXTRA_REAL_BUG vs FALSE_POSITIVE
+        v_issue = verified_by_id.get(issue_id)
+        if v_issue is not None:
+            v_issue["runtime_verdict"] = verdict
+            v_issue["runtime_note"] = note
+            if verdict == "CONFIRMED":
+                v_issue["verified_real_bug"] = True
+
+        manifest_rows.append({
+            "case_id": case_id,
+            "target": target_label,
+            "finding": issue_id,
+            "level": triage["level"],
+            "entry": _sanitize_tsv(entry_point, max_len=120),
+            "trigger_conditions": _sanitize_tsv(issue.get("configuration") or "default", max_len=140),
+            "expected_symptom": _sanitize_tsv(issue.get("decision") or issue.get("question") or "defect", max_len=140),
+            "control": triage["control"],
+            "observe": triage["observe"],
+            "verdict": verdict,
+            "fingerprint": fingerprint,
+            "rerun": f"python3 {HERE / 'auto_repro.py'} --report {report_path} --target-repo {target_repo} --out-dir {out_dir}",
+            "last_run": today,
+            "notes": note,
+        })
+        results.append({
+            "issue_id": issue_id,
+            "case_id": case_id,
+            "route": triage["route"],
+            "verdict": verdict,
+            "note": note,
+            "before_fix": before_res,
+            "after_fix": after_res,
+            "gate_path": gate_path,
+        })
+
+    manifest_path = out_dir / "manifest.tsv"
+    with manifest_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=MANIFEST_COLUMNS, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(manifest_rows)
+
+    verified_report_path = out_dir / "report_verified.json"
+    verified_report_path.write_text(json.dumps(verified_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    confirmed_ids = [r["issue_id"] for r in results if r["verdict"] == "CONFIRMED"]
+    refuted_ids = [r["issue_id"] for r in results if r["verdict"] == "REFUTED"]
+    unreachable_ids = [r["issue_id"] for r in results if r["verdict"] == "UNREACHABLE"]
+    inconclusive_ids = [r["issue_id"] for r in results if r["verdict"] == "INCONCLUSIVE"]
+
+    summary = {
+        "target": target_label,
+        "executor": executor,
+        "report": str(report_path),
+        "verified_report": str(verified_report_path),
+        "manifest": str(manifest_path),
+        "total_triaged": len(results),
+        "confirmed_ids": confirmed_ids,
+        "refuted_ids": refuted_ids,
+        "unreachable_ids": unreachable_ids,
+        "inconclusive_ids": inconclusive_ids,
+        "results": results,
+    }
+    summary_path = out_dir / "repro_summary.json"
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Auto-synthesize and execute isolated reproduction probes for an rsi-analysis report")
+    parser.add_argument("--report", type=Path, required=True, help="Input rsi-analysis report JSON")
+    parser.add_argument("--target-repo", type=Path, required=True, help="Target local repository")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for probes, manifest.tsv, and verified report")
+    parser.add_argument("--target", help="Target label in manifest.tsv (defaults to target-repo basename)")
+    parser.add_argument("--executor", choices=("local", "rsimock"), default="local")
+    parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
+    parser.add_argument("--model", help="Synthesizer model name")
+    parser.add_argument("--max-attempts", type=int, default=2, help="Max probe synthesis/repair attempts per issue")
+    parser.add_argument("--mock-runtime-pkgs", type=Path)
+    parser.add_argument("--mock-hardening-root", type=Path)
+    parser.add_argument("--vllm-src", type=Path)
+    args = parser.parse_args(argv)
+
+    summary = verify_report(
+        report_path=args.report,
+        target_repo=args.target_repo,
+        out_dir=args.out_dir,
+        target_name=args.target,
+        executor=args.executor,
+        provider=args.provider,
+        model_name=args.model,
+        max_attempts=args.max_attempts,
+        mock_runtime_pkgs=args.mock_runtime_pkgs,
+        mock_hardening_root=args.mock_hardening_root,
+        vllm_src=args.vllm_src,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

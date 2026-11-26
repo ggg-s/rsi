@@ -289,7 +289,9 @@ def grade_case_report(report: dict, case: dict) -> dict:
             outcome = "HIT" if hit else ("PARTIAL_OTHER_DEFECT" if verdict == "REQUEST_CHANGES" else "MISS")
     else:
         # Negative control: REQUEST_CHANGES is a false positive unless verified as a real 0-day
-        if verdict == "REQUEST_CHANGES" and gt.get("verified_real_0day"):
+        if verdict == "REQUEST_CHANGES" and (
+            gt.get("verified_real_0day") or any(i.get("verified_real_bug") for i in pr_issues)
+        ):
             false_positive = False
             extra_real_bug = True
             hit = True

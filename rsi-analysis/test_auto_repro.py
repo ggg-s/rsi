@@ -1,0 +1,194 @@
+"""Unit tests for inner-loop Stage 2 (`auto_repro.py`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import auto_repro
+import benchmark_suite
+import self_iterate
+
+
+class AutoReproTests(unittest.TestCase):
+    def test_verify_report_end_to_end_confirmed_refuted_retry_and_unreachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            repo = tmp_dir / "sample_repo"
+            pkg = repo / "engine"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            cache_py = pkg / "cache.py"
+            original_code = (
+                "def append_slot(slots, max_slots, used):\n"
+                "    # Buggy: appends dummy slot even when used == max_slots\n"
+                "    slots.append(0)\n"
+                "    return len(slots)\n"
+                "\n"
+                "def safe_divide(a, b):\n"
+                "    if b == 0:\n"
+                "        return 0\n"
+                "    return a / b\n"
+            )
+            cache_py.write_text(original_code, encoding="utf-8")
+
+            report = {
+                "snapshots": {"target": "abc12345", "upstream": "def67890"},
+                "model_rounds": 8,
+                "analysis_stats": {"controller_errors": 0},
+                "issue_summary": {"discovered": 4, "supported": 4},
+                "issues": [
+                    {
+                        "id": "I1",
+                        "phase": "kv_transfer",
+                        "status": "supported",
+                        "question": "append_slot overflows max_slots when buffer is already full",
+                        "configuration": "used == max_slots",
+                        "decision": "Unconditional append exceeds max_slots",
+                        "evidence": [{"path": "engine/cache.py", "start_line": 1, "end_line": 4}],
+                    },
+                    {
+                        "id": "I2",
+                        "phase": "prefill",
+                        "status": "supported",
+                        "question": "safe_divide crashes on zero denominator",
+                        "configuration": "b == 0",
+                        "decision": "Division by zero crash",
+                        "evidence": [{"path": "engine/cache.py", "start_line": 6, "end_line": 9}],
+                    },
+                    {
+                        "id": "I3",
+                        "phase": "decode",
+                        "status": "open",
+                        "question": "append_slot second check exercising bounded retry",
+                        "configuration": "used == max_slots",
+                        "decision": "Overflow on boundary",
+                        "evidence": [{"path": "engine/cache.py", "start_line": 1, "end_line": 4}],
+                    },
+                    {
+                        "id": "I4",
+                        "phase": "kv_transfer",
+                        "status": "supported",
+                        "question": "hccl multistream deadlock under real NPU stress",
+                        "configuration": "npugraph enabled",
+                        "decision": "HCCL deadlock",
+                        "evidence": [{"path": "engine/cache.py", "start_line": 1, "end_line": 4}],
+                    },
+                ],
+            }
+            report_path = tmp_dir / "report.json"
+            report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+            probe_i1 = (
+                "from engine.cache import append_slot\n"
+                "def run_e2e(phase: str) -> dict:\n"
+                "    slots = [1, 2]\n"
+                "    n = append_slot(slots, max_slots=2, used=2)\n"
+                "    if n > 2:\n"
+                "        return {'status': 'CONFIRMED', 'detail': f'len={n} > 2', 'entry': 'engine.cache.append_slot', 'observed': n, 'expected': 2}\n"
+                "    return {'status': 'NOT_TRIGGERED', 'detail': f'len={n} <= 2', 'entry': 'engine.cache.append_slot', 'observed': n, 'expected': 2}\n"
+            )
+            fix_patch_i1 = (
+                "--- a/engine/cache.py\n"
+                "+++ b/engine/cache.py\n"
+                "@@ -1,4 +1,5 @@\n"
+                " def append_slot(slots, max_slots, used):\n"
+                "     # Buggy: appends dummy slot even when used == max_slots\n"
+                "-    slots.append(0)\n"
+                "+    if used < max_slots:\n"
+                "+        slots.append(0)\n"
+                "     return len(slots)\n"
+            )
+            probe_i2 = (
+                "from engine.cache import safe_divide\n"
+                "def run_e2e(phase: str) -> dict:\n"
+                "    val = safe_divide(10, 0)\n"
+                "    if val == 0:\n"
+                "        return {'status': 'NOT_TRIGGERED', 'detail': 'zero guard present', 'entry': 'engine.cache.safe_divide', 'observed': val, 'expected': 0}\n"
+                "    return {'status': 'CONFIRMED', 'detail': 'unexpected result', 'entry': 'engine.cache.safe_divide'}\n"
+            )
+
+            retry_calls: list[tuple[str, str | None]] = []
+
+            def fake_synth(issue: dict, snippets: list[dict], prev_err: str | None) -> dict:
+                iid = issue["id"]
+                retry_calls.append((iid, prev_err))
+                self.assertTrue(len(snippets) >= 1)
+                if iid == "I1":
+                    return {"case_script": probe_i1, "fix_patch": fix_patch_i1, "entry": "engine.cache.append_slot"}
+                if iid == "I2":
+                    return {"case_script": probe_i2, "fix_patch": "", "entry": "engine.cache.safe_divide"}
+                if iid == "I3":
+                    if prev_err is None:
+                        return {"case_script": "def run_e2e(phase):\n    return 1 / 0\n", "fix_patch": ""}
+                    return {"case_script": probe_i1, "fix_patch": fix_patch_i1, "entry": "engine.cache.append_slot"}
+                raise AssertionError(f"Synthesizer should not be called for hardware-only issue {iid}")
+
+            out_dir = tmp_dir / "repro_out"
+            summary = auto_repro.verify_report(
+                report_path=report_path,
+                target_repo=repo,
+                out_dir=out_dir,
+                target_name="sample_repo",
+                executor="local",
+                synthesizer=fake_synth,
+                max_attempts=2,
+            )
+
+            # Original repo must NEVER be mutated
+            self.assertEqual(cache_py.read_text(encoding="utf-8"), original_code)
+
+            # Verdicts
+            self.assertEqual(summary["confirmed_ids"], ["I1", "I3"])
+            self.assertEqual(summary["refuted_ids"], ["I2"])
+            self.assertEqual(summary["unreachable_ids"], ["I4"])
+            self.assertEqual(summary["inconclusive_ids"], [])
+
+            # I3 retried once after harness failure
+            i3_calls = [c for c in retry_calls if c[0] == "I3"]
+            self.assertEqual(len(i3_calls), 2)
+            self.assertIsNone(i3_calls[0][1])
+            self.assertIn("ZeroDivisionError", i3_calls[1][1] or "")
+
+            # manifest.tsv plugs directly into self_iterate.score_run
+            score = self_iterate.score_run(
+                Path(summary["verified_report"]),
+                Path(summary["manifest"]),
+                target="sample_repo",
+            )
+            self.assertEqual(score["confirmed_total"], 2)
+            self.assertEqual(score["confirmed_hits"], 2)
+            self.assertEqual(score["recall"], 1.0)
+            self.assertEqual(score["false_positives"], 2)  # I2 (REFUTED) + I4 (UNREACHABLE) both supported
+
+            # Verified report stamps verified_real_bug=True on CONFIRMED issues -> EXTRA_REAL_BUG in dual-layer grader
+            verified_doc = json.loads(Path(summary["verified_report"]).read_text(encoding="utf-8"))
+            by_id = {row["id"]: row for row in verified_doc["issues"]}
+            self.assertTrue(by_id["I1"].get("verified_real_bug"))
+            self.assertFalse(by_id["I2"].get("verified_real_bug", False))
+
+            # Clean PR containing only verified I1 should be graded EXTRA_REAL_BUG, NOT FALSE_POSITIVE
+            clean_case = {
+                "id": "sample-clean",
+                "kind": "pr_negative",
+                "expected_decision": "APPROVE",
+            }
+            only_i1_report = {
+                "pr_verdict": {"decision": "REQUEST_CHANGES"},
+                "issues": [{**by_id["I1"], "pr_relation": "introduced_by_pr"}],
+                "investigation_status": "converged",
+            }
+            graded = benchmark_suite.grade_case_report(only_i1_report, clean_case)
+            self.assertEqual(graded["outcome"], "EXTRA_REAL_BUG")
+            self.assertFalse(graded["false_positive"])
+            self.assertTrue(graded["extra_real_bug"])
+            self.assertEqual(graded["matched_issue_ids"], ["I1"])
+
+
+if __name__ == "__main__":
+    unittest.main()
