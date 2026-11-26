@@ -464,6 +464,13 @@ def evaluate_gate(
             cand_rec = float(candidate_suite.get("recall") or 0.0)
             if cand_rec < base_rec:
                 reasons.append(f"Benchmark suite recall regressed: candidate={cand_rec} < baseline={base_rec}")
+            if "defect_recall" in baseline_suite and "defect_recall" in candidate_suite:
+                base_drec = float(baseline_suite.get("defect_recall") or 0.0)
+                cand_drec = float(candidate_suite.get("defect_recall") or 0.0)
+                if cand_drec < base_drec:
+                    reasons.append(
+                        f"Benchmark suite defect_recall regressed: candidate={cand_drec} < baseline={base_drec}"
+                    )
             base_err = int(baseline_suite.get("total_controller_errors") or 0)
             cand_err = int(candidate_suite.get("total_controller_errors") or 0)
             if cand_err > base_err:

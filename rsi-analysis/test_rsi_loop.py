@@ -220,6 +220,78 @@ class RSIClosedLoopTests(unittest.TestCase):
         all_clustered = [p for c in clusters for p in c["paths"]]
         self.assertEqual(sorted(all_clustered), ["pkg/added.py", "pkg/keep.py"])
 
+    def test_dual_layer_multi_defect_scoring_and_extra_real_bug(self):
+        multi_case = {
+            "id": "pr-multi-3defects",
+            "kind": "pr_positive",
+            "expected_decision": "REQUEST_CHANGES",
+            "ground_truth": {
+                "defects": [
+                    {"id": "D1", "files": ["a.py"], "lines": [100, 120], "symbols": ["foo_bar"]},
+                    {"id": "D2", "files": ["b.py"], "lines": [40, 55], "symbols": ["baz_qux"]},
+                    {"id": "D3", "files": ["c.py"], "lines": [10, 20]},
+                ]
+            },
+        }
+        # Report catches only D1 (out of 3) -> PARTIAL_DEFECT_HIT, defect_recall=0.3333
+        partial_rep = {
+            "investigation_status": "converged",
+            "model_rounds": 12,
+            "analysis_stats": {"controller_errors": 0, "current_run_repair_calls": 0},
+            "pr_verdict": {"decision": "REQUEST_CHANGES"},
+            "issues": [
+                {
+                    "id": "I1", "status": "supported", "attribution": "introduced_by_pr",
+                    "question": "foo_bar crashes on boundary",
+                    "evidence": [{"path": "a.py", "start": 105, "end": 115}],
+                },
+                # Wrong line range for D2 -> must NOT match D2
+                {
+                    "id": "I2", "status": "supported", "attribution": "introduced_by_pr",
+                    "question": "baz_qux unrelated line",
+                    "evidence": [{"path": "b.py", "start": 400, "end": 410}],
+                },
+            ],
+        }
+        g_partial = grade_case_report(partial_rep, multi_case)
+        self.assertEqual(g_partial["outcome"], "PARTIAL_DEFECT_HIT")
+        self.assertEqual(g_partial["defect_total"], 3)
+        self.assertEqual(g_partial["defect_hits"], 1)
+        self.assertEqual(g_partial["defect_recall"], 0.3333)
+        self.assertEqual(g_partial["matched_defect_ids"], ["D1"])
+        self.assertEqual(g_partial["missed_defect_ids"], ["D2", "D3"])
+
+        # Negative control that actually contains a verified real 0-day -> EXTRA_REAL_BUG (not FALSE_POSITIVE)
+        zero_day_neg = {
+            "id": "pr-clean-0day",
+            "kind": "pr_negative",
+            "expected_decision": "APPROVE",
+            "ground_truth": {"verified_real_0day": True},
+        }
+        g_0day = grade_case_report(partial_rep, zero_day_neg)
+        self.assertEqual(g_0day["outcome"], "EXTRA_REAL_BUG")
+        self.assertFalse(g_0day["false_positive"])
+        self.assertTrue(g_0day["extra_real_bug"])
+
+        sc = summarize_suite_grades([g_partial, g_0day])
+        self.assertEqual(sc["recall"], 1.0)
+        self.assertEqual(sc["defect_recall"], 0.3333)
+        self.assertEqual(sc["false_positives"], 0)
+        self.assertEqual(sc["extra_real_bugs"], 1)
+
+        # Gate must reject defect_recall regression even if PR-level recall stayed 1.0
+        live_store = self.root / "live_d.json"
+        cand_store = self.root / "cand_d.json"
+        cand_store.write_text("[]\n", encoding="utf-8")
+        reg = evaluate_gate(
+            self.methods_base, live_store, cand_store,
+            baseline_suite={"recall": 1.0, "defect_recall": 0.6667, "false_positives": 0, "total_controller_errors": 0},
+            candidate_suite={"recall": 1.0, "defect_recall": 0.3333, "false_positives": 0, "total_controller_errors": 0},
+            run_tests=False, promote=False,
+        )
+        self.assertFalse(reg["passed"])
+        self.assertTrue(any("defect_recall regressed" in r for r in reg["reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

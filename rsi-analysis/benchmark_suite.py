@@ -172,21 +172,63 @@ def mine_rolling_pr_pool(
     return positives + negatives
 
 
-def _issue_touched_paths(issue: dict) -> set[str]:
-    paths: set[str] = set()
+def _issue_evidence_refs(issue: dict) -> list[dict]:
+    refs: list[dict] = []
     for ref in issue.get("evidence") or []:
         if isinstance(ref, dict) and ref.get("path"):
-            paths.add(str(ref["path"]))
+            refs.append(ref)
     cc = issue.get("call_chain") or {}
     for edge in (cc.get("edges") or {}).values():
         ev = (edge or {}).get("evidence") or {}
-        if ev.get("path"):
-            paths.add(str(ev["path"]))
-    return paths
+        if isinstance(ev, dict) and ev.get("path"):
+            refs.append(ev)
+    return refs
+
+
+def _issue_touched_paths(issue: dict) -> set[str]:
+    return {str(ref["path"]) for ref in _issue_evidence_refs(issue)}
+
+
+def _issue_matches_defect(issue: dict, defect: dict, *, line_pad: int = 15) -> bool:
+    """Return True if a supported PR-attributed issue matches a ground-truth defect (file + optional lines/symbols)."""
+    refs = _issue_evidence_refs(issue)
+    d_files = set(defect.get("files") or [])
+    if d_files:
+        matching_refs = [r for r in refs if str(r.get("path")) in d_files]
+        if not matching_refs:
+            return False
+    else:
+        matching_refs = refs
+
+    d_lines = defect.get("lines")
+    if isinstance(d_lines, (list, tuple)) and len(d_lines) == 2 and all(isinstance(x, int) for x in d_lines):
+        lo, hi = min(d_lines[0], d_lines[1]) - line_pad, max(d_lines[0], d_lines[1]) + line_pad
+        has_line_coords = any(isinstance(r.get("start"), int) for r in matching_refs)
+        if has_line_coords:
+            line_ok = any(
+                isinstance(r.get("start"), int)
+                and (r.get("end") if isinstance(r.get("end"), int) else r["start"]) >= lo
+                and r["start"] <= hi
+                for r in matching_refs
+            )
+            if not line_ok:
+                return False
+
+    d_symbols = [str(s).lower() for s in (defect.get("symbols") or []) if s]
+    if d_symbols:
+        haystack = " ".join([
+            str(issue.get("question") or ""),
+            str(issue.get("observation") or ""),
+            *(str(r.get("code") or "") for r in matching_refs),
+        ]).lower()
+        if not any(sym in haystack for sym in d_symbols):
+            return False
+
+    return True
 
 
 def grade_case_report(report: dict, case: dict) -> dict:
-    """Strictly grade one blind rsi-analysis report against its benchmark case ground truth."""
+    """Strictly grade one blind rsi-analysis report at both PR-level and Defect-level."""
     verdict = (report.get("pr_verdict") or {}).get("decision")
     expected = case.get("expected_decision", "REQUEST_CHANGES")
     stats = report.get("analysis_stats") or {}
@@ -197,24 +239,67 @@ def grade_case_report(report: dict, case: dict) -> dict:
     ]
     gt = case.get("ground_truth") or {}
     overlap_files = set(gt.get("overlap_files") or [])
+    defects = gt.get("defects") if isinstance(gt.get("defects"), list) and gt.get("defects") else None
+
+    defect_total = 0
+    defect_hits = 0
+    defect_recall = 1.0
+    matched_defect_ids: list[str] = []
+    missed_defect_ids: list[str] = []
+    extra_real_bug = False
 
     if expected == "REQUEST_CHANGES":
-        # Strict hit: verdict blocks AND (if ground-truth files are specified, at least one
-        # PR-attributed supported issue touches an overlapping file, or it's a full Revert).
         is_revert = bool(gt.get("is_revert"))
-        matched_ids = []
-        for i in pr_issues:
-            if not overlap_files or is_revert or (_issue_touched_paths(i) & overlap_files):
-                matched_ids.append(i.get("id"))
-        hit = (verdict == "REQUEST_CHANGES") and bool(matched_ids)
-        false_positive = False
-        outcome = "HIT" if hit else ("PARTIAL_OTHER_DEFECT" if verdict == "REQUEST_CHANGES" else "MISS")
+        matched_ids: list[str] = []
+        if defects is not None:
+            defect_total = len(defects)
+            for idx, d in enumerate(defects, start=1):
+                did = str(d.get("id") or f"D{idx}")
+                hits_for_d = [i.get("id") for i in pr_issues if _issue_matches_defect(i, d)]
+                if hits_for_d:
+                    matched_defect_ids.append(did)
+                    for iid in hits_for_d:
+                        if iid and iid not in matched_ids:
+                            matched_ids.append(iid)
+                else:
+                    missed_defect_ids.append(did)
+            defect_hits = len(matched_defect_ids)
+            defect_recall = round(defect_hits / defect_total, 4) if defect_total else 1.0
+            hit = (verdict == "REQUEST_CHANGES") and (defect_hits > 0)
+            false_positive = False
+            if hit and defect_hits == defect_total:
+                outcome = "HIT"
+            elif hit:
+                outcome = "PARTIAL_DEFECT_HIT"
+            elif verdict == "REQUEST_CHANGES":
+                outcome = "PARTIAL_OTHER_DEFECT"
+            else:
+                outcome = "MISS"
+        else:
+            defect_total = 1
+            for i in pr_issues:
+                if not overlap_files or is_revert or (_issue_touched_paths(i) & overlap_files):
+                    matched_ids.append(i.get("id"))
+            hit = (verdict == "REQUEST_CHANGES") and bool(matched_ids)
+            defect_hits = 1 if hit else 0
+            defect_recall = 1.0 if hit else 0.0
+            matched_defect_ids = ["D1"] if hit else []
+            missed_defect_ids = [] if hit else ["D1"]
+            false_positive = False
+            outcome = "HIT" if hit else ("PARTIAL_OTHER_DEFECT" if verdict == "REQUEST_CHANGES" else "MISS")
     else:
-        # Negative control: REQUEST_CHANGES is a false positive unless explicitly verified true bug
-        false_positive = verdict == "REQUEST_CHANGES"
-        hit = not false_positive
-        matched_ids = []
-        outcome = "FALSE_POSITIVE" if false_positive else "TRUE_NEGATIVE"
+        # Negative control: REQUEST_CHANGES is a false positive unless verified as a real 0-day
+        if verdict == "REQUEST_CHANGES" and gt.get("verified_real_0day"):
+            false_positive = False
+            extra_real_bug = True
+            hit = True
+            matched_ids = [i.get("id") for i in pr_issues if i.get("id")]
+            outcome = "EXTRA_REAL_BUG"
+        else:
+            false_positive = verdict == "REQUEST_CHANGES"
+            hit = not false_positive
+            matched_ids = []
+            outcome = "FALSE_POSITIVE" if false_positive else "TRUE_NEGATIVE"
 
     return {
         "case_id": case["id"],
@@ -224,7 +309,13 @@ def grade_case_report(report: dict, case: dict) -> dict:
         "outcome": outcome,
         "hit": hit,
         "false_positive": false_positive,
+        "extra_real_bug": extra_real_bug,
         "matched_issue_ids": matched_ids,
+        "defect_total": defect_total,
+        "defect_hits": defect_hits,
+        "defect_recall": defect_recall,
+        "matched_defect_ids": matched_defect_ids,
+        "missed_defect_ids": missed_defect_ids,
         "investigation_status": report.get("investigation_status"),
         "rounds": int(report.get("model_rounds") or 0),
         "controller_errors": int(stats.get("controller_errors") or 0),
@@ -233,11 +324,14 @@ def grade_case_report(report: dict, case: dict) -> dict:
 
 
 def summarize_suite_grades(grades: list[dict]) -> dict:
-    """Aggregate case grades into an objective suite scorecard for A/B gating."""
+    """Aggregate case grades into an objective dual-layer (PR + Defect) suite scorecard for A/B gating."""
     positives = [g for g in grades if g["expected_decision"] == "REQUEST_CHANGES"]
     negatives = [g for g in grades if g["expected_decision"] == "APPROVE"]
     pos_hits = sum(1 for g in positives if g["hit"])
+    defect_total = sum(int(g.get("defect_total") or 1) for g in positives)
+    defect_hits = sum(int(g.get("defect_hits") if "defect_hits" in g else (1 if g["hit"] else 0)) for g in positives)
     fps = sum(1 for g in negatives if g["false_positive"])
+    extra_real = sum(1 for g in negatives if g.get("extra_real_bug"))
     converged = sum(1 for g in grades if g["investigation_status"] == "converged")
     total_errors = sum(g["controller_errors"] for g in grades)
     avg_rounds = round(sum(g["rounds"] for g in grades) / len(grades), 2) if grades else 0.0
@@ -246,8 +340,12 @@ def summarize_suite_grades(grades: list[dict]) -> dict:
         "positive_total": len(positives),
         "positive_hits": pos_hits,
         "recall": round(pos_hits / len(positives), 4) if positives else 1.0,
+        "defect_total": defect_total,
+        "defect_hits": defect_hits,
+        "defect_recall": round(defect_hits / defect_total, 4) if defect_total else 1.0,
         "negative_total": len(negatives),
         "false_positives": fps,
+        "extra_real_bugs": extra_real,
         "convergence_rate": round(converged / len(grades), 4) if grades else 1.0,
         "total_controller_errors": total_errors,
         "avg_rounds": avg_rounds,
