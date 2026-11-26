@@ -1,0 +1,297 @@
+{
+ "counts": {
+  "installed": 8,
+  "blockpool_patched": 3,
+  "manager_patched": 2,
+  "worker_patched": 2,
+  "backend_patched": 2,
+  "preempt_enter": 184,
+  "preempt_exit": 184,
+  "bind_meta": 184,
+  "get_finished_enter": 183,
+  "get_finished_exit": 183,
+  "store_scheduled": 5,
+  "launch": 5,
+  "copy_start": 5,
+  "copy_end": 5,
+  "bp_free_blocks_tracked": 11,
+  "store_complete": 5,
+  "bp_get_new_tracked": 1,
+  "flush_enter": 1,
+  "flush_exit": 1
+ },
+ "store_scheduled": 5,
+ "n_store_launched": 5,
+ "n_load_launched": 0,
+ "n_flushes": 1,
+ "n_preempt_need_flush": 1,
+ "flushes": [
+  {
+   "t_enter": 256.714742,
+   "t_exit": 256.714878,
+   "dur": 0.000136,
+   "store_events_pub_at_enter": [],
+   "in_flight_stores_at_enter": [],
+   "in_flight_stores_at_exit": [],
+   "flush_returned_before_copy_done": false
+  }
+ ],
+ "flush_inflight_overlap": [],
+ "any_flush_returned_before_copy_done": false,
+ "store_integrity": [
+  {
+   "event_idx": 0,
+   "src_digest_launch": "00000000",
+   "src_digest_copy": "00000000",
+   "src_digest_copy_end": "00000000",
+   "dst_digest": "00000000",
+   "src_changed_launch_vs_copy": false,
+   "dst_matches_src": true
+  },
+  {
+   "event_idx": 1,
+   "src_digest_launch": "00000000",
+   "src_digest_copy": "00000000",
+   "src_digest_copy_end": "00000000",
+   "dst_digest": "00000000",
+   "src_changed_launch_vs_copy": false,
+   "dst_matches_src": true
+  },
+  {
+   "event_idx": 2,
+   "src_digest_launch": "00000000",
+   "src_digest_copy": "00000000",
+   "src_digest_copy_end": "00000000",
+   "dst_digest": "00000000",
+   "src_changed_launch_vs_copy": false,
+   "dst_matches_src": true
+  },
+  {
+   "event_idx": 3,
+   "src_digest_launch": "00000000",
+   "src_digest_copy": "00000000",
+   "src_digest_copy_end": "00000000",
+   "dst_digest": "00000000",
+   "src_changed_launch_vs_copy": false,
+   "dst_matches_src": true
+  },
+  {
+   "event_idx": 4,
+   "src_digest_launch": "00000000",
+   "src_digest_copy": "00000000",
+   "src_digest_copy_end": "00000000",
+   "dst_digest": "00000000",
+   "src_changed_launch_vs_copy": false,
+   "dst_matches_src": true
+  }
+ ],
+ "any_src_changed": false,
+ "any_dst_mismatch": false,
+ "tracked_block_reallocated": true,
+ "tracked_block_freed": true,
+ "reuse_events": {
+  "get_new_tracked": [
+   {
+    "t": 229.11443,
+    "wall": 1795086740.707867,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_get_new_tracked",
+    "blk": [
+     [
+      7,
+      1
+     ]
+    ]
+   }
+  ],
+  "free_tracked": [
+   {
+    "t": 227.592973,
+    "wall": 1795086739.186408,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      1,
+      0
+     ],
+     [
+      2,
+      0
+     ],
+     [
+      3,
+      0
+     ]
+    ]
+   },
+   {
+    "t": 227.593156,
+    "wall": 1795086739.18659,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      1,
+      1
+     ],
+     [
+      2,
+      1
+     ],
+     [
+      3,
+      1
+     ]
+    ]
+   },
+   {
+    "t": 227.809647,
+    "wall": 1795086739.403083,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      5,
+      0
+     ],
+     [
+      6,
+      0
+     ]
+    ]
+   },
+   {
+    "t": 227.809847,
+    "wall": 1795086739.403281,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      5,
+      1
+     ],
+     [
+      6,
+      1
+     ],
+     [
+      7,
+      1
+     ]
+    ]
+   },
+   {
+    "t": 229.777459,
+    "wall": 1795086741.370894,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      7,
+      0
+     ]
+    ]
+   },
+   {
+    "t": 229.777636,
+    "wall": 1795086741.37107,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      4,
+      1
+     ]
+    ]
+   },
+   {
+    "t": 229.995776,
+    "wall": 1795086741.589212,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      8,
+      0
+     ]
+    ]
+   },
+   {
+    "t": 229.995954,
+    "wall": 1795086741.589387,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      8,
+      1
+     ]
+    ]
+   },
+   {
+    "t": 256.714067,
+    "wall": 1795086768.307503,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      8,
+      0
+     ],
+     [
+      7,
+      0
+     ],
+     [
+      6,
+      0
+     ],
+     [
+      5,
+      0
+     ]
+    ]
+   },
+   {
+    "t": 257.527096,
+    "wall": 1795086769.120532,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      9,
+      0
+     ]
+    ]
+   },
+   {
+    "t": 257.52727,
+    "wall": 1795086769.120704,
+    "pid": 241,
+    "thread": "MainThread",
+    "ev": "bp_free_blocks_tracked",
+    "blk": [
+     [
+      9,
+      1
+     ]
+    ]
+   }
+  ],
+  "touch_tracked": []
+ },
+ "register": null,
+ "verdict": "L2_NO_WINDOW"
+}

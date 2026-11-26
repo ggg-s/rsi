@@ -1,0 +1,74 @@
+==============================================================================
+R11 EVIDENCE  tag=r11_marked  mode=marked
+==============================================================================
+probe wrapped   : ['worker.__init__', 'worker.bind_connector_metadata', 'DmaCopyBackend.launch_copy', 'copy_backend.copy_blocks(leaf)', 'scheduler.build_connector_meta', 'scheduler.get_num_new_matched_tokens']
+worker          : {'kind': 'worker_init', 'n_gpu_tensors': 0, 'num_cpu_blocks': 0, 'cpu_gb': 8.0, 't': 1795090917.473, 'pid': 159}
+bind_meta       : {}
+serve           : {'gpu_kv_tokens': 1093, 'cpu_blocks': 10627, 'unique_gpu_kv_tensors': None, 'init_failed': False, 'tracebacks': 2, 'r11_probe_install_fail': False}
+counts          : {'launch_store': 0, 'launch_load': 0, 'copy_done_store': 7, 'copy_done_load': 0, 'prefix_match': 9, 'build_meta_with_load': 0, 'worker_bind_with_load': 0, 'worker_inits': 2, 'probe_process_pids': [1, 158, 159]}
+
+-- prefix_match / CPU offload decision (scheduler side) --
+req                           ntok gpu_computed  cpu_hit  max_hit
+cmpl-baa6599cb13aa754-0-89e8   224            0        0      223
+cmpl-8432368e05d4f400-0-b26a   224            0        0      223
+cmpl-a2c383ed5f0cc9bd-0-8f26   224            0        0      223
+cmpl-970d28dcb55133ba-0-9a94   224            0        0      223
+cmpl-bc96337af9b5529f-0-86da   224            0        0      223
+cmpl-8c9c099eb8bf7857-0-9cfe   224            0        0      223
+cmpl-995ff4ca6daa6dfb-0-8d52   224            0        0      223
+cmpl-804184913f41370e-0-b7b3   224            0        0      223
+cmpl-9fb260271f5b3b0d-0-96aa   224            0        0      223
+
+-- LOAD (H2D) copy events: content consistency --
+  (none)
+
+-- STORE (D2H) copy events (corroboration; full analysis is W2/R5) --
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  ... 1 more store copy_done
+
+-- driver requests --
+  A              idx=0     len=224 mt=3 code=200 elapsed=38.493s finish=length usage={'prompt_tokens': 224, 'total_tokens': 227, 'completion_tokens': 3, 'prompt_tokens_details': None}
+  flood0.0       idx=1     len=224 mt=2 code=200 elapsed=27.726s finish=length usage={'prompt_tokens': 224, 'total_tokens': 226, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  flood0.1       idx=2     len=224 mt=2 code=200 elapsed=28.282s finish=length usage={'prompt_tokens': 224, 'total_tokens': 226, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  flood0.2       idx=3     len=224 mt=2 code=200 elapsed=27.6s finish=length usage={'prompt_tokens': 224, 'total_tokens': 226, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  replay1        idx=0     len=224 mt=2 code=200 elapsed=27.778s finish=length usage={'prompt_tokens': 224, 'total_tokens': 226, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  flood1.0       idx=4     len=224 mt=2 code=200 elapsed=26.51s finish=length usage={'prompt_tokens': 224, 'total_tokens': 226, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  flood1.1       idx=5     len=224 mt=2 code=200 elapsed=25.248s finish=length usage={'prompt_tokens': 224, 'total_tokens': 226, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  flood1.2       idx=6     len=224 mt=2 code=200 elapsed=25.201s finish=length usage={'prompt_tokens': 224, 'total_tokens': 226, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  replay2        idx=0     len=224 mt=2 code=500 elapsed=17.707s finish=None usage={}
+  flood2.0       idx=7     len=224 mt=2 code=-1 elapsed=0.01s finish=None usage={}
+  flood2.1       idx=8     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood2.2       idx=9     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  replay3        idx=0     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood3.0       idx=10    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood3.1       idx=11    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood3.2       idx=12    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  replay4        idx=0     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood4.0       idx=13    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood4.1       idx=14    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood4.2       idx=15    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  replay5        idx=0     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood5.0       idx=16    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood5.1       idx=17    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood5.2       idx=18    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  replay6        idx=0     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood6.0       idx=19    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood6.1       idx=20    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood6.2       idx=21    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  replay7        idx=0     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood7.0       idx=22    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood7.1       idx=23    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  flood7.2       idx=24    len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  replay8        idx=0     len=224 mt=2 code=-1 elapsed=0.0s finish=None usage={}
+  control_fresh  idx=1234  len=224 mt=1 code=-1 elapsed=0.0s finish=None usage={}
+driver_done: triggered=False attempts=8 loads=0
+
+------------------------------------------------------------------------------
+VERDICT: UNREACHABLE
+WHY    : no H2D copy_done (load) event was issued by the engine
+------------------------------------------------------------------------------

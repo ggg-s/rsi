@@ -1,0 +1,71 @@
+{
+  "case": "dsv4_control",
+  "groups": 6,
+  "level": "L3-support",
+  "level_note": "positive control for L3: same slot, success => sentinel present",
+  "store_get_failed": false,
+  "load_attempted": true,
+  "block_ids_by_group_lens": [
+    [
+      40,
+      2,
+      157,
+      157,
+      2501,
+      626
+    ]
+  ],
+  "invalid_block_ids_after_start_load_kv": [],
+  "record_failed_blocks_failed": null,
+  "get_block_ids_with_load_errors_ret": [],
+  "skip_invalid_block_log": false,
+  "recompute_log": false,
+  "req1_status": 200,
+  "req1_usage": {
+    "prompt_tokens": 5001,
+    "total_tokens": 5002,
+    "completion_tokens": 1,
+    "prompt_tokens_details": null
+  },
+  "req2_status": 200,
+  "req2_usage": {
+    "prompt_tokens": 5001,
+    "total_tokens": 5002,
+    "completion_tokens": 1,
+    "prompt_tokens_details": null
+  },
+  "req2_elapsed_s": 1.839,
+  "content_evidence": {
+    "sentinel_enabled": true,
+    "slot_read_ok": true,
+    "n_sentinel_events": 61,
+    "n_success_keys": 61,
+    "n_fail_keys": 0,
+    "success_sentinel_present_all": true,
+    "group1_fail_block_ids": [],
+    "group1_fail_sentinel_present": null,
+    "group1_success_sentinel_present_all": true,
+    "fail_sentinel_present_any": null,
+    "sample_fail_key": null,
+    "sample_success_key": {
+      "group": 1,
+      "block_ids": [
+        3465
+      ],
+      "ret": 0,
+      "wrote": true,
+      "sentinel_present": true,
+      "changed": true,
+      "post": {
+        "ok": true,
+        "in_range": true,
+        "all_sentinel": true,
+        "n": 655360,
+        "sample": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
+      },
+      "pre_sample": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "verdict": "CONTROL_OK",
+  "reason": "successful get landed the sentinel into the group-1 KV slot (content-level positive control)"
+}

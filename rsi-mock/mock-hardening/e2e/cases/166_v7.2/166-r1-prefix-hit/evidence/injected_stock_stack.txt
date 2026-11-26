@@ -1,0 +1,35 @@
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233] Traceback (most recent call last):
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm/vllm/v1/engine/core.py", line 1224, in run_engine_core
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     engine_core.run_busy_loop()
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm/vllm/v1/engine/core.py", line 1265, in run_busy_loop
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     self._process_engine_step()
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm/vllm/v1/engine/core.py", line 1304, in _process_engine_step
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     outputs, model_executed = self.step_fn()
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]                               ^^^^^^^^^^^^^^
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm/vllm/v1/engine/core.py", line 547, in step_with_batch_queue
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm-ascend/vllm_ascend/patch/platform/patch_balance_schedule.py", line 166, in schedule
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     return super().schedule(throttle_prefills)
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm/vllm/v1/core/sched/scheduler.py", line 931, in schedule
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     self.connector.update_state_after_alloc(
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm/vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py", line 198, in update_state_after_alloc
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     self.scheduler_manager.update_state_after_alloc(
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/work/mock_patch/e2e_probe.py", line 374, in usa
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     res = orig_usa(self, request, blocks, num_external_tokens)
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]   File "/vllm-workspace/vllm/vllm/v1/simple_kv_offload/manager.py", line 388, in update_state_after_alloc
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]     gpu_block_ids.append(group_gpu_ids[gpu_ext_start + i])
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233]                          ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=125) ERROR 11-19 10:35:28 [core.py:1233] IndexError: list index out of range
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704] AsyncLLM output_handler failed.
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704] Traceback (most recent call last):
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704]   File "/vllm-workspace/vllm/vllm/v1/engine/async_llm.py", line 660, in output_handler
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704]     outputs = await engine_core.get_output_async()
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704]               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704]   File "/vllm-workspace/vllm/vllm/v1/engine/core_client.py", line 1061, in get_output_async
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704]     raise self._format_exception(outputs) from None
+(APIServer pid=1) ERROR 11-19 10:35:28 [async_llm.py:704] vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.
+(APIServer pid=1) INFO:     127.0.0.1:58680 - "POST /v1/completions HTTP/1.1" 500 Internal Server Error
+(APIServer pid=1) INFO:     Shutting down

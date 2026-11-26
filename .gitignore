@@ -2,7 +2,12 @@
 downloads/
 sources/
 reports/
-rsi-mock/
+
+# Compiled mock binaries and generated weights
+*.so
+rsi-mock/mock-runtime/fake_weights/
+rsi-mock/mock-runtime/vllm_src
+rsi-mock/mock-runtime/vllm_ascend_src
 
 # OS / Editor / Python artifacts
 .DS_Store

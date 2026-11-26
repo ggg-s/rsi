@@ -1,0 +1,974 @@
+{"t": 0.000127, "wall": 1795086445.714262, "pid": 82, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 0.000176, "wall": 1795086458.753991, "pid": 108, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 0.00016, "wall": 1795086458.965775, "pid": 95, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 0.000149, "wall": 1795086471.86429, "pid": 94, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 2.89061, "wall": 1795086474.754757, "pid": 94, "thread": "MainThread", "ev": "blockpool_patched"}
+{"t": 0.000144, "wall": 1795086487.69672, "pid": 174, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 0.939122, "wall": 1795086488.635698, "pid": 174, "thread": "MainThread", "ev": "blockpool_patched"}
+{"t": 0.000156, "wall": 1795086511.593599, "pid": 241, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 0.000166, "wall": 1795086511.710262, "pid": 240, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 0.979254, "wall": 1795086512.572704, "pid": 241, "thread": "MainThread", "ev": "blockpool_patched"}
+{"t": 207.6219, "wall": 1795086719.215348, "pid": 241, "thread": "MainThread", "ev": "manager_patched", "has_completion": true}
+{"t": 207.623843, "wall": 1795086719.217278, "pid": 241, "thread": "MainThread", "ev": "worker_patched"}
+{"t": 207.625583, "wall": 1795086719.219019, "pid": 241, "thread": "MainThread", "ev": "backend_patched", "has_leaf": true}
+{"t": 251.528853, "wall": 1795086723.392998, "pid": 94, "thread": "MainThread", "ev": "manager_patched", "has_completion": true}
+{"t": 251.530813, "wall": 1795086723.394946, "pid": 94, "thread": "MainThread", "ev": "worker_patched"}
+{"t": 251.532597, "wall": 1795086723.396731, "pid": 94, "thread": "MainThread", "ev": "backend_patched", "has_leaf": true}
+{"t": 0.000139, "wall": 1795086738.182989, "pid": 488, "thread": "MainThread", "ev": "installed", "targets": ["vllm.v1.simple_kv_offload.worker", "vllm_ascend.simple_kv_offload.copy_backend", "vllm.v1.simple_kv_offload.manager", "vllm.v1.core.block_pool"], "delay_s": "0", "hold": "0", "drain": "0"}
+{"t": 226.633754, "wall": 1795086738.227201, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 226.633991, "wall": 1795086738.227425, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 226.65797, "wall": 1795086738.251417, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 226.893559, "wall": 1795086738.487011, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 226.893877, "wall": 1795086738.487311, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 226.896153, "wall": 1795086738.489589, "pid": 241, "thread": "MainThread", "ev": "store_scheduled", "req_ids": ["cmpl-9afd6ae089f83e6c-0-ba3c561b"], "n": 3, "gpu": [1, 2, 3], "cpu": [1, 2, 3]}
+{"t": 226.896448, "wall": 1795086738.489883, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 226.896587, "wall": 1795086738.490021, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 226.910218, "wall": 1795086738.503662, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [0], "n_pending_loads": 0}
+{"t": 227.150301, "wall": 1795086738.743755, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 227.150685, "wall": 1795086738.744117, "pid": 241, "thread": "MainThread", "ev": "launch", "event_idx": 0, "is_store": true, "n_blocks": 3, "src": [1, 2, 3], "dst": [1, 2, 3], "t_launch": 227.150644, "src_digest_launch": "00000000"}
+{"t": 227.150846, "wall": 1795086738.744279, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 227.151195, "wall": 1795086738.74466, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_start", "event_idx": 0, "is_store": true, "n_blocks": 3, "src_digest": "00000000", "src_digest_launch": "00000000"}
+{"t": 227.153972, "wall": 1795086738.747409, "pid": 241, "thread": "MainThread", "ev": "store_scheduled", "req_ids": ["cmpl-b335092050788bd9-0-969238dd"], "n": 3, "gpu": [5, 6, 7], "cpu": [4, 5, 6]}
+{"t": 227.15436, "wall": 1795086738.747794, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [{"ev": 0, "st": null, "done": null, "is_store": true}], "n_in_flight_store": 1}
+{"t": 227.154499, "wall": 1795086738.747933, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 227.157275, "wall": 1795086738.750713, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [0, 1], "n_pending_loads": 0}
+{"t": 227.161335, "wall": 1795086738.754826, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_end", "event_idx": 0, "is_store": true, "dur": 0.01014, "src_digest_copy": "00000000", "src_digest_copy_end": "00000000", "src_digest_launch": "00000000", "dst_digest": "00000000"}
+{"t": 227.373027, "wall": 1795086738.966476, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 1}
+{"t": 227.373403, "wall": 1795086738.966835, "pid": 241, "thread": "MainThread", "ev": "launch", "event_idx": 1, "is_store": true, "n_blocks": 3, "src": [5, 6, 7], "dst": [4, 5, 6], "t_launch": 227.373366, "src_digest_launch": "00000000"}
+{"t": 227.373581, "wall": 1795086738.967014, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 227.373791, "wall": 1795086738.967259, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_start", "event_idx": 1, "is_store": true, "n_blocks": 3, "src_digest": "00000000", "src_digest_launch": "00000000"}
+{"t": 227.376212, "wall": 1795086738.969648, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [{"ev": 1, "st": null, "done": null, "is_store": true}], "n_in_flight_store": 1}
+{"t": 227.37649, "wall": 1795086738.969925, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 227.379331, "wall": 1795086738.972768, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [1], "n_pending_loads": 0}
+{"t": 227.383299, "wall": 1795086738.976779, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_end", "event_idx": 1, "is_store": true, "dur": 0.009508, "src_digest_copy": "00000000", "src_digest_copy_end": "00000000", "src_digest_launch": "00000000", "dst_digest": "00000000"}
+{"t": 227.590674, "wall": 1795086739.184121, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 1}
+{"t": 227.591005, "wall": 1795086739.184439, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 227.592973, "wall": 1795086739.186408, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[1, 0], [2, 0], [3, 0]]}
+{"t": 227.593156, "wall": 1795086739.18659, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[1, 1], [2, 1], [3, 1]]}
+{"t": 227.593284, "wall": 1795086739.186717, "pid": 241, "thread": "MainThread", "ev": "store_complete", "gpu": [1, 2, 3], "cpu": [1, 2, 3]}
+{"t": 227.593746, "wall": 1795086739.187181, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 227.593996, "wall": 1795086739.18743, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 227.596501, "wall": 1795086739.189937, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 227.807326, "wall": 1795086739.400774, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 227.807658, "wall": 1795086739.401092, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 227.809647, "wall": 1795086739.403083, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[5, 0], [6, 0]]}
+{"t": 227.809847, "wall": 1795086739.403281, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[5, 1], [6, 1], [7, 1]]}
+{"t": 227.809975, "wall": 1795086739.403409, "pid": 241, "thread": "MainThread", "ev": "store_complete", "gpu": [5, 6, 7], "cpu": [4, 5, 6]}
+{"t": 227.81045, "wall": 1795086739.403885, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 227.810697, "wall": 1795086739.404131, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 227.813232, "wall": 1795086739.406667, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 228.023968, "wall": 1795086739.617417, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 228.024297, "wall": 1795086739.617732, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 228.026677, "wall": 1795086739.620114, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 228.027189, "wall": 1795086739.620624, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 228.02978, "wall": 1795086739.623216, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 228.242747, "wall": 1795086739.836195, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 228.243076, "wall": 1795086739.83651, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 228.24534, "wall": 1795086739.838775, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 228.245631, "wall": 1795086739.839065, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 228.248253, "wall": 1795086739.841689, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 228.457817, "wall": 1795086740.051265, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 228.45814, "wall": 1795086740.051574, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 228.460487, "wall": 1795086740.053923, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 228.460772, "wall": 1795086740.054206, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 228.463304, "wall": 1795086740.05674, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 228.675379, "wall": 1795086740.268829, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 228.67569, "wall": 1795086740.269124, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 228.678199, "wall": 1795086740.271634, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 228.678629, "wall": 1795086740.272064, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 228.681255, "wall": 1795086740.274691, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 228.894503, "wall": 1795086740.487951, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 228.894825, "wall": 1795086740.488259, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 228.897271, "wall": 1795086740.490709, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 228.897672, "wall": 1795086740.491107, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 228.900328, "wall": 1795086740.493766, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 229.111754, "wall": 1795086740.705203, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 229.112071, "wall": 1795086740.705505, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 229.11443, "wall": 1795086740.707867, "pid": 241, "thread": "MainThread", "ev": "bp_get_new_tracked", "blk": [[7, 1]]}
+{"t": 229.114755, "wall": 1795086740.708189, "pid": 241, "thread": "MainThread", "ev": "store_scheduled", "req_ids": ["cmpl-9afd6ae089f83e6c-0-ba3c561b"], "n": 1, "gpu": [4], "cpu": [7]}
+{"t": 229.114992, "wall": 1795086740.708426, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 229.115125, "wall": 1795086740.708558, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 229.11779, "wall": 1795086740.711227, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [2], "n_pending_loads": 0}
+{"t": 229.333996, "wall": 1795086740.927445, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 229.334366, "wall": 1795086740.927798, "pid": 241, "thread": "MainThread", "ev": "launch", "event_idx": 2, "is_store": true, "n_blocks": 1, "src": [4], "dst": [7], "t_launch": 229.334331, "src_digest_launch": "00000000"}
+{"t": 229.33452, "wall": 1795086740.927953, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 229.3348, "wall": 1795086740.928264, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_start", "event_idx": 2, "is_store": true, "n_blocks": 1, "src_digest": "00000000", "src_digest_launch": "00000000"}
+{"t": 229.337274, "wall": 1795086740.930712, "pid": 241, "thread": "MainThread", "ev": "store_scheduled", "req_ids": ["cmpl-b335092050788bd9-0-969238dd"], "n": 1, "gpu": [8], "cpu": [8]}
+{"t": 229.337691, "wall": 1795086740.931125, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [{"ev": 2, "st": null, "done": null, "is_store": true}], "n_in_flight_store": 1}
+{"t": 229.337836, "wall": 1795086740.93127, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 229.338715, "wall": 1795086740.932189, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_end", "event_idx": 2, "is_store": true, "dur": 0.003915, "src_digest_copy": "00000000", "src_digest_copy_end": "00000000", "src_digest_launch": "00000000", "dst_digest": "00000000"}
+{"t": 229.340883, "wall": 1795086740.934319, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [2, 3], "n_pending_loads": 0}
+{"t": 229.55785, "wall": 1795086741.151299, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 1}
+{"t": 229.5582, "wall": 1795086741.151631, "pid": 241, "thread": "MainThread", "ev": "launch", "event_idx": 3, "is_store": true, "n_blocks": 1, "src": [8], "dst": [8], "t_launch": 229.558166, "src_digest_launch": "00000000"}
+{"t": 229.558367, "wall": 1795086741.1518, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 229.558602, "wall": 1795086741.152065, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_start", "event_idx": 3, "is_store": true, "n_blocks": 1, "src_digest": "00000000", "src_digest_launch": "00000000"}
+{"t": 229.561175, "wall": 1795086741.154611, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [{"ev": 3, "st": null, "done": null, "is_store": true}], "n_in_flight_store": 1}
+{"t": 229.561533, "wall": 1795086741.154968, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 229.562525, "wall": 1795086741.155994, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_end", "event_idx": 3, "is_store": true, "dur": 0.003923, "src_digest_copy": "00000000", "src_digest_copy_end": "00000000", "src_digest_launch": "00000000", "dst_digest": "00000000"}
+{"t": 229.564481, "wall": 1795086741.157916, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [3], "n_pending_loads": 0}
+{"t": 229.775129, "wall": 1795086741.368577, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 1}
+{"t": 229.775452, "wall": 1795086741.368886, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 229.777459, "wall": 1795086741.370894, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[7, 0]]}
+{"t": 229.777636, "wall": 1795086741.37107, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[4, 1]]}
+{"t": 229.777768, "wall": 1795086741.371201, "pid": 241, "thread": "MainThread", "ev": "store_complete", "gpu": [4], "cpu": [7]}
+{"t": 229.778228, "wall": 1795086741.371663, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 229.7785, "wall": 1795086741.371934, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 229.781067, "wall": 1795086741.374503, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 229.993465, "wall": 1795086741.586913, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 229.993773, "wall": 1795086741.587207, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 229.995776, "wall": 1795086741.589212, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[8, 0]]}
+{"t": 229.995954, "wall": 1795086741.589387, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[8, 1]]}
+{"t": 229.996078, "wall": 1795086741.58951, "pid": 241, "thread": "MainThread", "ev": "store_complete", "gpu": [8], "cpu": [8]}
+{"t": 229.996534, "wall": 1795086741.589968, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 229.996839, "wall": 1795086741.590273, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 229.999378, "wall": 1795086741.592815, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 230.214592, "wall": 1795086741.808041, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 230.214942, "wall": 1795086741.808377, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 230.217532, "wall": 1795086741.810968, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 230.217856, "wall": 1795086741.811291, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 230.220592, "wall": 1795086741.814029, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 230.432151, "wall": 1795086742.0256, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 230.43246, "wall": 1795086742.025894, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 230.434759, "wall": 1795086742.028195, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 230.435044, "wall": 1795086742.028478, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 230.437627, "wall": 1795086742.031063, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 230.653384, "wall": 1795086742.246834, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 230.653719, "wall": 1795086742.247154, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 230.656016, "wall": 1795086742.249452, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 230.656318, "wall": 1795086742.249753, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 230.659027, "wall": 1795086742.252466, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 230.87281, "wall": 1795086742.46626, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 230.873178, "wall": 1795086742.466612, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 230.875771, "wall": 1795086742.469207, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 230.87613, "wall": 1795086742.469565, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 230.87882, "wall": 1795086742.472256, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 231.092098, "wall": 1795086742.685546, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 231.092424, "wall": 1795086742.685858, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 231.09475, "wall": 1795086742.688187, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 231.095043, "wall": 1795086742.688478, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 231.097645, "wall": 1795086742.691082, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 231.310589, "wall": 1795086742.904037, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 231.310914, "wall": 1795086742.904348, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 231.313137, "wall": 1795086742.906573, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 231.313421, "wall": 1795086742.906855, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 231.31596, "wall": 1795086742.909396, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 231.525304, "wall": 1795086743.118751, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 231.525618, "wall": 1795086743.119052, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 231.52806, "wall": 1795086743.121496, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 231.528346, "wall": 1795086743.121781, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 231.530894, "wall": 1795086743.124329, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 231.74261, "wall": 1795086743.336058, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 231.742945, "wall": 1795086743.336378, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 231.745279, "wall": 1795086743.338714, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 231.745559, "wall": 1795086743.338993, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 231.74818, "wall": 1795086743.341616, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 231.958321, "wall": 1795086743.551769, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 231.958641, "wall": 1795086743.552075, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 231.960962, "wall": 1795086743.554398, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 231.961247, "wall": 1795086743.554681, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 231.963794, "wall": 1795086743.557229, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 232.173453, "wall": 1795086743.7669, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 232.173768, "wall": 1795086743.767202, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 232.175982, "wall": 1795086743.769417, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 232.17627, "wall": 1795086743.769704, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 232.17888, "wall": 1795086743.772317, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 232.392442, "wall": 1795086743.985891, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 232.392768, "wall": 1795086743.986202, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 232.395071, "wall": 1795086743.988507, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 232.395362, "wall": 1795086743.988796, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 232.397981, "wall": 1795086743.991417, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 232.615804, "wall": 1795086744.209254, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 232.616147, "wall": 1795086744.209581, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 232.618646, "wall": 1795086744.212084, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 232.61897, "wall": 1795086744.212405, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 232.621587, "wall": 1795086744.215025, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 232.838133, "wall": 1795086744.431582, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 232.83845, "wall": 1795086744.431884, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 232.840744, "wall": 1795086744.43418, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 232.841056, "wall": 1795086744.43449, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 232.843624, "wall": 1795086744.437061, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 233.0549, "wall": 1795086744.648348, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 233.055219, "wall": 1795086744.648653, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 233.057449, "wall": 1795086744.650885, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 233.057751, "wall": 1795086744.651186, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 233.060262, "wall": 1795086744.653698, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 233.272895, "wall": 1795086744.866343, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 233.273224, "wall": 1795086744.866658, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 233.275618, "wall": 1795086744.869057, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 233.275952, "wall": 1795086744.869386, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 233.278604, "wall": 1795086744.872041, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 233.493175, "wall": 1795086745.086625, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 233.493511, "wall": 1795086745.086945, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 233.495936, "wall": 1795086745.089374, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 233.496322, "wall": 1795086745.089757, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 233.49915, "wall": 1795086745.092588, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 233.712153, "wall": 1795086745.305601, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 233.712482, "wall": 1795086745.305915, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 233.714848, "wall": 1795086745.308285, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 233.715201, "wall": 1795086745.308635, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 233.71784, "wall": 1795086745.311276, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 233.929823, "wall": 1795086745.523271, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 233.930141, "wall": 1795086745.523575, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 233.93234, "wall": 1795086745.525775, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 233.932632, "wall": 1795086745.526067, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 233.935144, "wall": 1795086745.528579, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 234.144635, "wall": 1795086745.738083, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 234.144947, "wall": 1795086745.738381, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 234.147262, "wall": 1795086745.740699, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 234.147617, "wall": 1795086745.741051, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 234.150147, "wall": 1795086745.743583, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 234.362427, "wall": 1795086745.955875, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 234.362755, "wall": 1795086745.956188, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 234.365076, "wall": 1795086745.958512, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 234.365374, "wall": 1795086745.958808, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 234.368102, "wall": 1795086745.961539, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 234.580513, "wall": 1795086746.173962, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 234.580843, "wall": 1795086746.174278, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 234.583127, "wall": 1795086746.176563, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 234.583432, "wall": 1795086746.176867, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 234.585988, "wall": 1795086746.179424, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 234.796447, "wall": 1795086746.389896, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 234.796763, "wall": 1795086746.390219, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 234.799016, "wall": 1795086746.392451, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 234.799294, "wall": 1795086746.392728, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 234.801805, "wall": 1795086746.395241, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 235.011763, "wall": 1795086746.605211, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 235.012088, "wall": 1795086746.605522, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 235.014443, "wall": 1795086746.607878, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 235.014801, "wall": 1795086746.608235, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 235.01738, "wall": 1795086746.610816, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 235.23021, "wall": 1795086746.82366, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 235.230529, "wall": 1795086746.823963, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 235.232835, "wall": 1795086746.82627, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 235.233116, "wall": 1795086746.826551, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 235.235664, "wall": 1795086746.8291, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 235.444866, "wall": 1795086747.038315, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 235.445192, "wall": 1795086747.038626, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 235.447548, "wall": 1795086747.040983, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 235.447828, "wall": 1795086747.041262, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 235.450384, "wall": 1795086747.04382, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 235.658922, "wall": 1795086747.252371, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 235.659242, "wall": 1795086747.252676, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 235.661463, "wall": 1795086747.254898, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 235.661741, "wall": 1795086747.255176, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 235.664245, "wall": 1795086747.257681, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 235.874684, "wall": 1795086747.468132, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 235.875015, "wall": 1795086747.468448, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 235.877307, "wall": 1795086747.470743, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 235.877637, "wall": 1795086747.471071, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 235.880226, "wall": 1795086747.473662, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 236.091732, "wall": 1795086747.685178, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 236.092054, "wall": 1795086747.685488, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 236.094382, "wall": 1795086747.687818, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 236.094667, "wall": 1795086747.688101, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 236.097236, "wall": 1795086747.690673, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 236.306452, "wall": 1795086747.8999, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 236.306785, "wall": 1795086747.90022, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 236.309086, "wall": 1795086747.902521, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 236.309381, "wall": 1795086747.902815, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 236.311924, "wall": 1795086747.905359, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 236.52135, "wall": 1795086748.114799, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 236.521667, "wall": 1795086748.115101, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 236.523888, "wall": 1795086748.117324, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 236.524176, "wall": 1795086748.11761, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 236.526715, "wall": 1795086748.120151, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 236.743502, "wall": 1795086748.336952, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 236.74383, "wall": 1795086748.337264, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 236.746267, "wall": 1795086748.339704, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 236.746716, "wall": 1795086748.34015, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 236.74938, "wall": 1795086748.342817, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 236.964353, "wall": 1795086748.557802, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 236.964674, "wall": 1795086748.558109, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 236.966972, "wall": 1795086748.560408, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 236.967244, "wall": 1795086748.560678, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 236.969784, "wall": 1795086748.56322, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 237.179579, "wall": 1795086748.773027, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 237.179906, "wall": 1795086748.77334, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 237.182248, "wall": 1795086748.775684, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 237.182514, "wall": 1795086748.775949, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 237.185067, "wall": 1795086748.778503, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 237.397207, "wall": 1795086748.990656, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 237.397532, "wall": 1795086748.990966, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 237.399773, "wall": 1795086748.993209, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 237.400042, "wall": 1795086748.993476, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 237.402597, "wall": 1795086748.996033, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 237.615532, "wall": 1795086749.208981, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 237.615851, "wall": 1795086749.209285, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 237.618171, "wall": 1795086749.211607, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 237.618455, "wall": 1795086749.21189, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 237.621023, "wall": 1795086749.21446, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 237.835472, "wall": 1795086749.428922, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 237.835801, "wall": 1795086749.429235, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 237.838222, "wall": 1795086749.431658, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 237.838509, "wall": 1795086749.431943, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 237.841126, "wall": 1795086749.434564, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 238.052095, "wall": 1795086749.645544, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 238.052426, "wall": 1795086749.64586, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 238.054719, "wall": 1795086749.648154, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 238.055004, "wall": 1795086749.648438, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 238.05759, "wall": 1795086749.651026, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 238.267243, "wall": 1795086749.860693, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 238.267572, "wall": 1795086749.861006, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 238.269817, "wall": 1795086749.863252, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 238.270125, "wall": 1795086749.86356, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 238.272665, "wall": 1795086749.866101, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 238.482534, "wall": 1795086750.075983, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 238.482862, "wall": 1795086750.076296, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 238.485191, "wall": 1795086750.078626, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 238.485452, "wall": 1795086750.078887, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 238.488031, "wall": 1795086750.08147, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 238.698113, "wall": 1795086750.291563, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 238.698435, "wall": 1795086750.291868, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 238.700741, "wall": 1795086750.294177, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 238.701012, "wall": 1795086750.294446, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 238.703558, "wall": 1795086750.296994, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 238.912491, "wall": 1795086750.505939, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 238.912807, "wall": 1795086750.50624, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 238.915157, "wall": 1795086750.508593, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 238.915431, "wall": 1795086750.508866, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 238.918016, "wall": 1795086750.511452, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 239.128041, "wall": 1795086750.721489, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 239.128359, "wall": 1795086750.721792, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 239.130609, "wall": 1795086750.724045, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 239.130873, "wall": 1795086750.724308, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 239.133457, "wall": 1795086750.726894, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 239.343445, "wall": 1795086750.936894, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 239.343763, "wall": 1795086750.937196, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 239.346061, "wall": 1795086750.939496, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 239.346316, "wall": 1795086750.93975, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 239.348892, "wall": 1795086750.942329, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 239.559905, "wall": 1795086751.153353, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 239.560229, "wall": 1795086751.153663, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 239.562584, "wall": 1795086751.156019, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 239.562864, "wall": 1795086751.156298, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 239.565421, "wall": 1795086751.158857, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 239.779655, "wall": 1795086751.373106, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 239.779988, "wall": 1795086751.373422, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 239.782295, "wall": 1795086751.375731, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 239.782574, "wall": 1795086751.376009, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 239.785165, "wall": 1795086751.378602, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 239.999001, "wall": 1795086751.592449, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 239.999317, "wall": 1795086751.592751, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 240.001543, "wall": 1795086751.594979, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 240.001823, "wall": 1795086751.595258, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 240.004367, "wall": 1795086751.597803, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 240.216669, "wall": 1795086751.810119, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 240.21703, "wall": 1795086751.810464, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 240.219405, "wall": 1795086751.812841, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 240.219674, "wall": 1795086751.813109, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 240.222253, "wall": 1795086751.81569, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 240.437262, "wall": 1795086752.030712, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 240.437595, "wall": 1795086752.031029, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 240.439938, "wall": 1795086752.033375, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 240.440222, "wall": 1795086752.033656, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 240.442813, "wall": 1795086752.036251, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 240.660835, "wall": 1795086752.254283, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 240.661164, "wall": 1795086752.254598, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 240.663503, "wall": 1795086752.256939, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 240.66379, "wall": 1795086752.257224, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 240.666521, "wall": 1795086752.259961, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 240.875406, "wall": 1795086752.468854, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 240.875743, "wall": 1795086752.469177, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 240.878037, "wall": 1795086752.471474, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 240.878443, "wall": 1795086752.471877, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 240.881006, "wall": 1795086752.474442, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 241.093295, "wall": 1795086752.686743, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 241.093615, "wall": 1795086752.687049, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 241.095859, "wall": 1795086752.689294, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 241.096138, "wall": 1795086752.689572, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 241.098685, "wall": 1795086752.692121, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 241.308523, "wall": 1795086752.901971, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 241.308842, "wall": 1795086752.902276, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 241.311168, "wall": 1795086752.904604, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 241.311443, "wall": 1795086752.904878, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 241.313943, "wall": 1795086752.907379, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 241.522185, "wall": 1795086753.115633, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 241.522503, "wall": 1795086753.115937, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 241.524859, "wall": 1795086753.118296, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 241.525134, "wall": 1795086753.118568, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 241.527709, "wall": 1795086753.121145, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 241.736388, "wall": 1795086753.329837, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 241.736689, "wall": 1795086753.330123, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 241.73895, "wall": 1795086753.332386, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 241.739231, "wall": 1795086753.332665, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 241.74174, "wall": 1795086753.335176, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 241.951229, "wall": 1795086753.544678, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 241.951554, "wall": 1795086753.544987, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 241.953909, "wall": 1795086753.547345, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 241.954172, "wall": 1795086753.547606, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 241.95673, "wall": 1795086753.550165, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 242.168015, "wall": 1795086753.761465, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 242.168334, "wall": 1795086753.761768, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 242.170647, "wall": 1795086753.764083, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 242.170979, "wall": 1795086753.764413, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 242.173447, "wall": 1795086753.766882, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 242.410689, "wall": 1795086754.004136, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 242.410988, "wall": 1795086754.004422, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 242.413495, "wall": 1795086754.006933, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 242.413812, "wall": 1795086754.007246, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 242.416503, "wall": 1795086754.00994, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 242.62922, "wall": 1795086754.222669, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 242.629548, "wall": 1795086754.222982, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 242.631794, "wall": 1795086754.22523, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 242.63208, "wall": 1795086754.225514, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 242.634594, "wall": 1795086754.22803, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 242.850855, "wall": 1795086754.444304, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 242.851196, "wall": 1795086754.44463, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 242.853498, "wall": 1795086754.446934, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 242.853788, "wall": 1795086754.447222, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 242.856365, "wall": 1795086754.449801, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 243.07419, "wall": 1795086754.667639, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 243.074524, "wall": 1795086754.667958, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 243.076935, "wall": 1795086754.67037, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 243.077224, "wall": 1795086754.670659, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 243.079757, "wall": 1795086754.673194, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 243.295441, "wall": 1795086754.888891, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 243.295776, "wall": 1795086754.88921, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 243.298203, "wall": 1795086754.891641, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 243.298568, "wall": 1795086754.892003, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 243.301096, "wall": 1795086754.894532, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 243.514577, "wall": 1795086755.108024, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 243.514899, "wall": 1795086755.108333, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 243.5172, "wall": 1795086755.110636, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 243.517558, "wall": 1795086755.110992, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 243.520121, "wall": 1795086755.113556, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 243.731672, "wall": 1795086755.325121, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 243.731996, "wall": 1795086755.32543, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 243.734345, "wall": 1795086755.32778, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 243.734622, "wall": 1795086755.328057, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 243.737161, "wall": 1795086755.330598, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 243.954331, "wall": 1795086755.547779, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 243.954646, "wall": 1795086755.54808, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 243.957009, "wall": 1795086755.550444, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 243.957278, "wall": 1795086755.550713, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 243.959756, "wall": 1795086755.553192, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 244.170352, "wall": 1795086755.7638, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 244.170675, "wall": 1795086755.764109, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 244.173035, "wall": 1795086755.766471, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 244.173326, "wall": 1795086755.766761, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 244.175857, "wall": 1795086755.769293, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 244.38551, "wall": 1795086755.978958, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 244.385817, "wall": 1795086755.979251, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 244.388098, "wall": 1795086755.981533, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 244.388389, "wall": 1795086755.981823, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 244.390939, "wall": 1795086755.984375, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 244.602329, "wall": 1795086756.195776, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 244.60265, "wall": 1795086756.196084, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 244.604911, "wall": 1795086756.198346, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 244.605192, "wall": 1795086756.198626, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 244.607748, "wall": 1795086756.201184, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 244.817633, "wall": 1795086756.411082, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 244.817954, "wall": 1795086756.411388, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 244.82033, "wall": 1795086756.413767, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 244.820619, "wall": 1795086756.414053, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 244.823145, "wall": 1795086756.416581, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 245.03318, "wall": 1795086756.626628, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 245.033489, "wall": 1795086756.626923, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 245.035753, "wall": 1795086756.629188, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 245.036019, "wall": 1795086756.629453, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 245.038598, "wall": 1795086756.632034, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 245.247955, "wall": 1795086756.841405, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 245.248289, "wall": 1795086756.841723, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 245.250621, "wall": 1795086756.844057, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 245.250901, "wall": 1795086756.844336, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 245.253444, "wall": 1795086756.84688, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 245.464032, "wall": 1795086757.057481, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 245.464355, "wall": 1795086757.057789, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 245.466683, "wall": 1795086757.060118, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 245.467251, "wall": 1795086757.060686, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 245.469747, "wall": 1795086757.063183, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 245.684787, "wall": 1795086757.278235, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 245.685117, "wall": 1795086757.278551, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 245.687579, "wall": 1795086757.281018, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 245.687881, "wall": 1795086757.281315, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 245.690423, "wall": 1795086757.283859, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 245.900404, "wall": 1795086757.493853, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 245.900736, "wall": 1795086757.494171, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 245.90306, "wall": 1795086757.496495, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 245.903317, "wall": 1795086757.496751, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 245.905792, "wall": 1795086757.499227, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 246.114765, "wall": 1795086757.708215, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 246.115098, "wall": 1795086757.708533, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 246.117422, "wall": 1795086757.710858, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 246.117692, "wall": 1795086757.711127, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 246.120191, "wall": 1795086757.713626, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 246.332363, "wall": 1795086757.925812, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 246.332689, "wall": 1795086757.926123, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 246.33498, "wall": 1795086757.928416, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 246.335304, "wall": 1795086757.928739, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 246.337896, "wall": 1795086757.931332, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 246.54972, "wall": 1795086758.143168, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 246.550043, "wall": 1795086758.143476, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 246.552423, "wall": 1795086758.145858, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 246.552765, "wall": 1795086758.146199, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 246.555296, "wall": 1795086758.148732, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 246.766908, "wall": 1795086758.360356, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 246.767236, "wall": 1795086758.36067, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 246.769531, "wall": 1795086758.362967, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 246.769809, "wall": 1795086758.363243, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 246.772337, "wall": 1795086758.365772, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 246.985215, "wall": 1795086758.578663, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 246.985531, "wall": 1795086758.578965, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 246.987793, "wall": 1795086758.581228, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 246.988055, "wall": 1795086758.581489, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 246.990551, "wall": 1795086758.583987, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 247.20145, "wall": 1795086758.794899, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 247.201777, "wall": 1795086758.795211, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 247.204137, "wall": 1795086758.797573, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 247.204403, "wall": 1795086758.797837, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 247.207054, "wall": 1795086758.800492, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 247.418741, "wall": 1795086759.012191, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 247.419064, "wall": 1795086759.012498, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 247.421403, "wall": 1795086759.01484, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 247.421655, "wall": 1795086759.015089, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 247.424174, "wall": 1795086759.017611, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 247.63494, "wall": 1795086759.228388, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 247.635263, "wall": 1795086759.228697, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 247.637642, "wall": 1795086759.231078, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 247.637953, "wall": 1795086759.231387, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 247.640493, "wall": 1795086759.233929, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 247.848801, "wall": 1795086759.442249, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 247.849119, "wall": 1795086759.442553, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 247.851347, "wall": 1795086759.444782, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 247.851601, "wall": 1795086759.445036, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 247.85408, "wall": 1795086759.447516, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 248.063927, "wall": 1795086759.657376, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 248.06425, "wall": 1795086759.657684, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 248.066631, "wall": 1795086759.660066, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 248.066928, "wall": 1795086759.660363, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 248.069476, "wall": 1795086759.662912, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 248.277044, "wall": 1795086759.870492, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 248.277354, "wall": 1795086759.870789, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 248.279719, "wall": 1795086759.873154, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 248.28004, "wall": 1795086759.873474, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 248.28255, "wall": 1795086759.875985, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 248.491314, "wall": 1795086760.084762, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 248.491627, "wall": 1795086760.085061, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 248.493936, "wall": 1795086760.087372, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 248.494192, "wall": 1795086760.087627, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 248.496717, "wall": 1795086760.090153, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 248.704856, "wall": 1795086760.298304, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 248.705154, "wall": 1795086760.298588, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 248.707392, "wall": 1795086760.300827, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 248.707646, "wall": 1795086760.30108, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 248.710103, "wall": 1795086760.303538, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 248.918016, "wall": 1795086760.511466, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 248.91833, "wall": 1795086760.511764, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 248.92065, "wall": 1795086760.514085, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 248.920953, "wall": 1795086760.514387, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 248.923445, "wall": 1795086760.516881, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 249.131683, "wall": 1795086760.725132, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 249.131993, "wall": 1795086760.725427, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 249.1343, "wall": 1795086760.727735, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 249.134601, "wall": 1795086760.728035, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 249.137124, "wall": 1795086760.73056, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 249.346523, "wall": 1795086760.939972, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 249.346856, "wall": 1795086760.94029, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 249.349199, "wall": 1795086760.942635, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 249.349504, "wall": 1795086760.942938, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 249.352035, "wall": 1795086760.945471, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 249.562257, "wall": 1795086761.155706, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 249.562577, "wall": 1795086761.156011, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 249.564841, "wall": 1795086761.158278, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 249.565132, "wall": 1795086761.158567, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 249.567758, "wall": 1795086761.161195, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 249.781737, "wall": 1795086761.375185, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 249.782054, "wall": 1795086761.375488, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 249.784335, "wall": 1795086761.37777, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 249.784688, "wall": 1795086761.378123, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 249.787256, "wall": 1795086761.380692, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 249.995198, "wall": 1795086761.588646, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 249.99551, "wall": 1795086761.588944, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 249.997886, "wall": 1795086761.591322, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 249.998158, "wall": 1795086761.591592, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 250.000663, "wall": 1795086761.594099, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 250.211549, "wall": 1795086761.804997, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 250.21187, "wall": 1795086761.805304, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 250.214177, "wall": 1795086761.807613, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 250.21452, "wall": 1795086761.807955, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 250.217109, "wall": 1795086761.810544, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 250.426846, "wall": 1795086762.020293, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 250.427161, "wall": 1795086762.020595, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 250.429378, "wall": 1795086762.022813, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 250.429639, "wall": 1795086762.023073, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 250.43213, "wall": 1795086762.025566, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 250.641404, "wall": 1795086762.234853, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 250.641721, "wall": 1795086762.235155, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 250.644069, "wall": 1795086762.237505, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 250.644335, "wall": 1795086762.23777, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 250.646915, "wall": 1795086762.24035, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 250.858085, "wall": 1795086762.451533, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 250.85841, "wall": 1795086762.451845, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 250.860759, "wall": 1795086762.454194, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 250.861042, "wall": 1795086762.454477, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 250.86359, "wall": 1795086762.457026, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 251.073998, "wall": 1795086762.667446, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 251.074307, "wall": 1795086762.667741, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 251.076604, "wall": 1795086762.67004, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 251.076891, "wall": 1795086762.670326, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 251.079412, "wall": 1795086762.672848, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 251.289207, "wall": 1795086762.882655, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 251.289522, "wall": 1795086762.882955, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 251.291751, "wall": 1795086762.885187, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 251.292032, "wall": 1795086762.885466, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 251.294561, "wall": 1795086762.887997, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 251.505158, "wall": 1795086763.098605, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 251.505476, "wall": 1795086763.098911, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 251.507794, "wall": 1795086763.10123, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 251.508123, "wall": 1795086763.101558, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 251.510668, "wall": 1795086763.104103, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 251.718911, "wall": 1795086763.31236, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 251.719229, "wall": 1795086763.312663, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 251.721585, "wall": 1795086763.315023, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 251.721903, "wall": 1795086763.315337, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 251.724493, "wall": 1795086763.31793, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 251.934406, "wall": 1795086763.527853, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 251.934716, "wall": 1795086763.52815, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 251.937011, "wall": 1795086763.530447, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 251.937294, "wall": 1795086763.530729, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 251.939832, "wall": 1795086763.533267, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 252.151768, "wall": 1795086763.745217, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 252.152081, "wall": 1795086763.745515, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 252.15428, "wall": 1795086763.747716, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 252.154561, "wall": 1795086763.747995, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 252.157097, "wall": 1795086763.750533, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 252.370335, "wall": 1795086763.963784, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 252.370662, "wall": 1795086763.964096, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 252.373037, "wall": 1795086763.966474, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 252.373345, "wall": 1795086763.96678, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 252.375943, "wall": 1795086763.96938, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 252.591122, "wall": 1795086764.184572, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 252.591453, "wall": 1795086764.184887, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 252.5938, "wall": 1795086764.187236, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 252.594087, "wall": 1795086764.187521, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 252.596637, "wall": 1795086764.190073, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 252.808717, "wall": 1795086764.402166, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 252.809046, "wall": 1795086764.402481, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 252.811426, "wall": 1795086764.404862, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 252.811721, "wall": 1795086764.405156, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 252.814351, "wall": 1795086764.407789, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 253.030307, "wall": 1795086764.623755, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 253.030624, "wall": 1795086764.624058, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 253.03295, "wall": 1795086764.626386, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 253.033247, "wall": 1795086764.626682, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 253.035765, "wall": 1795086764.629201, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 253.246159, "wall": 1795086764.839606, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 253.246477, "wall": 1795086764.839911, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 253.248763, "wall": 1795086764.842199, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 253.249055, "wall": 1795086764.842489, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 253.251588, "wall": 1795086764.845024, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 253.460503, "wall": 1795086765.053951, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 253.460818, "wall": 1795086765.054252, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 253.463148, "wall": 1795086765.056583, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 253.463423, "wall": 1795086765.056858, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 253.46593, "wall": 1795086765.059366, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 253.675586, "wall": 1795086765.269034, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 253.675905, "wall": 1795086765.269339, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 253.678188, "wall": 1795086765.271623, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 253.678481, "wall": 1795086765.271915, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 253.681092, "wall": 1795086765.27453, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 253.891788, "wall": 1795086765.485235, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 253.892102, "wall": 1795086765.485536, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 253.894433, "wall": 1795086765.487869, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 253.894736, "wall": 1795086765.48817, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 253.897311, "wall": 1795086765.490747, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 254.106385, "wall": 1795086765.699833, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 254.106705, "wall": 1795086765.700139, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 254.108955, "wall": 1795086765.70239, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 254.109234, "wall": 1795086765.702668, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 254.111791, "wall": 1795086765.705226, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 254.32081, "wall": 1795086765.914258, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 254.321135, "wall": 1795086765.914569, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 254.323509, "wall": 1795086765.916945, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 254.323807, "wall": 1795086765.917242, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 254.326368, "wall": 1795086765.919804, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 254.536276, "wall": 1795086766.129724, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 254.536592, "wall": 1795086766.130027, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 254.538897, "wall": 1795086766.132333, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 254.539166, "wall": 1795086766.1326, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 254.541701, "wall": 1795086766.135137, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 254.752155, "wall": 1795086766.345605, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 254.752503, "wall": 1795086766.345937, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 254.754993, "wall": 1795086766.348432, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 254.755426, "wall": 1795086766.348862, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 254.758115, "wall": 1795086766.351554, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 254.971169, "wall": 1795086766.564617, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 254.971495, "wall": 1795086766.564929, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 254.973694, "wall": 1795086766.567129, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 254.973964, "wall": 1795086766.567398, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 254.97644, "wall": 1795086766.569876, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 255.191658, "wall": 1795086766.785108, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 255.191991, "wall": 1795086766.785425, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 255.194346, "wall": 1795086766.787782, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 255.194617, "wall": 1795086766.788051, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 255.19718, "wall": 1795086766.790617, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 255.411297, "wall": 1795086767.004745, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 255.411613, "wall": 1795086767.005046, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 255.413858, "wall": 1795086767.007293, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 255.414139, "wall": 1795086767.007573, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 255.416662, "wall": 1795086767.010098, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 255.626051, "wall": 1795086767.2195, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 255.626366, "wall": 1795086767.2198, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 255.628617, "wall": 1795086767.222052, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 255.628892, "wall": 1795086767.222327, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 255.631405, "wall": 1795086767.224841, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 255.841162, "wall": 1795086767.434608, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 255.841474, "wall": 1795086767.434907, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 255.843796, "wall": 1795086767.437231, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 255.844067, "wall": 1795086767.437502, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 255.846579, "wall": 1795086767.440015, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 256.062071, "wall": 1795086767.655519, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 256.06239, "wall": 1795086767.655824, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 256.064701, "wall": 1795086767.658137, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 256.064978, "wall": 1795086767.658412, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 256.067537, "wall": 1795086767.660972, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 256.279594, "wall": 1795086767.873043, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 256.279911, "wall": 1795086767.873346, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 256.282166, "wall": 1795086767.875602, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 256.282452, "wall": 1795086767.875886, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 256.284988, "wall": 1795086767.878423, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 256.493969, "wall": 1795086768.087419, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 256.494282, "wall": 1795086768.087715, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 256.496492, "wall": 1795086768.089928, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 256.496852, "wall": 1795086768.090287, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 256.499395, "wall": 1795086768.092831, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 256.711417, "wall": 1795086768.304867, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 256.711749, "wall": 1795086768.305183, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 256.714067, "wall": 1795086768.307503, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[8, 0], [7, 0], [6, 0], [5, 0]]}
+{"t": 256.714596, "wall": 1795086768.308031, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": true, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 256.714742, "wall": 1795086768.308186, "pid": 241, "thread": "MainThread", "ev": "flush_enter", "store_events_pub": [], "in_flight_stores": []}
+{"t": 256.714878, "wall": 1795086768.308328, "pid": 241, "thread": "MainThread", "ev": "flush_exit", "dur": 0.000136, "store_events_pub_after": 0, "in_flight_stores_at_exit": [], "flush_returned_before_copy_done": false}
+{"t": 256.71501, "wall": 1795086768.308442, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": true}
+{"t": 256.71778, "wall": 1795086768.311216, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": true, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 256.917704, "wall": 1795086768.511151, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 256.918021, "wall": 1795086768.511455, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 256.919976, "wall": 1795086768.513411, "pid": 241, "thread": "MainThread", "ev": "store_scheduled", "req_ids": ["cmpl-9afd6ae089f83e6c-0-ba3c561b"], "n": 1, "gpu": [9], "cpu": [9]}
+{"t": 256.920351, "wall": 1795086768.513785, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 256.920486, "wall": 1795086768.51392, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 256.922989, "wall": 1795086768.516425, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [4], "n_pending_loads": 0}
+{"t": 257.120139, "wall": 1795086768.713589, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 257.120514, "wall": 1795086768.713946, "pid": 241, "thread": "MainThread", "ev": "launch", "event_idx": 4, "is_store": true, "n_blocks": 1, "src": [9], "dst": [9], "t_launch": 257.120474, "src_digest_launch": "00000000"}
+{"t": 257.120668, "wall": 1795086768.7141, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 257.121076, "wall": 1795086768.714544, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_start", "event_idx": 4, "is_store": true, "n_blocks": 1, "src_digest": "00000000", "src_digest_launch": "00000000"}
+{"t": 257.123103, "wall": 1795086768.716539, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [{"ev": 4, "st": null, "done": null, "is_store": true}], "n_in_flight_store": 1}
+{"t": 257.123391, "wall": 1795086768.716825, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 257.125014, "wall": 1795086768.718486, "pid": 241, "thread": "npu-kv-offload-copy", "ev": "copy_end", "event_idx": 4, "is_store": true, "dur": 0.003938, "src_digest_copy": "00000000", "src_digest_copy_end": "00000000", "src_digest_launch": "00000000", "dst_digest": "00000000"}
+{"t": 257.126355, "wall": 1795086768.71979, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [4], "n_pending_loads": 0}
+{"t": 257.323753, "wall": 1795086768.917202, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 1}
+{"t": 257.324092, "wall": 1795086768.917526, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 257.325906, "wall": 1795086768.919341, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 257.326227, "wall": 1795086768.919661, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 257.328789, "wall": 1795086768.922225, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 257.525321, "wall": 1795086769.118769, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 257.525636, "wall": 1795086769.11907, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 257.527096, "wall": 1795086769.120532, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[9, 0]]}
+{"t": 257.52727, "wall": 1795086769.120704, "pid": 241, "thread": "MainThread", "ev": "bp_free_blocks_tracked", "blk": [[9, 1]]}
+{"t": 257.527395, "wall": 1795086769.120829, "pid": 241, "thread": "MainThread", "ev": "store_complete", "gpu": [9], "cpu": [9]}
+{"t": 257.527904, "wall": 1795086769.121339, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 257.528214, "wall": 1795086769.121648, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 257.530726, "wall": 1795086769.124161, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 257.728646, "wall": 1795086769.322095, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 257.728961, "wall": 1795086769.322395, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 257.730764, "wall": 1795086769.324199, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 257.731018, "wall": 1795086769.324452, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 257.733491, "wall": 1795086769.326927, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 257.930353, "wall": 1795086769.523802, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 257.93067, "wall": 1795086769.524104, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 257.932443, "wall": 1795086769.525878, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 257.932724, "wall": 1795086769.526158, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 257.935212, "wall": 1795086769.528648, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 258.131066, "wall": 1795086769.724514, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 258.131385, "wall": 1795086769.724819, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 258.13329, "wall": 1795086769.726726, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 258.133557, "wall": 1795086769.726992, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 258.136012, "wall": 1795086769.729447, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 258.332169, "wall": 1795086769.925617, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 258.332479, "wall": 1795086769.925912, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 258.334274, "wall": 1795086769.927709, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 258.33453, "wall": 1795086769.927965, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 258.337051, "wall": 1795086769.930487, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 258.53521, "wall": 1795086770.128659, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 258.535528, "wall": 1795086770.128961, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 258.537433, "wall": 1795086770.130868, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 258.537695, "wall": 1795086770.13113, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 258.540187, "wall": 1795086770.133623, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 258.736534, "wall": 1795086770.329983, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 258.736867, "wall": 1795086770.3303, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 258.738671, "wall": 1795086770.332106, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 258.738933, "wall": 1795086770.332367, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 258.741399, "wall": 1795086770.334834, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 258.937818, "wall": 1795086770.531267, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 258.938138, "wall": 1795086770.531572, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 258.940013, "wall": 1795086770.533448, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 258.940271, "wall": 1795086770.533706, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 258.942753, "wall": 1795086770.536189, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 259.140478, "wall": 1795086770.733926, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 259.140787, "wall": 1795086770.734221, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 259.142579, "wall": 1795086770.736014, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 259.142838, "wall": 1795086770.736272, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 259.145374, "wall": 1795086770.738811, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 259.342857, "wall": 1795086770.936305, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 259.34317, "wall": 1795086770.936604, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 259.345, "wall": 1795086770.938435, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 259.345259, "wall": 1795086770.938694, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 259.347816, "wall": 1795086770.941252, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 259.542812, "wall": 1795086771.136259, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 259.543118, "wall": 1795086771.136551, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 259.544938, "wall": 1795086771.138373, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 259.5452, "wall": 1795086771.138634, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 259.547712, "wall": 1795086771.141147, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 259.750795, "wall": 1795086771.344244, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 259.751124, "wall": 1795086771.344557, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 259.75298, "wall": 1795086771.346415, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 259.753245, "wall": 1795086771.34668, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 259.755762, "wall": 1795086771.349198, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 259.95748, "wall": 1795086771.550929, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 259.957803, "wall": 1795086771.551237, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 259.959652, "wall": 1795086771.553088, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 259.95992, "wall": 1795086771.553355, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 259.962468, "wall": 1795086771.555903, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 260.165071, "wall": 1795086771.758519, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 260.165385, "wall": 1795086771.758819, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 260.167225, "wall": 1795086771.76066, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 260.167482, "wall": 1795086771.760917, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 260.169959, "wall": 1795086771.763395, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 260.369968, "wall": 1795086771.963415, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 260.370268, "wall": 1795086771.963702, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 260.372077, "wall": 1795086771.965513, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 260.372339, "wall": 1795086771.965773, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 260.374832, "wall": 1795086771.968269, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 260.574076, "wall": 1795086772.167525, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 260.574403, "wall": 1795086772.167836, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 260.576329, "wall": 1795086772.169765, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 260.57659, "wall": 1795086772.170025, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 260.579173, "wall": 1795086772.172609, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 260.778525, "wall": 1795086772.371973, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 260.778834, "wall": 1795086772.372267, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 260.780639, "wall": 1795086772.374074, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 260.780891, "wall": 1795086772.374325, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 260.783353, "wall": 1795086772.376789, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 260.979459, "wall": 1795086772.572906, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 260.979784, "wall": 1795086772.573218, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 260.981565, "wall": 1795086772.575, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 260.981818, "wall": 1795086772.575253, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 260.984261, "wall": 1795086772.577697, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 261.180338, "wall": 1795086772.773786, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 261.180655, "wall": 1795086772.774089, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 261.182451, "wall": 1795086772.775886, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 261.182721, "wall": 1795086772.776155, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 261.185207, "wall": 1795086772.778643, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 261.38268, "wall": 1795086772.976129, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 261.382987, "wall": 1795086772.976421, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 261.38483, "wall": 1795086772.978265, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 261.385143, "wall": 1795086772.978578, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 261.387691, "wall": 1795086772.981128, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 261.587724, "wall": 1795086773.181172, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 261.588038, "wall": 1795086773.181472, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 261.589964, "wall": 1795086773.183401, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 261.590271, "wall": 1795086773.183706, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 261.592821, "wall": 1795086773.186256, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 261.792814, "wall": 1795086773.386262, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 261.79314, "wall": 1795086773.386574, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 261.794971, "wall": 1795086773.388407, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 261.795259, "wall": 1795086773.388693, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 261.797851, "wall": 1795086773.391288, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 262.000586, "wall": 1795086773.594036, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 262.000904, "wall": 1795086773.594338, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 262.002796, "wall": 1795086773.596232, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 262.003145, "wall": 1795086773.596579, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 262.005704, "wall": 1795086773.599141, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 262.203809, "wall": 1795086773.797258, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 262.204125, "wall": 1795086773.797559, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 262.205953, "wall": 1795086773.799388, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 262.206245, "wall": 1795086773.79968, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 262.208832, "wall": 1795086773.802268, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 262.407006, "wall": 1795086774.000449, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 262.407295, "wall": 1795086774.000729, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 262.409147, "wall": 1795086774.002583, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 262.409466, "wall": 1795086774.0029, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 262.412003, "wall": 1795086774.00544, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 262.611014, "wall": 1795086774.204462, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 262.611333, "wall": 1795086774.204767, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 262.613139, "wall": 1795086774.206574, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 262.613426, "wall": 1795086774.206861, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 262.615975, "wall": 1795086774.209411, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 262.813775, "wall": 1795086774.407224, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 262.814088, "wall": 1795086774.407521, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 262.815945, "wall": 1795086774.409381, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 262.816223, "wall": 1795086774.409657, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 262.818765, "wall": 1795086774.4122, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 263.014983, "wall": 1795086774.608431, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 263.015299, "wall": 1795086774.608733, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 263.017129, "wall": 1795086774.610565, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 263.017489, "wall": 1795086774.610924, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 263.020011, "wall": 1795086774.613447, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 263.218473, "wall": 1795086774.811921, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 263.218783, "wall": 1795086774.812217, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 263.220617, "wall": 1795086774.814052, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 263.220944, "wall": 1795086774.814378, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 263.223465, "wall": 1795086774.816901, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 263.420594, "wall": 1795086775.014043, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 263.420904, "wall": 1795086775.014338, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 263.422699, "wall": 1795086775.016135, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 263.422984, "wall": 1795086775.016418, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 263.425514, "wall": 1795086775.01895, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 263.622635, "wall": 1795086775.216084, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 263.622955, "wall": 1795086775.216389, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 263.62483, "wall": 1795086775.218265, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 263.625124, "wall": 1795086775.218558, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 263.627698, "wall": 1795086775.221134, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 263.825339, "wall": 1795086775.418787, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 263.825654, "wall": 1795086775.419088, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 263.827495, "wall": 1795086775.42093, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 263.827769, "wall": 1795086775.421204, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 263.830254, "wall": 1795086775.42369, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 264.02633, "wall": 1795086775.619779, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 264.026645, "wall": 1795086775.620079, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 264.028451, "wall": 1795086775.621886, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 264.028727, "wall": 1795086775.622161, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 264.031275, "wall": 1795086775.624711, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 264.228306, "wall": 1795086775.821755, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 264.228618, "wall": 1795086775.822051, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 264.230406, "wall": 1795086775.823841, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 264.230675, "wall": 1795086775.82411, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 264.233164, "wall": 1795086775.8266, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 264.431386, "wall": 1795086776.024837, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 264.431726, "wall": 1795086776.02516, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 264.433798, "wall": 1795086776.027236, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 264.434095, "wall": 1795086776.02753, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 264.436675, "wall": 1795086776.030112, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 264.637994, "wall": 1795086776.231442, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 264.638326, "wall": 1795086776.23176, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 264.640141, "wall": 1795086776.233576, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 264.640455, "wall": 1795086776.233889, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 264.642944, "wall": 1795086776.23638, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 264.845925, "wall": 1795086776.439373, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 264.846249, "wall": 1795086776.439682, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 264.848135, "wall": 1795086776.441571, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 264.848415, "wall": 1795086776.44185, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 264.851014, "wall": 1795086776.444451, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 265.053569, "wall": 1795086776.647017, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 265.053893, "wall": 1795086776.647326, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 265.055929, "wall": 1795086776.649365, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 265.056222, "wall": 1795086776.649656, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 265.058892, "wall": 1795086776.652328, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 265.257807, "wall": 1795086776.851256, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 265.258121, "wall": 1795086776.851555, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 265.259933, "wall": 1795086776.853368, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 265.260268, "wall": 1795086776.853702, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 265.262781, "wall": 1795086776.856217, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 265.464202, "wall": 1795086777.057652, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 265.464531, "wall": 1795086777.057965, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 265.466396, "wall": 1795086777.059832, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 265.466744, "wall": 1795086777.060179, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 265.46935, "wall": 1795086777.062787, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 265.669295, "wall": 1795086777.262742, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 265.669607, "wall": 1795086777.263041, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 265.67143, "wall": 1795086777.264866, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 265.671773, "wall": 1795086777.265207, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 265.674315, "wall": 1795086777.267751, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}
+{"t": 265.873009, "wall": 1795086777.466458, "pid": 241, "thread": "MainThread", "ev": "get_finished_enter", "n_pending_stores": 0, "store_events_pub": 0}
+{"t": 265.873364, "wall": 1795086777.466798, "pid": 241, "thread": "MainThread", "ev": "get_finished_exit", "ret": "(None, None)", "store_events_pub": 0}
+{"t": 265.875232, "wall": 1795086777.468667, "pid": 241, "thread": "MainThread", "ev": "preempt_enter", "need_flush": false, "store_events_pub": [], "backend_qsize": 0, "in_flight_stores": [], "n_in_flight_store": 0}
+{"t": 265.875509, "wall": 1795086777.468943, "pid": 241, "thread": "MainThread", "ev": "preempt_exit", "need_flush": false}
+{"t": 265.878057, "wall": 1795086777.471493, "pid": 241, "thread": "MainThread", "ev": "bind_meta", "need_flush": false, "n_pending_stores": 0, "pending_event_idx": [], "n_pending_loads": 0}

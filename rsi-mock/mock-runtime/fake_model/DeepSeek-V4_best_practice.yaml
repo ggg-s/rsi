@@ -1,0 +1,85 @@
+apiversion: modelslim_v1
+spec:
+  process:
+  - type: quarot
+    block_size: 32
+  - type: flex_smooth_quant
+    enable_subgraph_type:
+    - norm-linear
+    include:
+    - '*'
+  - type: linear_quant
+    qconfig:
+      act:
+        scope: per_token
+        dtype: int8
+        symmetric: true
+        method: minmax
+      weight:
+        scope: per_channel
+        dtype: int8
+        symmetric: true
+        method: minmax
+    include:
+    - '*attn*'
+    exclude:
+    - '*wo_a'
+    - '*wo_b'
+    - '*compressor.wgate'
+    - '*compressor.wkv'
+    - '*indexer.weights_proj'
+    - '*indexer.compressor.wgate'
+    - '*indexer.compressor.wkv'
+  - type: linear_quant
+    qconfig:
+      act:
+        scope: per_token
+        dtype: int8
+        symmetric: true
+        method: minmax
+      weight:
+        scope: per_channel
+        dtype: int8
+        symmetric: true
+        method: minmax
+    include:
+    - '*ffn*'
+    exclude:
+    - '*gate'
+  dataset: mix_calib.jsonl
+  save:
+  - type: ascendv1_saver
+    part_file_size: 4
+metadata:
+  config_id: deepseek_w8a8
+  score: 90.0
+  label:
+    w_bit: 8
+    a_bit: 8
+    is_sparse: false
+    kv_cache: false
+  verified_model_types:
+  - DeepSeek-V4
+  verified_tags: {}
+default_w8a8_dynamic:
+  act:
+    scope: per_token
+    dtype: int8
+    symmetric: true
+    method: minmax
+  weight:
+    scope: per_channel
+    dtype: int8
+    symmetric: true
+    method: minmax
+default_w8a8:
+  act:
+    scope: per_tensor
+    dtype: int8
+    symmetric: false
+    method: minmax
+  weight:
+    scope: per_channel
+    dtype: int8
+    symmetric: true
+    method: minmax

@@ -1,0 +1,30 @@
+# C48-SMG 覆盖哨兵清单（#447 C1）——高验证价值路径"锁定覆盖"防回退
+#
+# 每行 = (group, file, func, expect, why)
+#   file = 容器相对路径（vllm_ascend_src/... 或 vllm_src/...）；func = 模块级函数或 Class.method
+#   expect:
+#     PASS = 标准 C48-SMG production 档 E2E + coverage 采集后，该函数体必须有 ≥1 行被 executed；
+#            未命中 = FAIL（路径回归/失效），check_sentinel exit 非零。
+#     NA   = 当前形态结构性未触发（诚实缺口）；covered 则升级提示，未 covered 不算 FAIL，只记账。
+#   why  = 为何高验证价值（防"该路径被悄悄绕过"）。
+# 依据：2026-10-22 对 up009_c_cov.json（B2 合并）的函数级 ast 命中分析。
+group	file	func	expect	why
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py	KVPoolWorker.get_block_ids_with_load_errors	PASS	B3 CV9 消费 API 挂点；store/load 失败显式化闭环的"消"侧结构性入口
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py	KVPoolWorker.ensure_store_initialized	PASS	KVPoolWorker store 初始化唯一入口（B3 落点）
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py	KVCacheStoreSendingThread._handle_stored_request	PASS	AscendStore 保存侧主逻辑（store.put 链路）；批 B 家族静默失败显式化目标域
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py	KVTransferThread.get_and_clear_finished_requests	PASS	传输完成消费 API（store/load 完成信号）
+kvtransfer	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py	KVCacheRecvingThread._transfer_kv_cache_all_groups	PASS	P→D KV 传输主链路（长 prompt 256K 邻域核心；CV4/CV7 观测对象）
+kvtransfer	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py	KVCacheRecvingThread._get_remote_metadata	PASS	D 侧远端元数据获取（CV7 丢弃 block_lens 的现场）
+kvtransfer	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py	KVCacheRecvingThread._handle_request	PASS	D 侧接收请求处理（load 复用形态入口）
+kvtransfer	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py	MooncakeConnectorWorker.register_kv_caches	PASS	KV 注册/声明（CV7 结构性挂点宿主）
+blocktable	/vllm_ascend_src/vllm_ascend/worker/block_table.py	MultiGroupBlockTable.compute_slot_mapping	PASS	multi-group slot-mapping（v0.30 风格，256K 长 prompt 域）
+blocktable	/vllm_ascend_src/vllm_ascend/worker/block_table.py	BlockTable.compute_slot_mapping	PASS	单表 slot-mapping（UP-001 同域几何）
+glm	/vllm_ascend_src/vllm_ascend/ops/linear.py	AscendUnquantizedLinearMethod.process_weights_after_loading	PASS	GLM 权重后处理（scale_bias/pack→int32；w4a8c8 专属）
+glm	/vllm_ascend_src/vllm_ascend/ops/rotary_embedding.py	get_cos_and_sin_mla	PASS	RoPE cos/sin 表生成（GLM 抬 1024→262144 域）
+glm	/vllm_ascend_src/vllm_ascend/attention/sfa_v1.py	AscendSFAMetadataBuilder._build	PASS	GLM SFA 元数据构建（SFA 域；L3 元素级取址可能路经）
+config	/vllm_ascend_src/vllm_ascend/ascend_config.py	AscendConfig._parse_sparse_li_c8_layers_from_quant_config	PASS	GLM li_c8 稀疏层解析（SFA 开关域）
+config	/vllm_ascend_src/vllm_ascend/ascend_config.py	AscendConfig._check_mooncake_c8_kv_cache_quant	PASS	c8 KV cache 量化检查（Mooncake connector 域）
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py	KVPoolWorker.store_layer	NA	★2026-10-23 下钻：全 vllm_ascend_src 零调用方 = 当前版本死代码 ⟹ 结构性不可达（与 put/load 配置无关）；换调用它的 vllm 版本才可达
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py	KVPoolWorker._process_load_for_layer_batch	NA	★2026-10-23 下钻：仅 use_layerwise=True 才经 process_layer_data(:1347-1356) 走到（ascend_store_connector.py:89 extra_config）；c48smg 未设 layerwise ⟹ 结构性 NA
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py	KVCacheStoreRecvingThread._handle_request	NA	★★2026-10-23 #454 store 真记账后 **NA→已补**：mock store 数据面改真记账（put 登记 `_GLOBAL_STORE` + `MOCK_STORE_LEDGER` 跨进程侧车）⟹ probe4（C48-SMG production + D_LOAD + load_async + REQ_COUNT=2 + no-prefix-cache + STORE_LEDGER）P put 落盘（ledger 200 keys, `glm52-w4a8c8@...group:N@` 形态）、D batch_is_exist 合并命中 ⟹ kvpool_cached>0 ⟹ can_load=True ⟹ 本函数**体真执行**（哨兵体命中[871-874] + d.log External prefix cache hit rate 100%）⟹ **store-load 通路跨进程解锁（NA→已补）**。before：探针1/2/3 三连实证 can_load 链 mock store 数据面 no-op（batch_is_exist 恒[0]）⟹ kvpool_cached=0 ⟹ 结构性不可达
+store	/vllm_ascend_src/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py	KVTransferThread.run	PASS	AscendStore 传输线程主循环（store/load 调度现场）

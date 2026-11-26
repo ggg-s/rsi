@@ -1,0 +1,48 @@
+== probe events ==
+  probe_installed  ['vllm.v1.engine.core', 'vllm.v1.simple_kv_offload.worker', 'vllm.v1.worker.gpu_worker', 'vllm_ascend.simple_kv_offload.worker', 'vllm_ascend.worker.model_runner_v1', 'vllm_ascend.worker.worker']
+  module_patched vllm.v1.engine.core 
+  probe_installed  ['vllm.v1.engine.core', 'vllm.v1.simple_kv_offload.worker', 'vllm.v1.worker.gpu_worker', 'vllm_ascend.simple_kv_offload.worker', 'vllm_ascend.worker.model_runner_v1', 'vllm_ascend.worker.worker']
+  probe_installed  ['vllm.v1.engine.core', 'vllm.v1.simple_kv_offload.worker', 'vllm.v1.worker.gpu_worker', 'vllm_ascend.simple_kv_offload.worker', 'vllm_ascend.worker.model_runner_v1', 'vllm_ascend.worker.worker']
+  module_patched vllm.v1.engine.core 
+  module_patched vllm.v1.worker.gpu_worker 
+  module_patched vllm_ascend.worker.model_runner_v1 
+  module_patched vllm_ascend.worker.worker 
+  maxconc form=RAW_WRAPPER num_blocks=10573 n_tensors=44 n_groups=6 n_wrapper_groups=6 result=7.672714078374455
+  capacity form=RAW_WRAPPER num_blocks=10573 n_tensors=44 n_groups=6 n_wrapper_groups=6 result=[15713, 7.672714078374455]
+  generate_scheduler in: num_blocks=None n_tensors=0 n_groups=0 n_wrapper_groups=0
+  generate_scheduler out: num_blocks=10573 n_tensors=44 n_groups=6 n_wrapper_groups=0
+  G0 n_layers=42 FORM=flat_spec cls=AscendMLAAttentionSpec page=4160 bs=32 cr=4
+  G1 n_layers=20 FORM=flat_spec cls=AscendMLAAttentionSpec page=32768 bs=32 cr=128
+  G2 n_layers=22 FORM=flat_spec cls=AscendSlidingWindowMLASpec page=32768 bs=32 cr=1
+  G3 n_layers=21 FORM=flat_spec cls=AscendSlidingWindowMLASpec page=32768 bs=32 cr=1
+  G4 n_layers=42 FORM=flat_spec cls=AscendSlidingWindowMLASpec page=32768 bs=2 cr=1
+  G5 n_layers=20 FORM=flat_spec cls=AscendSlidingWindowMLASpec page=32768 bs=8 cr=1
+  maxconc form=FLAT num_blocks=10573 n_tensors=44 n_groups=6 n_wrapper_groups=0 result=0.9485063245716336
+  capacity form=FLAT num_blocks=10573 n_tensors=44 n_groups=6 n_wrapper_groups=0 result=[1942, 0.9485063245716336]
+  engine_cache_config(flat path): {"kv_cache_size_tokens": 1942, "kv_cache_max_concurrency": 0.9485063245716336, "block_size": 2}
+== serve log capacity lines (raw-wrapper path) ==
+   (EngineCore pid=122) INFO 11-19 14:24:16 [kv_cache_utils.py:2146] GPU KV cache size: 15,713 tokens
+   (EngineCore pid=122) INFO 11-19 14:24:16 [kv_cache_utils.py:2147] Maximum concurrency for 2,048 tokens per request: 7.67x
+== /metrics cache_config_info (flattened path) ==
+   vllm:cache_config_info{_block_size_resolved="True",block_size="2",cache_dtype="bfloat16",calculate_kv_scales="False",enable_prefix_caching="True",engine="0",gpu_memory_utilization="0.5",hash_block_size="None",is_attention_free="False",kv_cache_dtype_skip_layers="[]",kv_cache_max_concurrency="0.9485063245716336",kv_cache_memory_bytes="None",kv_cache_size_tokens="1942",kv_offloading_backend="native",kv_offloading_size="None",kv_sharing_fast_prefill="False",mamba_block_size="None",mamba_cache_dtype
+== driver ==
+  http codes: [200, 200, 200]
+    A1 200 secs= 25.04 usage= {'prompt_tokens': 16, 'total_tokens': 18, 'completion_tokens': 2, 'prompt_tokens_details': None}
+    A2_prefix_repeat 200 secs= 25.48 usage= {'prompt_tokens': 16, 'total_tokens': 18, 'completion_tokens': 2, 'prompt_tokens_details': None}
+    B1 200 secs= 25.32 usage= {'prompt_tokens': 19, 'total_tokens': 21, 'completion_tokens': 2, 'prompt_tokens_details': None}
+== verdict inputs ==
+{
+  "iter": "I3",
+  "raw_log_kv_cache_size_tokens": "15713",
+  "raw_log_max_concurrency": [
+    "2048",
+    "7.67"
+  ],
+  "metric_kv_cache_size_tokens": "1942",
+  "metric_kv_cache_max_concurrency": "0.9485063245716336",
+  "driver_http": [
+    200,
+    200,
+    200
+  ]
+}

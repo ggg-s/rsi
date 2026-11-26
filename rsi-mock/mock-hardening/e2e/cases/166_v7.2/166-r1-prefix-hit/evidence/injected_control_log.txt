@@ -1,0 +1,27 @@
+=== control group (E2E_CONSUMER_RATIOAWARE=1): request HTTP results ===
+234:(APIServer pid=1) INFO:     127.0.0.1:55434 - "POST /v1/completions HTTP/1.1" 200 OK
+239:(APIServer pid=1) INFO:     127.0.0.1:57194 - "POST /v1/completions HTTP/1.1" 200 OK
+
+=== note: the EngineDeadError below happens at SHUTDOWN (10:40:32), after both POSTs returned 200; the engine was healthy during both requests ===
+(EngineCore pid=125) INFO 11-19 10:40:32 [core.py:1364] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=125) INFO 11-19 10:40:32 [core.py:1227] [shutdown] EngineCore: exiting busy loop
+(APIServer pid=1) INFO 11-19 10:40:32 [core_client.py:659] [shutdown] MPClient: engine manager stopped
+(APIServer pid=1) INFO 11-19 10:40:32 [core_client.py:660] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=1) INFO 11-19 10:40:32 [core_client.py:662] [shutdown] MPClient: complete
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704] AsyncLLM output_handler failed.
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704] Traceback (most recent call last):
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704]   File "/vllm-workspace/vllm/vllm/v1/engine/async_llm.py", line 660, in output_handler
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704]     outputs = await engine_core.get_output_async()
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704]               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704]   File "/vllm-workspace/vllm/vllm/v1/engine/core_client.py", line 1061, in get_output_async
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704]     raise self._format_exception(outputs) from None
+(APIServer pid=1) ERROR 11-19 10:40:32 [async_llm.py:704] vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.
+(APIServer pid=1) INFO 11-19 10:40:32 [launcher.py:125] [shutdown] API server: engine client stopped
+(APIServer pid=1) INFO 11-19 10:40:32 [launcher.py:128] [shutdown] API server: signalling HTTP server shutdown
+(APIServer pid=1) INFO 11-19 10:40:32 [launcher.py:149] [shutdown] API server: shutting down FastAPI HTTP server
+(APIServer pid=1) INFO:     Shutting down
+(APIServer pid=1) INFO:     Waiting for application shutdown.
+(APIServer pid=1) INFO:     Application shutdown complete.
+rtGetAiCoreCount failed, 0x32898/usr/local/python3.12.13/lib/python3.12/multiprocessing/resource_tracker.py:279: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+rtGetAiCoreCount failed, 0x32898

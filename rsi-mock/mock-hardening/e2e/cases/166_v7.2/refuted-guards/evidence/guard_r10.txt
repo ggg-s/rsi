@@ -1,0 +1,71 @@
+INFO 11-19 11:03:21 [__init__.py:44] Available plugins for group vllm.platform_plugins:
+INFO 11-19 11:03:21 [__init__.py:46] - ascend -> vllm_ascend:register
+INFO 11-19 11:03:21 [__init__.py:49] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
+INFO 11-19 11:03:21 [__init__.py:237] Platform plugin ascend is activated
+INFO 11-19 11:03:21 [platform.py:61] Breakable cudagraph is force disabled on Ascend because DeepSeek V4 PIECEWISE cudagraph is not supported yet.
+[mock_bootstrap] 生成模块兜底：vllm_ascend._build_info
+[mock_bootstrap] WARN: mock_bootstrap.install() 必须在 import torch_npu 之前调用；当前 sys.modules 已含 torch_npu（真模块或旧 stub），请检查启动顺序
+[mock_bootstrap] C(host) 未加载，回落 C1：产物缺失（/pkg/mock-runtime/mock_packages/vllm_ascend_C_meta/libvllm_ascend_C.so / /pkg/mock-runtime/mock_packages/fake_libtorch_npu/libtorch_npu.so）—— 需先跑 vllm_ascend_C_meta/build.sh
+INFO 11-19 11:03:32 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 256 CPU blocks (0.20 GB, mode=eager)
+INFO 11-19 11:03:32 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 257 CPU blocks (0.20 GB)
+INFO 11-19 11:03:32 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 256 CPU blocks (0.20 GB, mode=eager)
+INFO 11-19 11:03:32 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 257 CPU blocks (0.20 GB)
+=====RESULT=====
+{
+ "case": "store_preempt_flush",
+ "suspected_defect": "flush drops store completions -> permanent leak",
+ "result": "FALSE_POSITIVE (flush advances _store_hwm; next poll reports the flushed indices)",
+ "before": {
+  "gpu_ids": 2,
+  "refs": {
+   "1": 2,
+   "2": 2
+  }
+ },
+ "flush": {
+  "pre_flush": {
+   "worker_events": 0,
+   "worker_hwm": -1,
+   "pending_idx": [
+    0
+   ]
+  },
+  "post_flush_hwm": -1,
+  "need_flush": true,
+  "worker_store_events": 0,
+  "worker_pending_idx": 1,
+  "mgr_pending_counts": {},
+  "mgr_pending_blocks": 1,
+  "pending_before": {},
+  "freed": true,
+  "state_left": true
+ },
+ "refs_after_flush": {
+  "1": 1,
+  "2": 1
+ },
+ "refs_after_next_poll": {
+  "1": 0,
+  "2": 0
+ },
+ "pending_after_next_poll": 0,
+ "ledger_after_resume_window": 2,
+ "control_no_inflight": {
+  "pre_flush": {
+   "worker_events": 0,
+   "worker_hwm": -1,
+   "pending_idx": []
+  },
+  "post_flush_hwm": -1,
+  "need_flush": true,
+  "worker_store_events": 0,
+  "worker_pending_idx": 0,
+  "mgr_pending_counts": {},
+  "mgr_pending_blocks": 0,
+  "pending_before": {},
+  "freed": true,
+  "state_left": true
+ },
+ "verdict": "CONFIRMED_OK"
+}
+rtGetAiCoreCount failed, 0x32898

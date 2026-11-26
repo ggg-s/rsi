@@ -1,0 +1,64 @@
+# ===== 910B mock 运行时（mock-runtime）=====
+# 本仓只跟踪 mock 运行时本体：硬件替身 + 装配 + 假模型数据 + 启动脚本。
+# 验证产物、上游源码归档、编译产物、真实权重一律不入库。
+
+# ① 上游源码归档（各自带 .git，对方自行 clone 对应版本）
+vllm_src/
+vllm_ascend_src/
+mooncake_src/
+
+# ② 真库编译产物 / 参考物（需重新构建或从部署机采集）
+_mc_build/
+_mc_deps/
+lib/
+huawei_runtime_ref/
+_cann_fake/
+mock_releases/
+sim_isolated/
+_build_synth_baseline/
+
+# ③ 假权重（用 scripts/gen_fake_weights.py 生成，体积大）
+fake_weights/
+
+# ④ 编译产物
+**/*.so
+**/*.o
+**/*.a
+mock_packages/vllm_ascend_C_meta/*.so
+
+# ⑤ 运行期产物
+**/__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+**/mock_*_ledger.*
+**/mock_acl_ledger.log
+**/transcript
+**/*.log
+**/.pytest_cache/
+.tmp/
+tmp/
+*.exit
+.coverage
+htmlcov/
+
+# ⑥ 验证产物（若从内部仓带入，不应入库）
+_137_results/
+_b2_results/
+_b4_results/
+_glm_results/
+_s3_artifacts/
+_c48smg_artifacts/
+_bench_results/
+_c2_results/
+_perf_artifacts/
+_longrun_results/
+_src_snapshots/
+_real_version_patches/
+_cluster_history/
+_upstream_analysis/
+_aicp_h/
+_wiki_explore/
+docs/
+tb/
+mooncake_l1/

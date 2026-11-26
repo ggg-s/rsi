@@ -1,0 +1,5 @@
+risk_id	anchor	note
+R-F1	vllm/v1/core/kv_cache_coordinator.py::find_longest_cache_hit	Does the coordinator's cache-hit length account for per-group compress_ratio, or does it size the hit with the raw block_size?
+R-F2	vllm/v1/simple_kv_offload/manager.py::get_num_new_matched_tokens / _get_group_token_span	Does the offload token<->block span multiply in every factor the compression-aware consumer uses (block_size * cp_world_size * compress_ratio)? Test with compress_ratio>1, not just cp>1: dropping compress_ratio makes the per-group block count disagree with the block table that indexes it.
+R-F4	vllm/v1/core/block_pool.py::evict_blocks	Does evict_blocks validate its block_id range at both ends (a negative id must not index the last block)?
+R-LAZY	vllm/v1/simple_kv_offload/manager.py::_estimate_lazy_target_blocks	Does the lazy free-block estimate convert tokens to blocks with the same compression-aware block size the rest of the path uses?

@@ -1,0 +1,117 @@
+====== c48-002 guard reachability test ======
+
+## geometry c48_glm_2g  (C48 GLM-5.2 GLM c1+c8)
+   original=[128, 128] families=['c1', 'c8'] cp_scale=1 requested_H=None
+   grouped=[128, 128] H=128 G=1024 r=G//H=8
+   N=  1024 nh=     8 guard=False actual=    1024 correct=    1024 wrong=      8192
+   N=  1024 nh=     7 guard=False actual=    1024 correct=       0 wrong=      7168
+   N=  2048 nh=    16 guard=False actual=    2048 correct=    2048 wrong=     16384
+   N=  2048 nh=    15 guard=False actual=    2048 correct=    1024 wrong=     15360
+   N=  8192 nh=    64 guard=False actual=    8192 correct=    8192 wrong=     65536
+   N=  8192 nh=    63 guard=False actual=    8192 correct=    7168 wrong=     64512
+   N= 16384 nh=   128 guard=False actual=   16384 correct=   16384 wrong=    131072
+   N= 16384 nh=   127 guard=False actual=   16384 correct=   15360 wrong=    130048
+   N= 32768 nh=   256 guard=False actual=   32768 correct=   32768 wrong=    262144
+   N= 32768 nh=   255 guard=False actual=   32768 correct=   31744 wrong=    261120
+
+## geometry glm_sparse_only  (GLM sparse-only (single c8 group))
+   original=[128] families=['c8'] cp_scale=1 requested_H=None
+   grouped=[128] H=128 G=1024 r=G//H=8
+   N=  1024 nh=     8 guard=False actual=    1024 correct=    1024 wrong=      8192
+   N=  1024 nh=     7 guard=False actual=    1024 correct=       0 wrong=      7168
+   N=  2048 nh=    16 guard=False actual=    2048 correct=    2048 wrong=     16384
+   N=  2048 nh=    15 guard=False actual=    2048 correct=    1024 wrong=     15360
+   N=  8192 nh=    64 guard=False actual=    8192 correct=    8192 wrong=     65536
+   N=  8192 nh=    63 guard=False actual=    8192 correct=    7168 wrong=     64512
+   N= 16384 nh=   128 guard=False actual=   16384 correct=   16384 wrong=    131072
+   N= 16384 nh=   127 guard=False actual=   16384 correct=   15360 wrong=    130048
+   N= 32768 nh=   256 guard=False actual=   32768 correct=   32768 wrong=    262144
+   N= 32768 nh=   255 guard=False actual=   32768 correct=   31744 wrong=    261120
+
+## geometry 166_dsv4_6g_doc  (166 DSV4 6-group (doc))
+   original=[32, 32, 32, 32, 2, 8] families=['c4', 'c128', 'c1', 'c1', 'c1', 'c1'] cp_scale=1 requested_H=None
+   grouped=[32, 32, 32, 32, 2, 8] H=2 G=4096 r=G//H=2048
+   N=  4096 nh=  2048 guard=False actual=    4096 correct=    4096 wrong=   8388608
+   N=  4096 nh=  2047 guard=False actual=    4096 correct=       0 wrong=   8384512
+   N=  8192 nh=  4096 guard=False actual=    8192 correct=    8192 wrong=  16777216
+   N=  8192 nh=  4095 guard=False actual=    8192 correct=    4096 wrong=  16773120
+   N= 32768 nh= 16384 guard=False actual=   32768 correct=   32768 wrong=  67108864
+   N= 32768 nh= 16383 guard=False actual=   32768 correct=   28672 wrong=  67104768
+   N= 65536 nh= 32768 guard=False actual=   65536 correct=   65536 wrong= 134217728
+   N= 65536 nh= 32767 guard=False actual=   65536 correct=   61440 wrong= 134213632
+   N=131072 nh= 65536 guard=False actual=  131072 correct=  131072 wrong= 268435456
+   N=131072 nh= 65535 guard=False actual=  131072 correct=  126976 wrong= 268431360
+
+## geometry 166_dsv4_5g_probe  (166 DSV4 (stage5_gate probe))
+   original=[32, 32, 32, 2, 8] families=['c4', 'c128', 'c1', 'c1', 'c1'] cp_scale=1 requested_H=None
+   grouped=[32, 32, 32, 2, 8] H=2 G=4096 r=G//H=2048
+   N=  4096 nh=  2048 guard=False actual=    4096 correct=    4096 wrong=   8388608
+   N=  4096 nh=  2047 guard=False actual=    4096 correct=       0 wrong=   8384512
+   N=  8192 nh=  4096 guard=False actual=    8192 correct=    8192 wrong=  16777216
+   N=  8192 nh=  4095 guard=False actual=    8192 correct=    4096 wrong=  16773120
+   N= 32768 nh= 16384 guard=False actual=   32768 correct=   32768 wrong=  67108864
+   N= 32768 nh= 16383 guard=False actual=   32768 correct=   28672 wrong=  67104768
+   N= 65536 nh= 32768 guard=False actual=   65536 correct=   65536 wrong= 134217728
+   N= 65536 nh= 32767 guard=False actual=   65536 correct=   61440 wrong= 134213632
+   N=131072 nh= 65536 guard=False actual=  131072 correct=  131072 wrong= 268435456
+   N=131072 nh= 65535 guard=False actual=  131072 correct=  126976 wrong= 268431360
+
+## geometry dsv4_requested_h2  (DSV4 requested H=2)
+   original=[32, 32, 32, 32, 2, 8] families=['c4', 'c128', 'c1', 'c1', 'c1', 'c1'] cp_scale=1 requested_H=2
+   grouped=[32, 32, 32, 32, 2, 8] H=2 G=4096 r=G//H=2048
+   N=  4096 nh=  2048 guard=False actual=    4096 correct=    4096 wrong=   8388608
+   N=  4096 nh=  2047 guard=False actual=    4096 correct=       0 wrong=   8384512
+   N=  8192 nh=  4096 guard=False actual=    8192 correct=    8192 wrong=  16777216
+   N=  8192 nh=  4095 guard=False actual=    8192 correct=    4096 wrong=  16773120
+   N= 32768 nh= 16384 guard=False actual=   32768 correct=   32768 wrong=  67108864
+   N= 32768 nh= 16383 guard=False actual=   32768 correct=   28672 wrong=  67104768
+   N= 65536 nh= 32768 guard=False actual=   65536 correct=   65536 wrong= 134217728
+   N= 65536 nh= 32767 guard=False actual=   65536 correct=   61440 wrong= 134213632
+   N=131072 nh= 65536 guard=False actual=  131072 correct=  131072 wrong= 268435456
+   N=131072 nh= 65535 guard=False actual=  131072 correct=  126976 wrong= 268431360
+
+## geometry c48_glm_2g_cp2  (C48 GLM with cp_scale=2)
+   original=[128, 128] families=['c1', 'c8'] cp_scale=2 requested_H=None
+   grouped=[256, 256] H=256 G=2048 r=G//H=8
+   N=  2048 nh=     8 guard=False actual=    2048 correct=    2048 wrong=     16384
+   N=  2048 nh=     7 guard=False actual=    2048 correct=       0 wrong=     14336
+   N=  4096 nh=    16 guard=False actual=    4096 correct=    4096 wrong=     32768
+   N=  4096 nh=    15 guard=False actual=    4096 correct=    2048 wrong=     30720
+   N= 16384 nh=    64 guard=False actual=   16384 correct=   16384 wrong=    131072
+   N= 16384 nh=    63 guard=False actual=   16384 correct=   14336 wrong=    129024
+   N= 32768 nh=   128 guard=False actual=   32768 correct=   32768 wrong=    262144
+   N= 32768 nh=   127 guard=False actual=   32768 correct=   30720 wrong=    260096
+   N= 65536 nh=   256 guard=False actual=   65536 correct=   65536 wrong=    524288
+   N= 65536 nh=   255 guard=False actual=   65536 correct=   63488 wrong=    522240
+
+## geometry single_c1_128  (single c1 group, G==H)
+   original=[128] families=['c1'] cp_scale=1 requested_H=None
+   grouped=[128] H=128 G=128 r=G//H=1
+   N=   128 nh=     1 guard=False actual=     128 correct=     128 wrong=       128
+   N=   128 nh=     0 guard=True  actual=       0 correct=       0 wrong=         0
+   N=   256 nh=     2 guard=False actual=     256 correct=     256 wrong=       256
+   N=   256 nh=     1 guard=True  actual=     128 correct=     128 wrong=       128
+   N=  1024 nh=     8 guard=False actual=    1024 correct=    1024 wrong=      1024
+   N=  1024 nh=     7 guard=True  actual=     896 correct=     896 wrong=       896
+   N=  2048 nh=    16 guard=False actual=    2048 correct=    2048 wrong=      2048
+   N=  2048 nh=    15 guard=True  actual=    1920 correct=    1920 wrong=      1920
+   N=  4096 nh=    32 guard=False actual=    4096 correct=    4096 wrong=      4096
+   N=  4096 nh=    31 guard=True  actual=    3968 correct=    3968 wrong=      3968
+   [r==1] N=256 nh=1 guard=True wrong=128 correct=128 (harmless: equal)
+
+## audit point (C48 GLM c1+c8)
+   N=8192 G=1024 H=128 nh=63 (one trailing H block unsealed)
+   full_block_count=N//G=8  len(block_hashes)=63  guard=False (8 > 63 is False)
+   ledger_actual=8192  storable(correct)=7168  overcount=1024
+   note: the guard being dead is exactly why the ledger over-counts 1024 tokens (the real C48-001 defect), but that is not the guard firing.
+
+## SYNTHETIC counterexamples (not legal source geometries)
+   (a) SYNTHETIC G=100 H=128 N=200 nh=1 : N%G=0, N%H=72, guard=True
+   (b) SYNTHETIC G=3 H=2 N=6 nh=1 : guard=True (N//G=2 > nh=1)
+   (c) SYNTHETIC G=100 H=128 N=200 nh=N//H=1 : N%G=0, N%H=72, guard=True (all available hashes still fire -> G%H!=0 would be REACHABLE)
+   (d) SYNTHETIC N=8192 G=1024 nh=0 : guard=True -> fires only if block_hashes is empty
+
+====== RESULT ======
+verdict=UNREACHABLE
+proof=H|G is a source invariant (pool_scheduler:116-119 assert + G=lcm of multiples of H); at N%G==0, N//H=(N//G)*(G//H); with len(hashes)>=N//H-1 and G//H>=2 the guard N//G>len(hashes) is always false. G==H is the only legal firing branch and makes the fallback dimensionally correct.
+synthetic=G%H!=0 / empty-hash inputs DO fire (see SYNTHETIC section) -> detector is discriminating, not vacuous

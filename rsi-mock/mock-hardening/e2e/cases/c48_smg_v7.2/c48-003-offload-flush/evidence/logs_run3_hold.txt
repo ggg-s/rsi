@@ -1,0 +1,43 @@
+
+Authorized users only. All activities may be monitored and reported.
+===== CASE glm_offload TAG glm_hold container c48e2e_w4_glm_hold_4091317 =====
+[11:16:08] [KSM] 已开启（pages_sharing=0），mock 大块将参与合并
+=== C48-003 config ===
+CASE=glm_offload TAG=glm_hold PORT=19210
+MODEL=/home/mock_910b/fake_weights/glm52-w4a8c8 TP=? MAXLEN=1024 MAXSEQS=2
+OFFLOAD_SIZE=2GiB KVCB=134217728 SIMPLE=1
+PROBE=1 DELAY=0 HOLD=1 DRAIN=0 DIGEST=1
+can not use command: npu-smi info
+[mock_bootstrap] C(host) 已加载：/w/mock_packages/vllm_ascend_C_meta/libvllm_ascend_C.so（65 个 _C_ascend op，含 host-check 族）
+INFO 11-19 11:16:13 [__init__.py:44] Available plugins for group vllm.platform_plugins:
+INFO 11-19 11:16:13 [__init__.py:46] - ascend -> vllm_ascend:register
+INFO 11-19 11:16:13 [__init__.py:49] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
+INFO 11-19 11:16:13 [__init__.py:238] Platform plugin ascend is activated
+INFO 11-19 11:16:13 [platform.py:62] Breakable cudagraph is force disabled on Ascend because DeepSeek V4 PIECEWISE cudagraph is not supported yet.
+[mock_inject] 无故障注入（未设 MOCK_INJECT_*）
+SELFCHECK vllm /w/vllm_src/vllm/__init__.py
+SELFCHECK ascend /w/vllm_ascend_src/vllm_ascend/__init__.py
+SERVER_PID=94
+HEALTH_RC=0
+WORKLOAD N=3 words=250 max_tokens=200
+can not use command: npu-smi info
+[mock_bootstrap] C(host) 已加载：/w/mock_packages/vllm_ascend_C_meta/libvllm_ascend_C.so（65 个 _C_ascend op，含 host-check 族）
+INFO 11-19 11:26:45 [__init__.py:44] Available plugins for group vllm.platform_plugins:
+INFO 11-19 11:26:45 [__init__.py:46] - ascend -> vllm_ascend:register
+INFO 11-19 11:26:45 [__init__.py:49] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
+INFO 11-19 11:26:45 [__init__.py:238] Platform plugin ascend is activated
+INFO 11-19 11:26:45 [platform.py:62] Breakable cudagraph is force disabled on Ascend because DeepSeek V4 PIECEWISE cudagraph is not supported yet.
+[mock_inject] 无故障注入（未设 MOCK_INJECT_*）
+REQ 0 status=200 dt=44.436
+REQ 1 status=200 dt=57.577
+REQ 2 status=200 dt=100.885
+WROTE /w/evidence/glm_hold.client.json
+CLIENT_RC=0
+[mock_bootstrap] C(host) 已加载：/w/mock_packages/vllm_ascend_C_meta/libvllm_ascend_C.so（65 个 _C_ascend op，含 host-check 族）
+INFO 11-19 11:28:39 [__init__.py:44] Available plugins for group vllm.platform_plugins:
+INFO 11-19 11:28:39 [__init__.py:46] - ascend -> vllm_ascend:register
+INFO 11-19 11:28:39 [__init__.py:49] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
+INFO 11-19 11:28:39 [__init__.py:238] Platform plugin ascend is activated
+INFO 11-19 11:28:39 [platform.py:62] Breakable cudagraph is force disabled on Ascend because DeepSeek V4 PIECEWISE cudagraph is not supported yet.
+[mock_inject] 无故障注入（未设 MOCK_INJECT_*）
+===== CASE glm_offload TAG glm_hold rc=137 =====

@@ -1,0 +1,4 @@
+tid	policy	threshold	sides	note
+keep-alive-cap	vllm_ascend/simple_kv_offload/copy_backend.py::len(self._keep_alive) > 64	64	at,above	len==64 keeps all handles; len==65 pops the oldest. A run that never holds 64 handles says nothing about the cap.
+max-hit-len-floor	vllm/v1/simple_kv_offload/manager.py::max_hit_len = request.num_tokens - 1 - num_computed_tokens	0	at,above	max_hit_len<=0 returns (0, False) without a lookup; one token above the floor must reach find_longest_cache_hit.
+kernel-block-divisibility	vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py::remote_block_size % kernel_size	32	divisible,not_divisible	block size divisible and one block off. The plain connector fails early when it is not divisible; hybrid is exempt by design.

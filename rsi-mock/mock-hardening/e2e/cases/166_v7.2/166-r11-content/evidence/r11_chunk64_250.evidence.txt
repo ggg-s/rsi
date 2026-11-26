@@ -1,0 +1,51 @@
+==============================================================================
+R11 EVIDENCE  tag=r11_chunk64_250  mode=marked
+==============================================================================
+probe wrapped   : ['worker.__init__', 'worker.bind_connector_metadata', 'NPUDmaCopyBackend.launch_copy', 'copy_backend.copy_blocks(leaf)', 'scheduler.build_connector_meta', 'scheduler.get_num_new_matched_tokens', 'scheduler.__init__', 'scheduler._prepare_eager_store_specs', 'scheduler._process_store_completion', 'coordinator.find_longest_cache_hit:HybridKVCacheCoordinator,KVCacheCoordinator']
+worker          : {'kind': 'worker_init', 'n_gpu_tensors': 0, 'num_cpu_blocks': 0, 'cpu_gb': 8.0, 't': 1795094290.13, 'pid': 150}
+bind_meta       : {}
+serve           : {'gpu_kv_tokens': 9446, 'cpu_blocks': 10627, 'unique_gpu_kv_tensors': None, 'init_failed': False, 'tracebacks': 1, 'r11_probe_install_fail': False}
+counts          : {'launch_store': 3, 'launch_load': 0, 'copy_done_store': 3, 'copy_done_load': 0, 'prefix_match': 5, 'build_meta_with_load': 0, 'worker_bind_with_load': 0, 'max_store_gpu_per_step': 1, 'worker_bind_rows': 36, 'worker_inits': 2, 'probe_process_pids': [1, 149, 150]}
+
+-- prefix_match / CPU offload decision (scheduler side) --
+req                           ntok gpu_computed  cpu_hit  max_hit
+cmpl-a2c2ec5d3e7fd091-0-92ca   250            0        0      249
+cmpl-ab72d050ef17e996-0-a15e   250            0        0      249
+cmpl-a324b7a21dd410fb-0-8ae5   250            0        0      249
+cmpl-900ca30b9dcc0810-0-bd5a   250            0        0      249
+cmpl-984c6a8f620fbeab-0-b827   250            0        0      249
+
+-- scheduler geometry: {'kind': 'mgr_init', 'num_groups': 6, 'gpu_num_groups': 6, 'gpu_num_blocks': 738, 'gpu_group_block_sizes': [32, 32, 32, 32, 2, 8], 'gpu_group_types': ['AscendMLAAttentionSpec', 'AscendMLAAttentionSpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec'], 'gpu_group_page_bytes': [4160, 32768, 32768, 32768, 32768, 32768], 'group_block_sizes': [32, 32, 32, 32, 2, 8], 'group_types': ['AscendMLAAttentionSpec', 'AscendMLAAttentionSpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec'], 'hash_block_size': 2, 'scheduler_block_size': 32, 'fa_gidx': 0, 'fa_block_size': 32, 'num_cpu_blocks': 10573, 'cp_world_size': 1, 'enable_prefix_caching': None, 't': 1795094291.616, 'pid': 150}
+-- find_longest_cache_hit lookups: 5 (pool_blocks -> (n_hashes,max_hit,hit_len))
+   ('HybridKVCacheCoordinator', 10573): 5 lookups, 0 with hit_len>0  last={'n_hashes': 125, 'max_hit_len': 249, 'hit_len': 0, 'per_group_blocks': [0, 0, 0, 0, 0, 0], 'hash_map_size': 3, 'lookup_ids': ['883a546ad6f6a9e7', 'c42974efd3f8cd38', '1eba47f02fdd15d8', '10739a260740e8e9'], 'stored_hash_count': 3, 'key_matches': [[63, 0]], 'raw_matches': [63]}
+   lookups where the registered CPU key WAS found: 2 (key = lookup hash idx, group id)
+      key_matches=[[63, 0]] raw_matches=[63] -> hit_len=0 per_group=[0, 0, 0, 0, 0, 0] map=2
+      key_matches=[[63, 0]] raw_matches=[63] -> hit_len=0 per_group=[0, 0, 0, 0, 0, 0] map=3
+-- store completions (CPU hash registration): 3
+   n_cpu=1 cpu_ids=[1] hash_ids=['80c32c4c2179a467'] map_before=0
+   n_cpu=1 cpu_ids=[2] hash_ids=['a693b2fc9cda16e0'] map_before=1
+   n_cpu=1 cpu_ids=[3] hash_ids=['41af730a9f61f7db'] map_before=2
+   last cpu_hash_map_after=3
+-- last store_scan: {}
+   gsz=[32, 32, 32, 32, 2, 8] num_groups=6
+
+-- LOAD (H2D) copy events: content consistency --
+  (none)
+
+-- STORE (D2H) copy events (corroboration; full analysis is W2/R5) --
+  idx=0 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=2 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+
+-- driver requests --
+  A              idx=0     len=250 mt=3 code=200 elapsed=76.198s finish=length usage={'prompt_tokens': 250, 'total_tokens': 253, 'completion_tokens': 3, 'prompt_tokens_details': None}
+  flood0.0       idx=1     len=250 mt=2 code=200 elapsed=62.995s finish=length usage={'prompt_tokens': 250, 'total_tokens': 252, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  replay1        idx=0     len=250 mt=2 code=200 elapsed=63.118s finish=length usage={'prompt_tokens': 250, 'total_tokens': 252, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  flood1.0       idx=2     len=250 mt=2 code=200 elapsed=62.571s finish=length usage={'prompt_tokens': 250, 'total_tokens': 252, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  replay2        idx=0     len=250 mt=2 code=200 elapsed=63.765s finish=length usage={'prompt_tokens': 250, 'total_tokens': 252, 'completion_tokens': 2, 'prompt_tokens_details': None}
+driver_done: triggered=False attempts=2 loads=0
+
+------------------------------------------------------------------------------
+VERDICT: UNREACHABLE
+WHY    : no H2D copy_done (load) event was issued; prefix_match rows=5 (max cpu_hit=0, min computed=0), store copy_done=3, max CPU hash map=3
+------------------------------------------------------------------------------

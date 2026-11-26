@@ -1,0 +1,45 @@
+name: audit-gate
+
+# v8.4: the gate is mandatory, so it runs on every push and PR.  Nothing here
+# is advisory -- a failing mine or an unaccounted audit run fails the job.
+# The v8.4 scenario / threshold / claim ledgers are part of gate.json, so a
+# round that never answered for earlier scenarios fails mine here.
+#
+# The published tree is a two-repo monorepo (mock-runtime/ + mock-hardening/);
+# publishing copies this file to the repository root so GitHub actually runs
+# it, and every step below runs inside mock-hardening/.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mock-hardening
+    env:
+      PYTHONPATH: ${{ github.workspace }}/mock-hardening
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test runner
+        run: python -m pip install --disable-pip-version-check pytest
+
+      # --noconftest: the repo conftest resolves the sibling mock-runtime repo,
+      # which does not exist in this checkout.  The gate/checker tests are
+      # deliberately dependency-free, so they must not be skipped by it.
+      - name: Gate rule tests
+        run: >-
+          python -m pytest --noconftest -q
+          tests/test_audit_gate.py
+          tests/test_audit_matrix.py
+          tests/test_check_audit_runs.py
+
+      - name: Published audit runs are accounted for
+        run: python scripts/check_audit_runs.py

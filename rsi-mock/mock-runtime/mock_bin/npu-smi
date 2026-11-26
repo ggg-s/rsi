@@ -1,0 +1,38 @@
+#!/bin/bash
+# 假 npu-smi（G3/B8）：避免 VM 缺卡时查询报错，并让 setup.py 的 get_chip_type 探测成功。
+#
+# 用法对齐真 npu-smi：
+#   npu-smi info            → 打印设备表（含 Mock-910B）
+#   npu-smi info -l         → 列出芯片型号（setup.py::get_chip_type 依赖）
+#
+# ★被 mock_inject.bypass.install_fake_npu_smi() 置于 PATH 首位。
+
+case "${1:-info}" in
+    info)
+        case "${2:-}" in
+            -l|--list)
+                # setup.py get_chip_type(): 从输出里 grep 型号关键字
+                echo "Total Count : 1"
+                echo "NPU ID       : 0"
+                echo "Chip Name    : Ascend910B1"
+                echo "Chip Type    : ascend910b1"
+                ;;
+            *)
+                cat <<'EOF'
++------------------------------------------------------------------------------------------------+
+| npu-smi 24.1.rc3                 Version: 24.1.rc3                                             |
++-------------------------------+-----------------+----------------------------------------------+
+| NPU     Name                  | Health          | Power(W)     Temp(C)           Hugepages-Usage|
++===============================+=================+==============================================+
+| 0       Mock-910B             | OK              | 100.0        45                0/0            |
++-------------------------------+-----------------+----------------------------------------------+
+EOF
+                ;;
+        esac
+        ;;
+    *)
+        # 其余子命令一律成功返回（mock 不模拟完整 npu-smi）
+        exit 0
+        ;;
+esac
+exit 0

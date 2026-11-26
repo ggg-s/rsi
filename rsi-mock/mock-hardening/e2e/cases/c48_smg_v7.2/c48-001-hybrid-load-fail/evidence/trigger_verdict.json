@@ -1,0 +1,92 @@
+{
+  "case": "dsv4_multi",
+  "groups": 6,
+  "level": "L3",
+  "level_note": "failed group-1 KV slot never received the loaded sentinel (never landed) while successful group slots did",
+  "store_get_failed": true,
+  "load_attempted": true,
+  "block_ids_by_group_lens": [
+    [
+      40,
+      2,
+      157,
+      157,
+      2501,
+      626
+    ]
+  ],
+  "invalid_block_ids_after_start_load_kv": [],
+  "record_failed_blocks_failed": [
+    3465
+  ],
+  "get_block_ids_with_load_errors_ret": [],
+  "skip_invalid_block_log": true,
+  "recompute_log": false,
+  "req1_status": 200,
+  "req1_usage": {
+    "prompt_tokens": 5001,
+    "total_tokens": 5002,
+    "completion_tokens": 1,
+    "prompt_tokens_details": null
+  },
+  "req2_status": 200,
+  "req2_usage": {
+    "prompt_tokens": 5001,
+    "total_tokens": 5002,
+    "completion_tokens": 1,
+    "prompt_tokens_details": null
+  },
+  "req2_elapsed_s": 2.021,
+  "content_evidence": {
+    "sentinel_enabled": true,
+    "slot_read_ok": true,
+    "n_sentinel_events": 61,
+    "n_success_keys": 60,
+    "n_fail_keys": 1,
+    "success_sentinel_present_all": true,
+    "group1_fail_block_ids": [
+      3465
+    ],
+    "group1_fail_sentinel_present": false,
+    "group1_success_sentinel_present_all": null,
+    "fail_sentinel_present_any": false,
+    "sample_fail_key": {
+      "group": 1,
+      "block_ids": [
+        3465
+      ],
+      "ret": -1,
+      "wrote": false,
+      "sentinel_present": false,
+      "changed": false,
+      "post": {
+        "ok": true,
+        "in_range": true,
+        "all_sentinel": false,
+        "n": 655360,
+        "sample": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "pre_sample": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "sample_success_key": {
+      "group": 0,
+      "block_ids": [
+        3483
+      ],
+      "ret": 0,
+      "wrote": true,
+      "sentinel_present": true,
+      "changed": true,
+      "post": {
+        "ok": true,
+        "in_range": true,
+        "all_sentinel": true,
+        "n": 775488,
+        "sample": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
+      },
+      "pre_sample": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "verdict": "CONFIRMED",
+  "reason": "multi-group branch logged Skip invalid-block and left _invalid_block_ids empty; no recompute"
+}

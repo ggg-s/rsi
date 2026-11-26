@@ -1,0 +1,77 @@
+{
+  "n_events": 61,
+  "n_success_keys": 60,
+  "n_fail_keys": 1,
+  "slot_read_ok": true,
+  "success_sentinel_present_all": true,
+  "fail_sentinel_present_any": false,
+  "group1_fail_events": 1,
+  "group1_fail_block_ids": [
+    3465
+  ],
+  "group1_success_events": 0,
+  "group1_success_sentinel_present_all": null,
+  "events_with_block_3465": [
+    {
+      "group": 1,
+      "block_ids": [
+        3465
+      ],
+      "ret": -1,
+      "wrote": false,
+      "sentinel_present": false,
+      "changed": false,
+      "post_in_range": true,
+      "post_n": 655360,
+      "post_sample": "0000000000000000000000000000000000000000000000000000000000000000",
+      "pre_sample": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "sample_group1_fail": [
+    {
+      "group": 1,
+      "block_ids": [
+        3465
+      ],
+      "ret": -1,
+      "wrote": false,
+      "sentinel_present": false,
+      "changed": false,
+      "post_in_range": true,
+      "post_n": 655360,
+      "post_sample": "0000000000000000000000000000000000000000000000000000000000000000",
+      "pre_sample": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "sample_group1_success": [],
+  "sample_any_success": [
+    {
+      "group": 0,
+      "block_ids": [
+        3483
+      ],
+      "ret": 0,
+      "wrote": true,
+      "sentinel_present": true,
+      "changed": true,
+      "post_in_range": true,
+      "post_n": 775488,
+      "post_sample": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b",
+      "pre_sample": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "group": 0,
+      "block_ids": [
+        3482
+      ],
+      "ret": 0,
+      "wrote": true,
+      "sentinel_present": true,
+      "changed": true,
+      "post_in_range": true,
+      "post_n": 775488,
+      "post_sample": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b",
+      "pre_sample": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}

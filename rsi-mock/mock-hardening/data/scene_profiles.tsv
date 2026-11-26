@@ -1,0 +1,32 @@
+# 场景编排层 scene 定义（50-69，#546）
+#
+# 列：scene | category | endpoint | builder | data_src | payload_cfg | criteria | risk_targets | weight | enabled
+# builder: 1 单轮补全 | 2 多轮chat | 3 长上下文 | 4 流式 | 5 前缀复用
+# criteria: ok | long | chat | stream | prefix
+# payload_cfg: 逗号 KEY=VAL（target_tokens / turns / prefix_chars / split / conc 等，按 builder 语义取值）
+#   官方长上下文：LOAD=official,SPLIT=<32K..1M>
+#   载荷等价长上下文：LOAD=equiv,TARGET_TOKENS=<N>
+#   流式：ENDPOINT_OVERRIDE 未用（stream=true 由 builder4 强制）
+#   前缀复用：PREFIX_CHARS=<N>（固定前缀字符数）
+# weight: scene_mixer 未显式给比例时的缺省权重
+# enabled: 1=可跑 0=暂不跑（数据未拉/未排期）
+#
+# 需求来源：主人 2026-10-28 [id:9ziu7k] 场景编排（单打/混合/比例）+ 补齐多轮/流式/前缀复用缺口
+scene	category	endpoint	builder	data_src	payload_cfg	criteria	risk_targets	weight	enabled
+gsm8k	通用推理	/v1/completions	1	tb/golden/gsm8k/mini.jsonl	-	ok	通用链路	10	1
+humaneval	通用推理	/v1/completions	1	tb/golden/humaneval/mini.jsonl	-	ok	通用链路	8	1
+mmlu_pro	通用推理	/v1/completions	1	tb/golden/mmlu_pro/mini.jsonl	-	ok	通用链路	10	1
+arc_c	通用推理	/v1/completions	1	tb/golden/arc_c/mini.jsonl	-	ok	通用链路	10	1
+hellaswag	通用推理	/v1/completions	1	tb/golden/hellaswag/mini.jsonl	-	ok	通用链路	10	1
+mt_bench	多轮对话	/v1/chat/completions	2	tb/golden/mt_bench/mini.jsonl	turns=2	chat	多轮链路	12	1
+arena_hard	多轮对话	/v1/chat/completions	2	tb/golden/arena_hard/mini.jsonl	-	chat	多轮链路	10	1
+longcode_32K	长上下文	/v1/completions	3	官方 LQA 32K 档	LOAD=official,SPLIT=32K	long	UP-001 长域	8	1
+longcode_128K	长上下文	/v1/completions	3	官方 LQA 128K 档	LOAD=official,SPLIT=128K	long	UP-001 长域	4	0
+longcode_equiv	长上下文	/v1/completions	3	载荷等价（仓内 .py）	LOAD=equiv,TARGET_TOKENS=700	long	UP-001 长域	8	1
+longbench_v2	长上下文	/v1/completions	3	tb/golden/longbench_v2/mini.jsonl	-	long	UP-001/UP-002 长域	4	0
+ruler	长上下文	/v1/completions	3	tb/golden/ruler/mini.jsonl	-	long	UP-001 slot-mapping 长域	4	0
+leval	长上下文	/v1/completions	3	tb/golden/leval/mini.jsonl	-	long	UP-001 长域	4	0
+long_swe	长上下文	/v1/completions	3	tb/golden/longcodebench_data/LongSWE_Bench	-	long	UP-001 长域	2	0
+stream_short	流式	/v1/chat/completions	4	tb/golden/gsm8k/mini.jsonl	-	stream	通用链路+流式	6	1
+stream_long	流式	/v1/completions	4	载荷等价（仓内 .py）	LOAD=equiv,TARGET_TOKENS=700	stream	长上下文+流式	4	1
+prefix_share	前缀复用	/v1/completions	5	载荷等价（仓内 .py）	PREFIX_CHARS=16000	prefix	UP-001 slot-mapping 长域+prefix	6	1

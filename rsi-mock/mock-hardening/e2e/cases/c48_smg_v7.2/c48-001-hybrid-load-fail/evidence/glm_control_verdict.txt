@@ -1,0 +1,45 @@
+{
+  "case": "glm_control",
+  "groups": 1,
+  "store_get_failed": true,
+  "load_attempted": true,
+  "block_ids_by_group_lens": [
+    [
+      4
+    ]
+  ],
+  "invalid_block_ids_after_start_load_kv": [
+    5,
+    6,
+    7
+  ],
+  "record_failed_blocks_failed": [
+    5,
+    6,
+    7
+  ],
+  "get_block_ids_with_load_errors_ret": [
+    5,
+    6,
+    7
+  ],
+  "skip_invalid_block_log": false,
+  "recompute_log": true,
+  "req1_status": 200,
+  "req1_usage": {
+    "prompt_tokens": 401,
+    "total_tokens": 402,
+    "completion_tokens": 1,
+    "prompt_tokens_details": null
+  },
+  "req2_status": 200,
+  "req2_usage": {
+    "prompt_tokens": 401,
+    "total_tokens": 402,
+    "completion_tokens": 1,
+    "prompt_tokens_details": null
+  },
+  "req2_elapsed_s": 0.294,
+  "verdict": "CONTROL_OK",
+  "reason": "single-group branch recorded invalid blocks and scheduler recomputed"
+}

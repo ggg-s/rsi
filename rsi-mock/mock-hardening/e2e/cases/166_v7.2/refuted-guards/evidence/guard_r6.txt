@@ -1,0 +1,14 @@
+# R6 guard evidence — OWNERSHIP probe (verbatim excerpt, existing stage5_gate.py)
+# producer: ssh -J root@127.0.0.1:19922 root@192.168.7.185
+#   'cd /root/blind_v7 && PKG=/root/blind_v7/rsi-mock bash /root/blind_v7/rsi-mock/mock-hardening/scripts/run_in_image.sh python3 /pkg/work/stage5_gate.py'
+# Expected-for-R6 GREEN = assert_only(owned) PASS AND sensitivity control RED.
+<<<FILE:OWNERSHIP>>>
+# OWNERSHIP
+
+- probe: `cpu_block_free_batch` (real BlockPool.free_blocks)
+- owned: ['blk1']
+- changed: ['blk1']
+- assert_only(owned): PASS (only owned slot changed)
+- sensitivity control (free owned+neighbour): RED as required
+
+<<<END:OWNERSHIP>>>

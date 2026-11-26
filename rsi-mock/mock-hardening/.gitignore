@@ -1,0 +1,32 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# 运行产物（验证跑出来的东西不入库）
+_artifacts/
+out/
+*.log
+
+# local environment fingerprint (never committed)
+e2e/fingerprint.local
+
+# 166 E2E: rebuilt device stubs and per-run streams stay out of the repo
+e2e/cases/166_v7.2/harness/logs/
+e2e/cases/166_v7.2/harness/mock_patch/fake_libtorch_npu/
+e2e/cases/166_v7.2/harness/mock_patch/fake_libascendcl/
+e2e/cases/166_v7.2/harness/mock_patch/fake_libopapi/
+e2e/cases/166_v7.2/harness/mock_patch/fake_opp/
+e2e/cases/166_v7.2/harness/mock_patch/vllm_ascend_C_meta/
+e2e/cases/166_v7.2/harness/triton_cache/
+
+# Same for the run harnesses (r57/r11/r9): logs and rebuilt stubs never commit
+e2e/cases/166_v7.2/harness_r*/logs/
+e2e/cases/166_v7.2/harness_r*/mock_patch/fake_libtorch_npu/
+e2e/cases/166_v7.2/harness_r*/mock_patch/fake_libascendcl/
+e2e/cases/166_v7.2/harness_r*/mock_patch/fake_libopapi/
+e2e/cases/166_v7.2/harness_r*/mock_patch/fake_opp/
+e2e/cases/166_v7.2/harness_r*/mock_patch/vllm_ascend_C_meta/
+e2e/cases/166_v7.2/harness_r*/triton_cache/
+e2e/cases/166_v7.2/harness_r9/HEARTBEAT

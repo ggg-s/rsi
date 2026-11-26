@@ -1,0 +1,20 @@
+# 层2 贴近客户 bench 清单（E2E 分层验证，阶段0，#456）
+#
+# 列：name | data_src | download | data_path | sample_size | client | endpoint | criteria | risk_targets | est_min | enabled
+# criteria 取值：ok（行为）| long（长上下文 prompt_tokens>=0.85×target）| chat（多轮）| goldender（正确率只记录不外判）
+# 下载通道统一：199/166 联网 → hf-mirror/GitHub → tb/golden/<bench>/；build_mini_benches.py 固定 seed 抽 mini.jsonl。
+# enabled=0 暂不跑（下载受限/未排期）；P2a 快速组先落地。
+name	data_src	download	data_path	sample_size	client	endpoint	criteria	risk_targets	est_min	enabled
+GSM8K	HF openai/gsm8k	199→hf-mirror	tb/golden/gsm8k/mini.jsonl	24	bench_client	/v1/completions	ok	通用链路		1
+HumanEval	HF openai/humaneval	199→hf-mirror	tb/golden/humaneval/mini.jsonl	8	bench_client	/v1/completions	ok	通用链路	short	1
+MMLU-Pro	HF TIGER-Lab/MMLU-Pro	199→hf-mirror	tb/golden/mmlu_pro/mini.jsonl	24	bench_client	/v1/completions	ok	通用链路		1
+ARC-C	HF allenai/arc-c	199→hf-mirror	tb/golden/arc_c/mini.jsonl	24	bench_client	/v1/completions	ok	通用链路		1
+HellaSwag	HF Rowan/hellaswag	199→hf-mirror	tb/golden/hellaswag/mini.jsonl	24	bench_client	/v1/completions	ok	通用链路		1
+MATH	HF hendrycks/competition_math	199→hf-mirror	tb/golden/math/mini.jsonl	24	bench_client	/v1/completions	ok	通用链路		0
+GPQA	HF Idavidrein/gpqa	199→hf-mirror	tb/golden/gpqa/mini.jsonl	24	bench_client	/v1/completions	ok	通用链路		0
+LongBench-v2	GitHub THUDM/LongBench	199→hf-mirror	tb/golden/longbench_v2/mini.jsonl	8	bench_client	/v1/completions	long	UP-001/UP-002 长域		0
+RULER	HF qihoo360/RULER-benchmark	199→hf-mirror	tb/golden/ruler/mini.jsonl	8	bench_client	/v1/completions	long	UP-001 slot-mapping 长域		0
+L-Eval	GitHub OpenLMLab/L-Eval	199→hf-mirror	tb/golden/leval/mini.jsonl	8	bench_client	/v1/completions	long	UP-001 长域		0
+MT-Bench	HF lmsys/mt-bench	199→hf-mirror	tb/golden/mt_bench/mini.jsonl	8	bench_client	/v1/chat/completions	chat	多轮链路		0
+Arena-Hard	GitHub lmsys/arena-hard-v0.1	199→hf-mirror	tb/golden/arena_hard/mini.jsonl	8	bench_client	/v1/chat/completions	chat	多轮链路		0
+LongSWE_Bench	已解压 longcodebench_data/LongSWE_Bench	本地复用	tb/golden/longcodebench_data/LongSWE_Bench	8	bench_client(_bench_run_longcode --swe)	/v1/completions	long	UP-001 长域复用		0

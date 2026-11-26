@@ -1,0 +1,258 @@
+INFO 11-19 11:02:53 [__init__.py:44] Available plugins for group vllm.platform_plugins:
+INFO 11-19 11:02:53 [__init__.py:46] - ascend -> vllm_ascend:register
+INFO 11-19 11:02:53 [__init__.py:49] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
+INFO 11-19 11:02:53 [__init__.py:237] Platform plugin ascend is activated
+INFO 11-19 11:02:53 [platform.py:61] Breakable cudagraph is force disabled on Ascend because DeepSeek V4 PIECEWISE cudagraph is not supported yet.
+[mock_bootstrap] 生成模块兜底：vllm_ascend._build_info
+[mock_bootstrap] WARN: mock_bootstrap.install() 必须在 import torch_npu 之前调用；当前 sys.modules 已含 torch_npu（真模块或旧 stub），请检查启动顺序
+[mock_bootstrap] C(host) 未加载，回落 C1：产物缺失（/pkg/mock-runtime/mock_packages/vllm_ascend_C_meta/libvllm_ascend_C.so / /pkg/mock-runtime/mock_packages/fake_libtorch_npu/libtorch_npu.so）—— 需先跑 vllm_ascend_C_meta/build.sh
+INFO 11-19 11:03:05 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 2048 CPU blocks (1.61 GB, mode=eager)
+INFO 11-19 11:03:05 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 2058 CPU blocks (1.61 GB)
+INFO 11-19 11:03:06 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 2048 CPU blocks (1.61 GB, mode=eager)
+INFO 11-19 11:03:06 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 2058 CPU blocks (1.61 GB)
+INFO 11-19 11:03:07 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 2048 CPU blocks (1.61 GB, mode=eager)
+INFO 11-19 11:03:07 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 2058 CPU blocks (1.61 GB)
+INFO 11-19 11:03:08 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 8192 CPU blocks (6.45 GB, mode=eager)
+INFO 11-19 11:03:08 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 8232 CPU blocks (6.45 GB)
+INFO 11-19 11:03:09 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 8192 CPU blocks (6.45 GB, mode=eager)
+INFO 11-19 11:03:09 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 8232 CPU blocks (6.45 GB)
+WARNING 11-19 11:03:09 [block_pool.py:667] Failed to reset prefix cache because some blocks (122) are not freed yet
+=====RESULT=====
+{
+ "case": "concurrent_two_requests",
+ "repro": {
+  "requests": 2,
+  "P": 256,
+  "total": 1024,
+  "decode_step": 4,
+  "interleave": "A,B per decode step on one scheduler/worker"
+ },
+ "D_store_1_stock": {
+  "ratio_aware": false,
+  "flush_scan": false,
+  "span_g0": 128,
+  "law_d1_per_req": 7,
+  "law_finish_per_req": 8,
+  "committed_g0_per_req": {
+   "A": 8,
+   "B": 8
+  },
+  "completed_g0_per_req_after_drain": {
+   "A": 2,
+   "B": 2
+  },
+  "completed_g0_per_req_after_flush": {
+   "A": 2,
+   "B": 2
+  },
+  "completed_g0_per_req_final": {
+   "A": 2,
+   "B": 2
+  },
+  "completed_event_ids": [
+   0,
+   1
+  ],
+  "unique_event_ids": 2,
+  "processed_events": 2,
+  "unattributed_completions": 0,
+  "event_counter": 2,
+  "store_hwm": 1,
+  "events_left_worker": 0,
+  "events_left_sched": 0,
+  "event_table_consistent": true
+ },
+ "D_store_1_control": {
+  "ratio_aware": true,
+  "flush_scan": false,
+  "span_g0": 128,
+  "law_d1_per_req": 7,
+  "law_finish_per_req": 8,
+  "committed_g0_per_req": {
+   "A": 7,
+   "B": 7
+  },
+  "completed_g0_per_req_after_drain": {
+   "A": 7,
+   "B": 7
+  },
+  "completed_g0_per_req_after_flush": {
+   "A": 7,
+   "B": 7
+  },
+  "completed_g0_per_req_final": {
+   "A": 7,
+   "B": 7
+  },
+  "completed_event_ids": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11
+  ],
+  "unique_event_ids": 12,
+  "processed_events": 12,
+  "unattributed_completions": 0,
+  "event_counter": 12,
+  "store_hwm": 11,
+  "events_left_worker": 0,
+  "events_left_sched": 0,
+  "event_table_consistent": true
+ },
+ "D_store_2_control_flush": {
+  "ratio_aware": true,
+  "flush_scan": true,
+  "span_g0": 128,
+  "law_d1_per_req": 7,
+  "law_finish_per_req": 8,
+  "committed_g0_per_req": {
+   "A": 7,
+   "B": 7
+  },
+  "completed_g0_per_req_after_drain": {
+   "A": 7,
+   "B": 7
+  },
+  "completed_g0_per_req_after_flush": {
+   "A": 8,
+   "B": 8
+  },
+  "completed_g0_per_req_final": {
+   "A": 8,
+   "B": 8
+  },
+  "completed_event_ids": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13
+  ],
+  "unique_event_ids": 14,
+  "processed_events": 14,
+  "unattributed_completions": 0,
+  "event_counter": 14,
+  "store_hwm": 13,
+  "events_left_worker": 0,
+  "events_left_sched": 0,
+  "event_table_consistent": true
+ },
+ "DEF_1_stock": {
+  "ratio_aware": false,
+  "requests": {
+   "A": {
+    "alloc": null,
+    "error": "IndexError: list index out of range",
+    "ext": null,
+    "pairs": null,
+    "event": null,
+    "completed": null
+   },
+   "B": {
+    "alloc": null,
+    "error": "IndexError: list index out of range",
+    "ext": null,
+    "pairs": null,
+    "event": null,
+    "completed": null
+   }
+  },
+  "events": [],
+  "stock_index_error": true,
+  "both_requests_ready": true,
+  "distinct_events": 0
+ },
+ "DEF_1_control": {
+  "ratio_aware": true,
+  "requests": {
+   "A": {
+    "alloc": "ready",
+    "error": null,
+    "ext": 4096,
+    "pairs": 122,
+    "event": 0,
+    "completed": true,
+    "gpu_pages": [
+     32,
+     1,
+     128,
+     128,
+     2048,
+     512
+    ],
+    "event_reqs": [
+     "A",
+     "B"
+    ]
+   },
+   "B": {
+    "alloc": "ready",
+    "error": null,
+    "ext": 4096,
+    "pairs": 122,
+    "event": 0,
+    "completed": true,
+    "gpu_pages": [
+     32,
+     1,
+     128,
+     128,
+     2048,
+     512
+    ],
+    "event_reqs": [
+     "A",
+     "B"
+    ]
+   }
+  },
+  "events": [
+   0
+  ],
+  "merged_event_covers_both": true,
+  "control_pairs": 122,
+  "control_drive_error": null,
+  "stock_index_error": false,
+  "both_requests_ready": true,
+  "distinct_events": 1
+ },
+ "checks": {
+  "DEF_1_holds_under_concurrency": true,
+  "D_store_1_holds_under_concurrency": true,
+  "D_store_2_present_under_concurrency": true,
+  "shared_event_table_consistent": true
+ },
+ "verdict": {
+  "DEF_1": "CONFIRMED",
+  "D_store_1": "CONFIRMED",
+  "D_store_2": "CONFIRMED",
+  "single_wild_pointer": "REFUTED"
+ },
+ "numbers": {
+  "law_d1_total": 14,
+  "stock_completed_total": 4,
+  "control_completed_total": 14,
+  "control_committed_total": 14,
+  "law_finish_total": 16,
+  "control_no_flush_missing": 2,
+  "control_flush_missing": 0
+ }
+}
+rtGetAiCoreCount failed, 0x32898

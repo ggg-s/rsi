@@ -1,0 +1,161 @@
+R11 — KV block-transfer content consistency, LOAD side (H2D)  —  EVIDENCE
+=========================================================================
+Host        166 (192.168.7.185), CPU-only mock runtime, no NPU device, TP=1
+Image       sangfor-vllm-ascend:DeepSeekV4-flash-0731-w8a8-910b3
+Runtime     vllm 0.25.1 + vllm-ascend 0.19.1rc2.dev1265+g50e0ce608, torch 2.10.0+cpu
+Model       /mnt/sfs_turbo/DeepSeek-V4-Flash-0731-w8a8 (ro), MOCK_FAST_WEIGHT_LOAD=1
+Entry       real `vllm serve` + real POST /v1/completions (--enforce-eager,
+            VLLM_USE_SIMPLE_KV_OFFLOAD=1, --kv-offloading-size 8, --block-size 32,
+            --kv-cache-memory-bytes 600000000)
+Inject      ONLY at the IO leaf vllm_ascend/simple_kv_offload/copy_backend.copy_blocks
+            (the single batched swap_blocks_batch); /vllm-workspace untouched
+
+MEASURED KV GEOMETRY  (kind=mgr_init, r11_probe128b)
+----------------------------------------------------
+GPU and CPU configs are IDENTICAL:
+  6 KV groups, block sizes [32, 32, 32, 32, 2, 8]
+  types            [AscendMLAAttentionSpec, AscendMLAAttentionSpec,
+                    AscendSlidingWindowMLASpec x4]
+  page size bytes  [4160, 32768, 32768, 32768, 32768, 32768]
+  fa_gidx=0, fa_block_size=32, hash_block_size=2, scheduler_block_size=32
+  GPU pool 738 blocks ("GPU KV cache size: 1,093 tokens")
+  CPU pool 10,573 blocks ("allocating 10573 CPU blocks")
+  GPU prefix cache hit rate 0.0 % ; External prefix cache hit rate 0.0 %
+
+ROUNDS (one variable at a time; every numbered request is a REAL HTTP request)
+-----------------------------------------------------------------------------
+I1 r11_marked      224-tok seed + flood + verbatim replay, MARK_ON_LOAD=1
+                   8 req all 200; 7 store copy_done (n_src=1 each); 0 LOAD
+                   every prefix_match: computed=0, cpu_hit=0 (max 0)
+I2 r11_diag        224 tok, decision chain instrumented (4 req all 200)
+                   store_scan @computed=224, per_group=(ids,hashed,stored):
+                       [[2,1,0],[1,0,0],[7,0,0],[7,0,0],[112,0,0],[28,0,0]]
+                   store_complete n_cpu=1 ; cpu_hash_map 0->1
+                   every find_longest_cache_hit hit_len=0, per_group=[0,0,...]
+I3 r11_stock128    128-tok seed + flood + verbatim replay (6 req all 200)
+                   replays: computed=0, cpu_hit=0, max_hit_len=127
+                   3 store copy_done (n_src=1) ; cpu_hash_map 1->2->3 ; 0 LOAD
+                   store_scan: only ONE block per request is ever hashed; the
+                   unhashed blocks are counted as stored anyway
+                   (num_stored_blocks jumps to [1,1,3,3,48,12]) -> never exported
+I4 r11_uniform     --disable-hybrid-kv-cache-manager (+128 tok)
+                   ENGINE INIT FAILS: AssertionError page_size_padded >=
+                   real_page_size (vllm/v1/core/kv_cache_interface.py:183, via
+                   _check_enough_kv_cache_memory <- max_memory_usage_bytes)
+                   -> no /health, driver never ran
+I5 r11_probe128b   128 tok stock + EXACT hash-key matching (6 req all 200)
+                   per request, in order:
+                     HIT(map=0)  -> PM(A) computed=0 cpu_hit=0
+                     STORED f4b04b51...        (A's single CPU block)
+                     HIT(map=1)  -> PM(flood0.0)  cpu_hit=0
+                     STORED ebdfbaa5...
+                     HIT(map=2, key_matches=[[63,0]], raw_matches=[63])
+                                 -> PM(replay1) computed=0 cpu_hit=0
+                     HIT(map=2)  -> PM(flood1.0)  cpu_hit=0
+                     STORED 394d90c5...
+                     HIT(map=3, key_matches=[[63,0]]) -> PM(replay2) cpu_hit=0
+                     HIT(map=3)  -> PM(control_fresh) cpu_hit=0
+                   i.e. on a verbatim replay the CPU coordinator DOES look up
+                   the exact key the store registered (lookup hash index 63 +
+                   group id 0) — yet hit_len = 0 and per_group_blocks =
+                   [0,0,0,0,0,0].
+
+WHY THE LOAD NEVER HAPPENS (measured, not inferred)
+---------------------------------------------------
+(a) The offload store exports ONE block per request, and that block is the
+    sequence TAIL (hash index 63 of 64 for a 128-token prompt; 2-token hash
+    granularity). Everything from position 0 is not in the CPU cache, so no
+    prefix of any length is fully cached: HybridKVCacheCoordinator
+    .find_longest_cache_hit takes the minimum over all six groups, the only
+    hit is a non-prefix tail block, so the hit length is 0
+    (per_group_blocks=[0,0,0,0,0,0]).
+(b) The blocks the eager store skips (no GPU hash yet) are counted as stored
+    (num_stored_blocks advances past them), so they can never be exported in a
+    later step either — there is no recovery.
+(c) The only configuration that could bypass the cross-group minimum,
+    --disable-hybrid-kv-cache-manager, does not boot on this image (see I4).
+
+Consequences: num_external_tokens = 0 for every request -> no load_cpu_blocks ->
+no H2D swap_blocks_batch. Independent of prompt length (224 / 128), flooding,
+pool sizes and marking (all varied). 0 H2D copy events in every round.
+
+R12 — TWO MORE STOCK-CLI LEVERS  (no source edits; same probe)
+--------------------------------------------------------------
+Round A  r11_win4096 : --hf-overrides '{"sliding_window": 4096}'
+         512-token seed + distinct 512 floods + 2 verbatim replays
+         5 req all 200; every prefix_match computed=0 cpu_hit=0 max_hit=511
+         the store now exports a PREFIX CHAIN: worker_bind_meta.n_store_gpu = 34
+         (copy_done n_src 34 / 2 / 34 / 34), CPU hash map 0 -> 104
+         per-group hashed @computed=512: g0 4/4, g1 1/0, g2 16/16,
+                                         g3 16/16, g4 256/0, g5 64/0
+         the verbatim replays look up the registered keys AND FIND them
+         (key_matches=[[15,2],[15,3],[31,2],[31,3],[47,2],[47,3],[63,0],
+         [63,2]], raw_matches=[15,31,47,63,79,95,111,127]) yet hit_len = 0,
+         per_group_blocks=[0,0,0,0,0,0] -> groups 1/4/5 exported nothing,
+         hybrid all-group minimum stays 0.  0 LOAD.
+Round B  r11_chunk64  : --max-num-batched-tokens 64 + chunked prefill, 512 tok
+         per-chunk store_scan: only g0 accumulates hashed blocks (0->1->2->4);
+         g4 max 1, g5 max 2; g1/g2/g3 ALWAYS 0 while their stored climbs.
+         The 120 s client cap was hit during decode (12 s/step chunked
+         prefill), so only the seed was scheduled: 1 store copy_done
+         (n_src=1), CPU hash map 1, 0 LOAD.
+Round B' r11_chunk64_250 : same knobs, 250 tok (4 chunks), 5 req all 200
+         (seed A -> flood0 -> replay1 -> flood1 -> replay2)
+         per-group (ids,hashed,stored) @computed:
+           64  = [1,1,0] [0,0,0] [2,0,0]  [2,0,0]  [32,0,0]   [8,0,0]
+           128 = [1,1,1] [1,0,1] [4,0,2]  [4,0,2]  [64,0,32]  [16,0,8]
+           192 = [2,1,2] [1,0,1] [6,0,4]  [6,0,4]  [96,0,64]  [24,0,16]
+           252 = [2,1,2] [1,0,1] [8,0,7]  [8,0,7]  [126,0,112][32,0,28]
+         -> only g0 ever gets a hashed block; g1/g2/g3 never do.
+         store: one block per DISTINCT prompt (copy_done n_src=1,
+         n_store_gpu=1; 3 stores for A/flood0/flood1 — the 2 verbatim replays
+         re-use the registered hash and store nothing); CPU hash map 1 -> 2 -> 3.
+         replays: n_hashes=125, max_hit_len=249, hit_len=0,
+         per_group_blocks=[0,0,0,0,0,0], cpu_hit=0; they DO find the one
+         registered key (key_matches=[[63,0]], raw_matches=[63]; hash index 63
+         of 125 = the 4th g0 block, not a prefix).  0 LOAD.
+
+=> Both levers change WHAT the store exports (A: 34 prefix blocks; B: timing
+   only) but neither makes KV groups 1/4/5 export anything, so the hybrid
+   all-group minimum remains 0 and no H2D copy is ever issued.  R11 load side
+   stays UNREACHABLE.
+
+LOAD CONTENT EVIDENCE
+---------------------
+None exists to certify: the load copy is never issued. The checker that would
+certify it is implemented and validated structurally:
+  * sha1 over EVERY byte of EVERY tensor of every transferred block
+    (43 unique GPU KV tensors; 808,256 B per block)
+  * leaf-side 0x5A marker in the CPU source block right before the DMA, then
+    marker_frac_dst on the GPU destination (the mock pool is all-zero, so this
+    is the only discriminative content signal)
+  * first_diff_block_idx / first_diff_offset on mismatch
+  * cpu_src_changed_during_copy, gpu_matches_pristine
+  * R11_FLIP_AFTER_LOAD sensitivity control (1 byte XORed after the copy must
+    be reported at first_diff_offset == 7)
+
+STORE SIDE (corroboration; full analysis is W2 r5_launch_mark)
+--------------------------------------------------------------
+3 store copy_done, 1 block each: sha_src_pre == sha_dst_post == 3a0aa862...
+(all-zero pool), dst_changed=false. No marker => no discrimination on the store
+direction either, which is why the load direction needs MARK_ON_LOAD.
+
+VERDICT
+-------
+UNREACHABLE (load side), level L4 — frozen after the two extra stock-CLI
+levers in R12 (window 4096 => store exports 34 blocks but groups 1/4/5 still
+empty; chunked prefill => timing only, still one block per request); both
+rounds issued 0 H2D copies.
+
+ARTEFACTS
+---------
+r11_marked.evidence.txt|json   r11_marked.probe.jsonl   r11_marked.driver.jsonl
+r11_diag.evidence.txt|json     r11_diag.probe.jsonl
+r11_stock128.evidence.txt|json r11_stock128.probe.jsonl r11_stock128.driver.jsonl
+r11_probe128b.evidence.txt|json r11_probe128b.probe.jsonl r11_probe128b.driver.jsonl
+r11_win4096.evidence.txt|json  r11_win4096.probe.jsonl  r11_win4096.driver.jsonl
+r11_chunk64.evidence.txt|json  r11_chunk64.probe.jsonl  r11_chunk64.driver.jsonl
+r11_chunk64_250.evidence.txt|json  r11_chunk64_250.probe.jsonl
+                               r11_chunk64_250.driver.jsonl
+r11_uniform.log (engine-init assertion)      r11_probe128.log (superseded run)
+r11_<round>.log  (verbatim `vllm serve` logs)

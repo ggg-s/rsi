@@ -1,0 +1,36 @@
+INFO 11-19 11:03:44 [__init__.py:44] Available plugins for group vllm.platform_plugins:
+INFO 11-19 11:03:44 [__init__.py:46] - ascend -> vllm_ascend:register
+INFO 11-19 11:03:44 [__init__.py:49] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
+INFO 11-19 11:03:44 [__init__.py:237] Platform plugin ascend is activated
+INFO 11-19 11:03:44 [platform.py:61] Breakable cudagraph is force disabled on Ascend because DeepSeek V4 PIECEWISE cudagraph is not supported yet.
+[mock_bootstrap] 生成模块兜底：vllm_ascend._build_info
+[mock_bootstrap] WARN: mock_bootstrap.install() 必须在 import torch_npu 之前调用；当前 sys.modules 已含 torch_npu（真模块或旧 stub），请检查启动顺序
+[mock_bootstrap] C(host) 未加载，回落 C1：产物缺失（/pkg/mock-runtime/mock_packages/vllm_ascend_C_meta/libvllm_ascend_C.so / /pkg/mock-runtime/mock_packages/fake_libtorch_npu/libtorch_npu.so）—— 需先跑 vllm_ascend_C_meta/build.sh
+INFO 11-19 11:03:56 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 256 CPU blocks (0.20 GB, mode=eager)
+INFO 11-19 11:03:56 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 257 CPU blocks (0.20 GB)
+INFO 11-19 11:03:56 [manager.py:114] SimpleCPUOffloadScheduler: Allocating 256 CPU blocks (0.20 GB, mode=eager)
+INFO 11-19 11:03:56 [worker.py:117] SimpleCPUOffloadNPUWorker: 44 unique NPU KV tensors, allocating 257 CPU blocks (0.20 GB)
+=====RESULT=====
+{
+ "case": "handle_after_flush",
+ "stock": {
+  "hwm_before_flush": -1,
+  "events_registered_at_flush": 0,
+  "hwm_after_flush": -1,
+  "hwm_after_pump": 0,
+  "event_idx": 0,
+  "late_registration_after_flush": true,
+  "completed_after_free": true,
+  "violated": true
+ },
+ "control": {
+  "events_registered_at_flush": 1,
+  "hwm_after_flush": 0,
+  "control_sees_handle": true,
+  "violated": null
+ },
+ "verdict": {
+  "M45_complete_after_free_resurrection": "CONFIRMED"
+ },
+ "control_ok": true
+}

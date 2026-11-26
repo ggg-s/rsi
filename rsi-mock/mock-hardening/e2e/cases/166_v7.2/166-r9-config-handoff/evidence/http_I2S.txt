@@ -1,0 +1,4 @@
+  http codes: [200, 200, 200]
+    A1 200 secs= 24.71 usage= {'prompt_tokens': 16, 'total_tokens': 18, 'completion_tokens': 2, 'prompt_tokens_details': None}
+    A2_prefix_repeat 200 secs= 24.9 usage= {'prompt_tokens': 16, 'total_tokens': 18, 'completion_tokens': 2, 'prompt_tokens_details': None}
+    B1 200 secs= 24.62 usage= {'prompt_tokens': 19, 'total_tokens': 21, 'completion_tokens': 2, 'prompt_tokens_details': None}

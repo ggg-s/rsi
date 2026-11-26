@@ -1,0 +1,46 @@
+kinds: {'probe_installed': 3, 'worker_init': 2, 'bind_pool': 1, 'prefix_match': 24, 'build_meta': 12, 'flush_enter': 12, 'flush_exit': 12, 'bind_meta': 12, 'alloc_fail': 11, 'launch_copy': 9, 'pool_free_blocks': 89, 'pool_free_done': 89, 'unpin_on_launch': 9, 'wait_preempt_flush': 9, 'force_flush': 1, 'wait_preempt_flush_done': 9, 'copy_done': 9, 'dma_delay_exit': 9, 'control_drain': 1, 'sync_enter': 1, 'sync_exit': 1, 'process_store_event': 7}
+
+preemptions: 0
+
+flush_enter: 12  (need_flush=true: 1)
+  PREEMPT-FLUSH seq=7 t=216.28 registered_store=0 hwm_pre=-1 pending=[0, 1, 2, 3, 4] inflight=8
+  first/last routine flushes:
+   seq=1 t=173.81 registered_store=0 pending=[] inflight=0 need_flush=False
+   seq=2 t=186.32 registered_store=0 pending=[] inflight=0 need_flush=False
+   seq=11 t=262.88 registered_store=1 pending=[7] inflight=0 need_flush=False
+   seq=12 t=273.37 registered_store=0 pending=[] inflight=0 need_flush=False
+
+launch_copy: 9
+  launch {'t': 187.0, 'idx': 0, 'is_store': True, 'n_src': 1, 'n_dst': 1, 'src_head': [1], 'dst_head': [1], 'events_list_len': 0}
+  launch {'t': 190.9603, 'idx': 1, 'is_store': True, 'n_src': 3, 'n_dst': 3, 'src_head': [158, 314, 470], 'dst_head': [2, 3, 4], 'events_list_len': 0}
+  launch {'t': 195.9471, 'idx': 2, 'is_store': True, 'n_src': 1, 'n_dst': 1, 'src_head': [136], 'dst_head': [5], 'events_list_len': 0}
+
+copy_done: 9
+  copy_done {'t': 218.2832, 'idx': 0, 'is_store': True, 'n_src': 1, 'n_dst': None, 'src_changed_during_dma': False, 'cpu_matches_launch': True, 'reused_src': [], 'reused_dst_marker_frac': {}, 'hold_s': None, 'wait_s': None}
+  copy_done {'t': 220.2933, 'idx': 1, 'is_store': True, 'n_src': 3, 'n_dst': None, 'src_changed_during_dma': False, 'cpu_matches_launch': True, 'reused_src': [], 'reused_dst_marker_frac': {}, 'hold_s': None, 'wait_s': None}
+  copy_done {'t': 222.2987, 'idx': 2, 'is_store': True, 'n_src': 1, 'n_dst': None, 'src_changed_during_dma': False, 'cpu_matches_launch': True, 'reused_src': [], 'reused_dst_marker_frac': {}, 'hold_s': None, 'wait_s': None}
+  copy_done {'t': 224.308, 'idx': 3, 'is_store': True, 'n_src': 2, 'n_dst': None, 'src_changed_during_dma': False, 'cpu_matches_launch': True, 'reused_src': [], 'reused_dst_marker_frac': {}, 'hold_s': None, 'wait_s': None}
+
+gpu_block_realloc_inflight: 0
+
+process_store_event: 7
+  store_evt {'t': 243.8935, 'event': 0, 'registered': True, 'abandoned': False, 'launched': True, 'copy_done': True, 'since_last_preempt_s': 27.6147}
+  store_evt {'t': 243.894, 'event': 1, 'registered': True, 'abandoned': False, 'launched': True, 'copy_done': True, 'since_last_preempt_s': 27.6152}
+  store_evt {'t': 243.8943, 'event': 2, 'registered': True, 'abandoned': False, 'launched': True, 'copy_done': True, 'since_last_preempt_s': 27.6155}
+  store_evt {'t': 243.8945, 'event': 3, 'registered': True, 'abandoned': False, 'launched': True, 'copy_done': True, 'since_last_preempt_s': 27.6157}
+  store_evt {'t': 243.8948, 'event': 4, 'registered': True, 'abandoned': False, 'launched': True, 'copy_done': True, 'since_last_preempt_s': 27.616}
+  store_evt {'t': 253.5063, 'event': 5, 'registered': True, 'abandoned': False, 'launched': True, 'copy_done': True, 'since_last_preempt_s': 37.2274}
+
+alloc_fail: 11
+  alloc_fail {'t': 186.3234, 'req': 'cmpl-9dc0d98b0e94133b-0-bd945c7c', 'num_new_tokens': 222, 'pool_free': 112, 'pool_n': 738}
+  alloc_fail {'t': 190.6632, 'req': 'cmpl-a69aaac28cc7e2be-0-9cdb4163', 'num_new_tokens': 222, 'pool_free': 71, 'pool_n': 738}
+  alloc_fail {'t': 195.4677, 'req': 'cmpl-80fc6e3454c10987-0-af62b4f8', 'num_new_tokens': 222, 'pool_free': 110, 'pool_n': 738}
+  alloc_fail {'t': 201.873, 'req': 'cmpl-92a36ccf6865dc82-0-a162b055', 'num_new_tokens': 222, 'pool_free': 64, 'pool_n': 738}
+  alloc_fail {'t': 208.6322, 'req': 'cmpl-aee6c915c3e45846-0-af54039a', 'num_new_tokens': 222, 'pool_free': 141, 'pool_n': 738}
+
+build_meta: 12  with store: 8
+  build {'t': 173.8094, 'store_event': -1, 'n_store_gpu': 0, 'need_flush': False, 'preempted': [], 'pool_free': 581, 'n_reqs_sched': 1}
+  build {'t': 186.3237, 'store_event': 0, 'n_store_gpu': 1, 'need_flush': False, 'preempted': [], 'pool_free': 112, 'n_reqs_sched': 4}
+  build {'t': 190.6636, 'store_event': 1, 'n_store_gpu': 3, 'need_flush': False, 'preempted': [], 'pool_free': 71, 'n_reqs_sched': 5}
+
+driver records: 1

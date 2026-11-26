@@ -1,0 +1,31 @@
+# Coverage config for v0.23 E2E runtime coverage collection.
+# Used via COVERAGE_PROCESS_START (already wired through
+# site-packages/a1_coverage.pth -> coverage.process_startup()).
+#
+# Source = the archived real source trees that PYTHONPATH exposes.
+#   start_common.sh sets PYTHONPATH = mock_packages:vllm_src:vllm_ascend_src
+#   => `vllm` package resolves to /mock_910b/vllm_src/vllm
+#      `vllm_ascend` package resolves to /mock_910b/vllm_ascend_src/vllm_ascend
+#
+# 2026-10-21 [id:49azkr] 执行轨迹(分支)分析: branch 由 False -> True。
+#  目的: 除行覆盖外记录分支/条件未达（if/else/异常弧），供"代码逻辑条件没跑到"分析
+#  （GLM+C48-SMG 1:1 参数不变，靠变换压测方法/数据逼未达分支）。
+[run]
+parallel = True
+branch = True
+source =
+    /mock_910b/vllm_src/vllm
+    /mock_910b/vllm_ascend_src/vllm_ascend
+# keep data collection lightweight: no relative paths needed
+relative_files = False
+# do not measure sitecustomize/mock auto-load noise
+omit =
+    */site-packages/*
+    /mock_910b/mock_packages/*
+
+[report]
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    raise NotImplementedError
+    if __name__ == .__main__.:

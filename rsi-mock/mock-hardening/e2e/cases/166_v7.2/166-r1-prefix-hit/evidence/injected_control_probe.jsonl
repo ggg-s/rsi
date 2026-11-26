@@ -1,0 +1,9 @@
+{"ts": 1795084544.2143, "pid": 1, "evt": "consumer_ratioaware_installed", "replacements": 2}
+{"ts": 1795084566.6559, "pid": 124, "evt": "consumer_ratioaware_installed", "replacements": 2}
+{"ts": 1795084566.9788, "pid": 125, "evt": "consumer_ratioaware_installed", "replacements": 2}
+{"ts": 1795084726.2771, "pid": 125, "evt": "gnmt", "req": "cmpl-8686550e418d3225-0-babf9dd6", "num_tokens": 4096, "n_computed": 0, "hit": 0, "async_save": false}
+{"ts": 1795084726.2808, "pid": 125, "evt": "usa", "req": "cmpl-8686550e418d3225-0-babf9dd6", "num_ext": 0, "groups": [32, 1, 128, 128, 2048, 512]}
+{"ts": 1795084779.3909, "pid": 125, "evt": "gnmt", "req": "cmpl-8a3a9004b75b9eac-0-a599a62a", "num_tokens": 9216, "n_computed": 4096, "hit": 0, "async_save": false}
+{"ts": 1795084779.3922, "pid": 125, "evt": "force_hit", "req": "cmpl-8a3a9004b75b9eac-0-a599a62a", "n_computed": 4096, "hit": 4096, "per_group": [32, 1, 128, 128, 2048, 305], "n_groups": 6}
+{"ts": 1795084779.3945, "pid": 125, "evt": "usa", "req": "cmpl-8a3a9004b75b9eac-0-a599a62a", "num_ext": 4096, "groups": [64, 2, 256, 256, 4096, 1024]}
+{"ts": 1795084779.8944, "pid": 125, "evt": "usa", "req": "cmpl-8a3a9004b75b9eac-0-a599a62a", "num_ext": 0, "groups": [72, 3, 288, 288, 4608, 1152]}

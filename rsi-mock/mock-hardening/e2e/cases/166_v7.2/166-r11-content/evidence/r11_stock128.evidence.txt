@@ -1,0 +1,50 @@
+==============================================================================
+R11 EVIDENCE  tag=r11_stock128  mode=stock
+==============================================================================
+probe wrapped   : ['worker.__init__', 'worker.bind_connector_metadata', 'DmaCopyBackend.launch_copy', 'copy_backend.copy_blocks(leaf)', 'scheduler.build_connector_meta', 'scheduler.get_num_new_matched_tokens', 'scheduler.__init__', 'scheduler._prepare_eager_store_specs', 'scheduler._process_store_completion', 'coordinator.find_longest_cache_hit:HybridKVCacheCoordinator,KVCacheCoordinator']
+worker          : {'kind': 'worker_init', 'n_gpu_tensors': 0, 'num_cpu_blocks': 0, 'cpu_gb': 8.0, 't': 1795091883.707, 'pid': 148}
+bind_meta       : {}
+serve           : {'gpu_kv_tokens': 1093, 'cpu_blocks': 10627, 'unique_gpu_kv_tensors': None, 'init_failed': False, 'tracebacks': 1, 'r11_probe_install_fail': False}
+counts          : {'launch_store': 0, 'launch_load': 0, 'copy_done_store': 3, 'copy_done_load': 0, 'prefix_match': 6, 'build_meta_with_load': 0, 'worker_bind_with_load': 0, 'worker_inits': 2, 'probe_process_pids': [1, 147, 148]}
+
+-- prefix_match / CPU offload decision (scheduler side) --
+req                           ntok gpu_computed  cpu_hit  max_hit
+cmpl-9ba9e54a60886106-0-807b   128            0        0      127
+cmpl-b51c8764dc38ca92-0-996c   128            0        0      127
+cmpl-82b013def7329014-0-80a6   128            0        0      127
+cmpl-a3fa3defcbdfab4b-0-9b57   128            0        0      127
+cmpl-a3a043842d58692b-0-8d69   128            0        0      127
+cmpl-bfe587908c2e7cce-0-a400   128            0        0      127
+
+-- scheduler geometry: {'kind': 'mgr_init', 'num_groups': 6, 'group_block_sizes': [32, 32, 32, 32, 2, 8], 'group_types': ['AscendMLAAttentionSpec', 'AscendMLAAttentionSpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec', 'AscendSlidingWindowMLASpec'], 'hash_block_size': 2, 'scheduler_block_size': 32, 'fa_gidx': 0, 'fa_block_size': 32, 'num_cpu_blocks': 10573, 'cp_world_size': 1, 'enable_prefix_caching': None, 't': 1795091885.564, 'pid': 148}
+-- find_longest_cache_hit lookups: 6 (pool_blocks -> (n_hashes,max_hit,hit_len))
+   ('HybridKVCacheCoordinator', 0): 6 lookups, 0 with hit_len>0  last={'n_hashes': 64, 'max_hit_len': 127, 'hit_len': 0, 'per_group_blocks': [0, 0, 0, 0, 0, 0], 'hash_map_size': 3, 'lookup_ids': ['0f4a45c548d4e0e0', '1b8e96fa39d3f79b', 'b353daba8366f2cc', '8779700a82833ba1']}
+-- store completions (CPU hash registration): 3
+   n_cpu=1 cpu_ids=[1] hash_ids=['30414e5c6e31d43c'] map_before=0
+   n_cpu=1 cpu_ids=[2] hash_ids=['3276b9d198ccbc52'] map_before=1
+   n_cpu=1 cpu_ids=[3] hash_ids=['952bd09160f81602'] map_before=2
+   last cpu_hash_map_after=3
+-- last store_scan: {}
+   gsz=[32, 32, 32, 32, 2, 8] num_groups=6
+
+-- LOAD (H2D) copy events: content consistency --
+  (none)
+
+-- STORE (D2H) copy events (corroboration; full analysis is W2/R5) --
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+  idx=-1 n_src=1 n_dst=1 sha_src_pre=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 sha_dst_post=3a0aa86249350e14325ab65b4a7ab8f0ca19afa1 content_match=True dst_changed=False
+
+-- driver requests --
+  A              idx=0     len=128 mt=3 code=200 elapsed=39.081s finish=length usage={'prompt_tokens': 128, 'total_tokens': 131, 'completion_tokens': 3, 'prompt_tokens_details': None}
+  flood0.0       idx=1     len=128 mt=2 code=200 elapsed=25.701s finish=length usage={'prompt_tokens': 128, 'total_tokens': 130, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  replay1        idx=0     len=128 mt=2 code=200 elapsed=25.716s finish=length usage={'prompt_tokens': 128, 'total_tokens': 130, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  flood1.0       idx=2     len=128 mt=2 code=200 elapsed=25.827s finish=length usage={'prompt_tokens': 128, 'total_tokens': 130, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  replay2        idx=0     len=128 mt=2 code=200 elapsed=25.487s finish=length usage={'prompt_tokens': 128, 'total_tokens': 130, 'completion_tokens': 2, 'prompt_tokens_details': None}
+  control_fresh  idx=1234  len=128 mt=1 code=200 elapsed=12.793s finish=length usage={'prompt_tokens': 128, 'total_tokens': 129, 'completion_tokens': 1, 'prompt_tokens_details': None}
+driver_done: triggered=False attempts=2 loads=0
+
+------------------------------------------------------------------------------
+VERDICT: UNREACHABLE
+WHY    : no H2D copy_done (load) event was issued by the engine
+------------------------------------------------------------------------------
