@@ -255,6 +255,30 @@ class AutoReproTests(unittest.TestCase):
         p_kv_local = auto_repro.select_verification_level(kv_issue, triage_issue(kv_issue), "local")
         self.assertEqual((p_kv_local["level"], p_kv_local["execution_mode"]), ("L1", "local_unit"))
 
+    def test_remote_mock_parsing_and_executor_resolution(self) -> None:
+        from mock_bridge import triage_issue
+
+        self.assertEqual(auto_repro.parse_remote_mock("server182:gq-vllm-backup"), ("server182", "gq-vllm-backup"))
+        self.assertEqual(auto_repro.parse_remote_mock("server182"), ("server182", None))
+        with self.assertRaises(ValueError):
+            auto_repro.parse_remote_mock("server182:")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "any_repo"
+            repo.mkdir()
+            self.assertEqual(
+                auto_repro.resolve_executor("auto", repo, remote_mock="server182:gq-vllm-backup"),
+                "remote_rsimock",
+            )
+
+        kv_issue = {"phase": "kv_transfer", "question": "kv offload block sync race"}
+        plan = auto_repro.select_verification_level(kv_issue, triage_issue(kv_issue), "remote_rsimock")
+        self.assertEqual((plan["level"], plan["execution_mode"]), ("L2", "rsimock_module"))
+
+        banner_output = "Authorized users only.\n{\"closed_loop_passed\": true, \"before_fix\": {\"status\": \"CONFIRMED\"}}\n"
+        parsed = auto_repro._extract_json_object(banner_output)
+        self.assertTrue(parsed["closed_loop_passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

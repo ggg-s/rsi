@@ -29,6 +29,7 @@ import csv
 import datetime as dt
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,19 +44,38 @@ from pr_mock_e2e import run_closed_loop as run_rsimock_closed_loop
 HERE = Path(__file__).resolve().parent
 
 
+def parse_remote_mock(spec: str) -> tuple[str, str | None]:
+    """Parse 'ssh_host[:docker_container]' into (ssh_host, container_or_none)."""
+    cleaned = str(spec or "").strip()
+    if not cleaned:
+        raise ValueError("remote_mock spec must not be empty")
+    if ":" in cleaned:
+        host, container = cleaned.split(":", 1)
+        host, container = host.strip(), container.strip()
+        if not host or not container:
+            raise ValueError(f"Invalid remote_mock spec '{spec}'; expected 'ssh_host:container'")
+        return host, container
+    return cleaned, None
+
+
 def resolve_executor(
     executor: str,
     target_repo: Path,
     *,
+    remote_mock: str | None = None,
     mock_runtime_pkgs: Path | None = None,
     mock_hardening_root: Path | None = None,
     vllm_src: Path | None = None,
 ) -> str:
-    """Resolve 'auto' to 'rsimock' when full rsi-mock + vllm runtime and a vllm_ascend repo are present, else 'local'."""
-    if executor in ("local", "rsimock"):
+    """Resolve 'auto' to 'remote_rsimock' (when --remote-mock is set), 'rsimock' (when local rsi-mock is present), or 'local'."""
+    if executor in ("local", "rsimock", "remote_rsimock"):
         return executor
     if executor != "auto":
         raise ValueError(f"Unsupported executor: {executor}")
+
+    if remote_mock:
+        parse_remote_mock(remote_mock)
+        return "remote_rsimock"
 
     pkgs = mock_runtime_pkgs or (
         Path("/workspace/rsi-mock/mock-runtime/mock_packages")
@@ -115,7 +135,7 @@ def select_verification_level(
     ).lower()
     needs_http_l3 = phase == "ingress" or any(cue in blob for cue in _L3_HTTP_CUES)
 
-    if resolved_executor == "rsimock":
+    if resolved_executor in ("rsimock", "remote_rsimock"):
         if needs_http_l3:
             if http_serve_available:
                 return {
@@ -357,6 +377,129 @@ def _execute_local_closed_loop(
     }
 
 
+def _extract_json_object(raw: str) -> dict:
+    """Extract the trailing JSON object from stdout that may include SSH login banners."""
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ValueError(f"No JSON object found in remote output: {raw[-600:]}")
+    return json.loads(raw[start : end + 1])
+
+
+def _sync_repo_to_remote(
+    *,
+    ssh_host: str,
+    target_repo: Path,
+    remote_host_repo_dir: str,
+    timeout: int = 300,
+) -> None:
+    """Incrementally sync target_repo to the remote host workspace (excluding .git and caches)."""
+    subprocess.run(
+        ["ssh", ssh_host, f"mkdir -p {shlex.quote(remote_host_repo_dir)}"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    proc = subprocess.run(
+        [
+            "rsync", "-az", "--delete",
+            "--exclude=.git", "--exclude=__pycache__", "--exclude=*.pyc", "--exclude=.venv",
+            f"{str(target_repo).rstrip('/')}/",
+            f"{ssh_host}:{remote_host_repo_dir.rstrip('/')}/",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to rsync target_repo to {ssh_host}: {proc.stderr[-800:]}")
+
+
+def _execute_remote_rsimock(
+    *,
+    remote_mock: str,
+    target_label: str,
+    case_id: str,
+    case_script: Path,
+    fix_patch: Path | None,
+    local_gate_out: Path,
+    remote_workspace_host: str = "/root/gq_workspace",
+    remote_workspace_container: str = "/workspace",
+    timeout: int = 360,
+) -> dict:
+    """Execute pr_mock_e2e.py inside a remote SSH host/Docker rsi-mock container and pull gate.json back."""
+    ssh_host, container = parse_remote_mock(remote_mock)
+    rel_base = f"remote_repro/{target_label}"
+    host_case_dir = f"{remote_workspace_host.rstrip('/')}/{rel_base}/cases/{case_id}"
+    exec_root = remote_workspace_container.rstrip("/") if container else remote_workspace_host.rstrip("/")
+    exec_repo_dir = f"{exec_root}/{rel_base}/repo"
+    exec_case_dir = f"{exec_root}/{rel_base}/cases/{case_id}"
+    exec_script = f"{exec_case_dir}/case_script.py"
+    exec_patch = f"{exec_case_dir}/fix.patch"
+    exec_gate = f"{exec_case_dir}/gate.json"
+    host_gate = f"{host_case_dir}/gate.json"
+
+    subprocess.run(
+        ["ssh", ssh_host, f"mkdir -p {shlex.quote(host_case_dir)}"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    files_to_send = [str(case_script)]
+    has_patch = fix_patch is not None and fix_patch.is_file() and bool(fix_patch.read_text(encoding="utf-8").strip())
+    if has_patch:
+        files_to_send.append(str(fix_patch))
+    scp_put = subprocess.run(
+        ["scp", "-q", *files_to_send, f"{ssh_host}:{host_case_dir}/"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if scp_put.returncode != 0:
+        raise RuntimeError(f"Failed to scp probe artifacts to {ssh_host}: {scp_put.stderr[-600:]}")
+
+    if not has_patch:
+        raise RuntimeError("remote_rsimock executor requires a non-empty fix_patch for before/after closed loop")
+
+    inner_cmd = (
+        f"python3 {shlex.quote(exec_root + '/rsi/rsi-analysis/pr_mock_e2e.py')} "
+        f"--pr-id {shlex.quote(case_id)} "
+        f"--pr-repo {shlex.quote(exec_repo_dir)} "
+        f"--case-script {shlex.quote(exec_script)} "
+        f"--fix-patch {shlex.quote(exec_patch)} "
+        f"--gate-out {shlex.quote(exec_gate)}"
+    )
+    remote_cmd = f"docker exec {shlex.quote(container)} bash -lc {shlex.quote(inner_cmd)}" if container else inner_cmd
+    proc = subprocess.run(
+        ["ssh", ssh_host, remote_cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0 and "{" not in proc.stdout:
+        raise RuntimeError(
+            f"Remote rsimock execution failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout[-1200:]}\nSTDERR:\n{proc.stderr[-1200:]}"
+        )
+    summary = _extract_json_object(proc.stdout)
+
+    # Pull back v8.5 gate.json so local self_iterate.evaluate_gate can audit it directly
+    local_gate_out.parent.mkdir(parents=True, exist_ok=True)
+    scp_get = subprocess.run(
+        ["scp", "-q", f"{ssh_host}:{host_gate}", str(local_gate_out)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if scp_get.returncode == 0 and local_gate_out.is_file():
+        summary["gate_path"] = str(local_gate_out)
+    else:
+        summary["gate_path"] = None
+    return summary
+
+
 def _classify_verdict(exec_res: dict) -> tuple[str, str]:
     """Map raw before/after execution results into objective manifest verdicts."""
     before = exec_res.get("before_fix") or {}
@@ -384,6 +527,9 @@ def verify_report(
     out_dir: Path,
     target_name: str | None = None,
     executor: str = "auto",
+    remote_mock: str | None = None,
+    remote_workspace_host: str = "/root/gq_workspace",
+    remote_workspace_container: str = "/workspace",
     synthesizer: Callable[[dict, list[dict], str | None], dict] | None = None,
     provider: str = "antigravity",
     model_name: str | None = None,
@@ -396,6 +542,7 @@ def verify_report(
     resolved_executor = resolve_executor(
         executor,
         target_repo,
+        remote_mock=remote_mock,
         mock_runtime_pkgs=mock_runtime_pkgs,
         mock_hardening_root=mock_hardening_root,
         vllm_src=vllm_src,
@@ -406,6 +553,7 @@ def verify_report(
     out_dir.mkdir(parents=True, exist_ok=True)
     cases_dir = out_dir / "cases"
     cases_dir.mkdir(parents=True, exist_ok=True)
+    remote_repo_synced = False
 
     synth_fn = synthesizer
     manifest_rows: list[dict] = []
@@ -468,7 +616,28 @@ def verify_report(
                     if artifact.get("entry"):
                         entry_point = str(artifact["entry"])
 
-                    if resolved_executor == "rsimock":
+                    if resolved_executor == "remote_rsimock":
+                        if not remote_mock:
+                            raise RuntimeError("remote_rsimock executor requires --remote-mock")
+                        if not remote_repo_synced:
+                            ssh_host, _ = parse_remote_mock(remote_mock)
+                            _sync_repo_to_remote(
+                                ssh_host=ssh_host,
+                                target_repo=target_repo,
+                                remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
+                            )
+                            remote_repo_synced = True
+                        exec_res = _execute_remote_rsimock(
+                            remote_mock=remote_mock,
+                            target_label=target_label,
+                            case_id=case_id,
+                            case_script=script_path,
+                            fix_patch=patch_path if has_patch else None,
+                            local_gate_out=case_dir / "gate.json",
+                            remote_workspace_host=remote_workspace_host,
+                            remote_workspace_container=remote_workspace_container,
+                        )
+                    elif resolved_executor == "rsimock":
                         if not has_patch:
                             raise RuntimeError("rsimock executor requires a non-empty fix_patch")
                         gate_out = case_dir / "gate.json"
@@ -598,7 +767,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-repo", type=Path, required=True, help="Target local repository")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for probes, manifest.tsv, and verified report")
     parser.add_argument("--target", help="Target label in manifest.tsv (defaults to target-repo basename)")
-    parser.add_argument("--executor", choices=("auto", "local", "rsimock"), default="auto")
+    parser.add_argument("--executor", choices=("auto", "local", "rsimock", "remote_rsimock"), default="auto")
+    parser.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock execution (e.g. server182:gq-vllm-backup)")
+    parser.add_argument("--remote-workspace-host", default="/root/gq_workspace", help="Remote host workspace mount path")
+    parser.add_argument("--remote-workspace-container", default="/workspace", help="Remote container workspace path")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Synthesizer model name")
     parser.add_argument("--max-attempts", type=int, default=2, help="Max probe synthesis/repair attempts per issue")
@@ -613,6 +785,9 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         target_name=args.target,
         executor=args.executor,
+        remote_mock=args.remote_mock,
+        remote_workspace_host=args.remote_workspace_host,
+        remote_workspace_container=args.remote_workspace_container,
         provider=args.provider,
         model_name=args.model,
         max_attempts=args.max_attempts,

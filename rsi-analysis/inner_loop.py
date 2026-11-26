@@ -102,6 +102,9 @@ def run_inner_loop(
     log_path: Path = HERE / "iteration_log.jsonl",
     max_iterations: int = 3,
     executor: str = "auto",
+    remote_mock: str | None = None,
+    remote_workspace_host: str = "/root/gq_workspace",
+    remote_workspace_container: str = "/workspace",
     provider: str = "antigravity",
     model_name: str | None = None,
     base_ref: str | None = None,
@@ -162,6 +165,9 @@ def run_inner_loop(
             out_dir=round_dir / "repro",
             target_name=target_label,
             executor=executor,
+            remote_mock=remote_mock,
+            remote_workspace_host=remote_workspace_host,
+            remote_workspace_container=remote_workspace_container,
             synthesizer=repro_synthesizer,
             provider=provider,
             model_name=model_name,
@@ -234,6 +240,11 @@ def run_inner_loop(
         round_record["candidate_score"] = candidate_score
 
         # Stage 5: Strict promotion / rollback gate
+        effective_hardening_root = mock_hardening_root or (
+            HERE.parent / "rsi-mock/mock-hardening"
+            if (HERE.parent / "rsi-mock/mock-hardening").is_dir()
+            else None
+        )
         gate_res = evaluate_gate(
             methods_base,
             methods_store,
@@ -241,7 +252,7 @@ def run_inner_loop(
             baseline_score=baseline_score,
             candidate_score=candidate_score,
             mock_gate_path=mock_gate_path,
-            mock_hardening_root=mock_hardening_root,
+            mock_hardening_root=effective_hardening_root,
             run_tests=run_tests,
             promote=True,
             log_path=log_path,
@@ -283,7 +294,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
     parser.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
     parser.add_argument("--max-iterations", type=int, default=3)
-    parser.add_argument("--executor", choices=("auto", "local", "rsimock"), default="auto")
+    parser.add_argument("--executor", choices=("auto", "local", "rsimock", "remote_rsimock"), default="auto")
+    parser.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock execution (e.g. server182:gq-vllm-backup)")
+    parser.add_argument("--remote-workspace-host", default="/root/gq_workspace")
+    parser.add_argument("--remote-workspace-container", default="/workspace")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Model name for analysis, probe synthesis, and reflection")
     parser.add_argument("--base", dest="base_ref", help="Optional git base ref for PR/branch diff analysis")
@@ -309,6 +323,9 @@ def main(argv: list[str] | None = None) -> int:
         log_path=args.log,
         max_iterations=args.max_iterations,
         executor=args.executor,
+        remote_mock=args.remote_mock,
+        remote_workspace_host=args.remote_workspace_host,
+        remote_workspace_container=args.remote_workspace_container,
         provider=args.provider,
         model_name=args.model,
         base_ref=args.base_ref,
