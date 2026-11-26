@@ -92,7 +92,7 @@ def run_inner_loop(
     methods_store: Path = HERE / "learned_methods.json",
     log_path: Path = HERE / "iteration_log.jsonl",
     max_iterations: int = 3,
-    executor: str = "local",
+    executor: str = "auto",
     provider: str = "antigravity",
     model_name: str | None = None,
     base_ref: str | None = None,
@@ -268,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
     parser.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
     parser.add_argument("--max-iterations", type=int, default=3)
-    parser.add_argument("--executor", choices=("local", "rsimock"), default="local")
+    parser.add_argument("--executor", choices=("auto", "local", "rsimock"), default="auto")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Model name for analysis, probe synthesis, and reflection")
     parser.add_argument("--base", dest="base_ref", help="Optional git base ref for PR/branch diff analysis")

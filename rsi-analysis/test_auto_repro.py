@@ -189,6 +189,46 @@ class AutoReproTests(unittest.TestCase):
             self.assertTrue(graded["extra_real_bug"])
             self.assertEqual(graded["matched_issue_ids"], ["I1"])
 
+    def test_resolve_executor_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plain_repo = root / "plain_repo"
+            plain_repo.mkdir()
+            va_repo = root / "va_repo"
+            (va_repo / "vllm_ascend").mkdir(parents=True)
+
+            mock_pkgs = root / "mock_packages"
+            (mock_pkgs / "mock_bootstrap").mkdir(parents=True)
+            hardening = root / "mock_hardening"
+            (hardening / "hardening").mkdir(parents=True)
+            vllm_src = root / "vllm"
+            vllm_src.mkdir()
+
+            # Without compiled .so -> falls back to local even for vllm_ascend
+            self.assertEqual(
+                auto_repro.resolve_executor(
+                    "auto", va_repo,
+                    mock_runtime_pkgs=mock_pkgs, mock_hardening_root=hardening, vllm_src=vllm_src,
+                ),
+                "local",
+            )
+            # With compiled .so present -> auto selects rsimock for vllm_ascend, local for plain repo
+            (mock_pkgs / "libvllm_ascend_C.so").write_bytes(b"fake")
+            self.assertEqual(
+                auto_repro.resolve_executor(
+                    "auto", va_repo,
+                    mock_runtime_pkgs=mock_pkgs, mock_hardening_root=hardening, vllm_src=vllm_src,
+                ),
+                "rsimock",
+            )
+            self.assertEqual(
+                auto_repro.resolve_executor(
+                    "auto", plain_repo,
+                    mock_runtime_pkgs=mock_pkgs, mock_hardening_root=hardening, vllm_src=vllm_src,
+                ),
+                "local",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

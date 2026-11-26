@@ -43,6 +43,34 @@ from pr_mock_e2e import run_closed_loop as run_rsimock_closed_loop
 HERE = Path(__file__).resolve().parent
 
 
+def resolve_executor(
+    executor: str,
+    target_repo: Path,
+    *,
+    mock_runtime_pkgs: Path | None = None,
+    mock_hardening_root: Path | None = None,
+    vllm_src: Path | None = None,
+) -> str:
+    """Resolve 'auto' to 'rsimock' when full rsi-mock + vllm runtime and a vllm_ascend repo are present, else 'local'."""
+    if executor in ("local", "rsimock"):
+        return executor
+    if executor != "auto":
+        raise ValueError(f"Unsupported executor: {executor}")
+
+    pkgs = mock_runtime_pkgs or Path("/workspace/rsi-mock/mock-runtime/mock_packages")
+    hardening = mock_hardening_root or Path("/workspace/rsi-mock/mock-hardening")
+    vllm = vllm_src or Path("/vllm-workspace/vllm")
+
+    is_vllm_ascend = (target_repo / "vllm_ascend").is_dir()
+    has_mock_runtime = (pkgs / "mock_bootstrap").is_dir() and any(pkgs.rglob("*.so"))
+    has_hardening = (hardening / "hardening").is_dir()
+    has_vllm = vllm.is_dir()
+
+    if is_vllm_ascend and has_mock_runtime and has_hardening and has_vllm:
+        return "rsimock"
+    return "local"
+
+
 def _extract_issue_snippets(target_repo: Path, issue: dict, max_files: int = 4, max_chars: int = 8000) -> list[dict]:
     """Read bounded source excerpts around files referenced in an issue's evidence/repair/call_chain."""
     paths_with_lines: dict[str, list[tuple[int, int]]] = {}
@@ -276,7 +304,7 @@ def verify_report(
     target_repo: Path,
     out_dir: Path,
     target_name: str | None = None,
-    executor: str = "local",
+    executor: str = "auto",
     synthesizer: Callable[[dict, list[dict], str | None], dict] | None = None,
     provider: str = "antigravity",
     model_name: str | None = None,
@@ -286,6 +314,13 @@ def verify_report(
     vllm_src: Path | None = None,
 ) -> dict:
     """Verify actionable issues in `report_path` against `target_repo` and emit manifest + verified report."""
+    resolved_executor = resolve_executor(
+        executor,
+        target_repo,
+        mock_runtime_pkgs=mock_runtime_pkgs,
+        mock_hardening_root=mock_hardening_root,
+        vllm_src=vllm_src,
+    )
     report = json.loads(report_path.read_text(encoding="utf-8"))
     issues = report.get("issues") or []
     target_label = target_name or target_repo.name
@@ -349,7 +384,7 @@ def verify_report(
                     if artifact.get("entry"):
                         entry_point = str(artifact["entry"])
 
-                    if executor == "rsimock":
+                    if resolved_executor == "rsimock":
                         if not has_patch:
                             raise RuntimeError("rsimock executor requires a non-empty fix_patch")
                         gate_out = case_dir / "gate.json"
@@ -438,7 +473,8 @@ def verify_report(
 
     summary = {
         "target": target_label,
-        "executor": executor,
+        "requested_executor": executor,
+        "executor": resolved_executor,
         "report": str(report_path),
         "verified_report": str(verified_report_path),
         "manifest": str(manifest_path),
@@ -460,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-repo", type=Path, required=True, help="Target local repository")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for probes, manifest.tsv, and verified report")
     parser.add_argument("--target", help="Target label in manifest.tsv (defaults to target-repo basename)")
-    parser.add_argument("--executor", choices=("local", "rsimock"), default="local")
+    parser.add_argument("--executor", choices=("auto", "local", "rsimock"), default="auto")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Synthesizer model name")
     parser.add_argument("--max-attempts", type=int, default=2, help="Max probe synthesis/repair attempts per issue")
