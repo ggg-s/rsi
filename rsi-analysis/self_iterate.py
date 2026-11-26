@@ -28,6 +28,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from convergence import _unwrap_json_envelope
+from lifecycle import LIFECYCLE_PHASES
 from method_library import MethodLibrary
 from mock_bridge import validate_mock_gate
 
@@ -153,6 +154,207 @@ def _load_proposals_from_model(
     if not isinstance(parsed, list):
         raise ValueError("Meta-learner must return a JSON array of refinement proposals")
     return parsed
+
+
+def build_reflection_packet(
+    report_path: Path,
+    manifest_path: Path,
+    *,
+    target: str | None = None,
+    methods_base: Path = HERE / "methods.json",
+    current_store: Path = HERE / "learned_methods.json",
+) -> dict:
+    """Build a structured reflection packet combining CONFIRMED bugs, REFUTED false positives, and run diagnosis."""
+    score = score_run(report_path, manifest_path, target=target)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    diagnosis = diagnose_runs([report_path])
+    methods = json.loads(methods_base.read_text(encoding="utf-8"))
+    method_ids = [m["id"] for m in methods]
+
+    manifest_meta: dict[str, dict] = {}
+    with manifest_path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            if target and row.get("target", "").strip() != target:
+                continue
+            verdict = (row.get("verdict") or "").strip().upper()
+            raw_finding = (row.get("finding") or "").strip()
+            for tok in (t.strip() for t in raw_finding.split("/") if t.strip()):
+                manifest_meta[tok] = {
+                    "case_id": (row.get("case_id") or "").strip(),
+                    "verdict": verdict,
+                    "notes": (row.get("notes") or "").strip(),
+                    "entry": (row.get("entry") or "").strip(),
+                }
+
+    confirmed_issues: list[dict] = []
+    refuted_false_positives: list[dict] = []
+    for issue in report.get("issues") or []:
+        iid = str(issue.get("id") or "").strip()
+        if not iid or iid not in manifest_meta:
+            continue
+        meta = manifest_meta[iid]
+        compact = {
+            "id": iid,
+            "case_id": meta["case_id"],
+            "phase": issue.get("phase"),
+            "static_status": issue.get("status"),
+            "runtime_verdict": meta["verdict"],
+            "runtime_notes": meta["notes"],
+            "question": issue.get("question"),
+            "resource": issue.get("resource"),
+            "configuration": issue.get("configuration"),
+            "observation": issue.get("observation"),
+            "decision": issue.get("decision"),
+            "repair": issue.get("repair"),
+        }
+        if meta["verdict"] == "CONFIRMED":
+            confirmed_issues.append(compact)
+        elif meta["verdict"] == "REFUTED" and issue.get("status") == "supported":
+            refuted_false_positives.append(compact)
+
+    existing_entries = MethodLibrary(methods_base, current_store).load() if current_store.is_file() else []
+    existing_summary = [
+        {"method_id": e.get("method_id"), "id": e.get("id"), "phases": e.get("phases"), "when": e.get("when")}
+        for e in existing_entries
+    ]
+
+    return {
+        "target": target,
+        "scorecard": score,
+        "confirmed_issues": confirmed_issues,
+        "refuted_false_positives": refuted_false_positives,
+        "missed_confirmed_ids": score.get("missed_confirmed") or [],
+        "diagnosis": {
+            "protocol_error_signatures": diagnosis.get("protocol_error_signatures") or [],
+            "flow_issues": diagnosis.get("flow_issues") or [],
+        },
+        "allowed_method_ids": method_ids,
+        "allowed_phases": list(LIFECYCLE_PHASES),
+        "existing_refinements": existing_summary,
+    }
+
+
+def _build_reflection_proposer(provider: str, model_name: str | None):
+    """Build an LLM-backed meta-learner that distills CONFIRMED bugs & REFUTED false positives into refinements."""
+    if provider == "antigravity":
+        from antigravity_model import AntigravityModel
+        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180)
+    elif provider == "codex":
+        from codex_model import CodexModel
+        model = CodexModel(model_name, timeout=180)
+    else:
+        from main import ChatModel
+        model = ChatModel(
+            os.getenv("RSI_MODEL_URL", ""),
+            model_name or os.getenv("RSI_MODEL", ""),
+            os.getenv("RSI_API_KEY"),
+            timeout=120,
+        )
+
+    def _propose(packet: dict, rejection_feedback: list[dict] | None) -> list[dict]:
+        sys_prompt = (
+            "You are an RSI inner-loop meta-learner. Distill verified execution feedback into reusable, "
+            "domain-agnostic method refinements.\n"
+            "GOALS:\n"
+            "1. From `confirmed_issues` and `missed_confirmed_ids`, distill general structural detection steps.\n"
+            "2. From `refuted_false_positives`, distill stricter `countercheck` / guard-verification rules "
+            "so future runs do NOT raise false positives on already-guarded code.\n"
+            "3. Avoid duplicating `existing_refinements` unless extending an existing refinement ID.\n"
+            "STRICT ANTI-OVERFITTING RULES:\n"
+            "- NEVER include specific model/project names (DeepSeek, Qwen, GLM, Llama, Mooncake, DSpark) "
+            "or CamelCase class names.\n"
+            "- `method_id` MUST be one of " + json.dumps(packet["allowed_method_ids"]) + ".\n"
+            "- `phases` MUST be 1..6 distinct entries from " + json.dumps(packet["allowed_phases"]) + ".\n"
+            "- Return ONLY a raw JSON array of objects: "
+            '[{"method_id": "...", "case_ids": ["..."], "refinement": '
+            '{"id": "snake_case_id", "phases": [...], "when": "...", "steps": ["..."], "countercheck": "...", "example": "..."}}].'
+        )
+        user_payload = dict(packet)
+        if rejection_feedback:
+            user_payload["previous_validation_errors"] = rejection_feedback
+        raw = model.respond([
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ])
+        parsed = json.loads(_unwrap_json_envelope(raw))
+        if not isinstance(parsed, list):
+            raise ValueError("Meta-learner must return a JSON array of refinement proposals")
+        return parsed
+
+    return _propose
+
+
+def reflect_and_evolve(
+    *,
+    report_path: Path,
+    manifest_path: Path,
+    methods_base: Path,
+    current_store: Path,
+    candidate_store: Path,
+    target: str | None = None,
+    proposer=None,
+    provider: str = "antigravity",
+    model_name: str | None = None,
+    max_attempts: int = 2,
+) -> dict:
+    """Reflect on CONFIRMED + REFUTED runtime verdicts and evolve an isolated candidate store with bounded retry."""
+    packet = build_reflection_packet(
+        report_path,
+        manifest_path,
+        target=target,
+        methods_base=methods_base,
+        current_store=current_store,
+    )
+    if not packet["confirmed_issues"] and not packet["refuted_false_positives"] and not packet["missed_confirmed_ids"]:
+        candidate_store.parent.mkdir(parents=True, exist_ok=True)
+        if current_store.is_file():
+            shutil.copy2(current_store, candidate_store)
+        else:
+            candidate_store.write_text("[]\n", encoding="utf-8")
+        return {
+            "skipped": True,
+            "reason": "no_verified_feedback_for_reflection",
+            "attempts": 0,
+            "candidate_store": str(candidate_store),
+            "accepted": [],
+            "rejected": [],
+            "packet_summary": {
+                "confirmed_count": 0,
+                "refuted_fp_count": 0,
+                "missed_confirmed_count": 0,
+            },
+        }
+
+    prop_fn = proposer or _build_reflection_proposer(provider, model_name)
+    rejection_feedback: list[dict] | None = None
+    last_evo: dict = {"candidate_store": str(candidate_store), "accepted": [], "rejected": []}
+    attempts_used = 0
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        attempts_used = attempt
+        proposals = prop_fn(packet, rejection_feedback)
+        last_evo = evolve_candidate(proposals, methods_base, current_store, candidate_store)
+        if last_evo["accepted"] and not last_evo["rejected"]:
+            break
+        if last_evo["rejected"]:
+            rejection_feedback = last_evo["rejected"]
+        else:
+            break
+
+    return {
+        "skipped": False,
+        "attempts": attempts_used,
+        "candidate_store": last_evo["candidate_store"],
+        "accepted": last_evo["accepted"],
+        "rejected": last_evo["rejected"],
+        "packet_summary": {
+            "confirmed_count": len(packet["confirmed_issues"]),
+            "refuted_fp_count": len(packet["refuted_false_positives"]),
+            "missed_confirmed_count": len(packet["missed_confirmed_ids"]),
+            "protocol_error_types": len(packet["diagnosis"]["protocol_error_signatures"]),
+            "flow_issue_count": len(packet["diagnosis"]["flow_issues"]),
+        },
+    }
 
 
 def evolve_candidate(
@@ -559,6 +761,17 @@ def main(argv: list[str] | None = None) -> int:
     p_evolve.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
     p_evolve.add_argument("--candidate-store", type=Path, required=True)
 
+    p_reflect = sub.add_parser("reflect", help="Reflect on CONFIRMED + REFUTED verdicts to evolve candidate methods")
+    p_reflect.add_argument("--report", type=Path, required=True)
+    p_reflect.add_argument("--manifest", type=Path, required=True)
+    p_reflect.add_argument("--target", help="Optional target filter in manifest.tsv")
+    p_reflect.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
+    p_reflect.add_argument("--model", help="Model name for reflection")
+    p_reflect.add_argument("--max-attempts", type=int, default=2, help="Bounded retries on anti-overfitting validation errors")
+    p_reflect.add_argument("--methods-base", type=Path, default=HERE / "methods.json")
+    p_reflect.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
+    p_reflect.add_argument("--candidate-store", type=Path, required=True)
+
     p_gate = sub.add_parser("gate", help="Validate and optionally promote a candidate learned_methods store")
     p_gate.add_argument("--candidate-store", type=Path, required=True)
     p_gate.add_argument("--methods-base", type=Path, default=HERE / "methods.json")
@@ -616,6 +829,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             parser.error("evolve requires either --proposals or (--report and --manifest)")
         res = evolve_candidate(proposals, args.methods_base, args.methods_store, args.candidate_store)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "reflect":
+        res = reflect_and_evolve(
+            report_path=args.report,
+            manifest_path=args.manifest,
+            methods_base=args.methods_base,
+            current_store=args.methods_store,
+            candidate_store=args.candidate_store,
+            target=args.target,
+            provider=args.provider,
+            model_name=args.model,
+            max_attempts=args.max_attempts,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 

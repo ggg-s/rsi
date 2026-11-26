@@ -292,6 +292,119 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertFalse(reg["passed"])
         self.assertTrue(any("defect_recall regressed" in r for r in reg["reasons"]))
 
+    def test_reflect_and_evolve_with_confirmed_refuted_and_retry(self) -> None:
+        from self_iterate import build_reflection_packet, reflect_and_evolve
+
+        report_path = self.root / "reflect_report.json"
+        report_path.write_text(
+            json.dumps({
+                "model_rounds": 12,
+                "investigation_status": "converged",
+                "analysis_stats": {"controller_errors": 0},
+                "issues": [
+                    {
+                        "id": "I1",
+                        "phase": "kv_transfer",
+                        "status": "supported",
+                        "question": "buffer append exceeds capacity when already full",
+                        "decision": "overflow on boundary",
+                    },
+                    {
+                        "id": "I2",
+                        "phase": "prefill",
+                        "status": "supported",
+                        "question": "denominator could be zero",
+                        "decision": "zero division",
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        manifest_path = self.root / "reflect_manifest.tsv"
+        manifest_path.write_text(
+            "case_id\ttarget\tfinding\tlevel\tentry\ttrigger_conditions\texpected_symptom\tcontrol\tobserve\tverdict\tfingerprint\trerun\tlast_run\tnotes\n"
+            "c1\tdemo\tI1\tL2\tcache.append\tfull\toverflow\tctrl\tobs\tCONFIRMED\tfp\trerun\t2026-11-26\tbefore=CONFIRMED; after_fix=NOT_TRIGGERED\n"
+            "c2\tdemo\tI2\tL2\tmath.div\tb==0\tcrash\tctrl\tobs\tREFUTED\tfp\trerun\t2026-11-26\tbefore=NOT_TRIGGERED (zero guard present)\n",
+            encoding="utf-8",
+        )
+        live_store = self.root / "reflect_live.json"
+        live_store.write_text("[]\n", encoding="utf-8")
+        cand_store = self.root / "reflect_cand.json"
+
+        packet = build_reflection_packet(
+            report_path, manifest_path, target="demo",
+            methods_base=self.methods_base, current_store=live_store,
+        )
+        self.assertEqual([i["id"] for i in packet["confirmed_issues"]], ["I1"])
+        self.assertEqual([i["id"] for i in packet["refuted_false_positives"]], ["I2"])
+        self.assertIn("zero guard present", packet["refuted_false_positives"][0]["runtime_notes"])
+
+        seen_feedback: list[object] = []
+
+        def fake_proposer(pkt, feedback):
+            seen_feedback.append(feedback)
+            if feedback is None:
+                # Attempt 1: violates anti-overfitting (CamelCase class name)
+                return [{
+                    "method_id": "cursor_and_flow_conservation",
+                    "case_ids": ["c1"],
+                    "refinement": {
+                        "id": "bad_camel_rule",
+                        "phases": ["kv_transfer"],
+                        "when": "When SlotBufferManager appends a dummy item.",
+                        "steps": ["Check capacity before append."],
+                        "countercheck": "Verify upper bound guard.",
+                        "example": "Overflow when full.",
+                    },
+                }]
+            # Attempt 2: clean domain-agnostic rules for BOTH confirmed bug + refuted FP countercheck
+            return [
+                {
+                    "method_id": "cursor_and_flow_conservation",
+                    "case_ids": ["c1"],
+                    "refinement": {
+                        "id": "guard_append_before_capacity_limit",
+                        "phases": ["kv_transfer"],
+                        "when": "A fixed-capacity buffer appends a sentinel or padding entry.",
+                        "steps": ["Check that current length is strictly below max capacity before appending."],
+                        "countercheck": "Verify caller already enforces strict slack before invoking append.",
+                        "example": "Appending a dummy entry when buffer is already at capacity overflows downstream arrays.",
+                    },
+                },
+                {
+                    "method_id": "coordinate_and_scale_mapping",
+                    "case_ids": ["c2"],
+                    "refinement": {
+                        "id": "verify_inline_zero_denominator_guard",
+                        "phases": ["prefill"],
+                        "when": "Flagging a potential division by zero in scaling or indexing helpers.",
+                        "steps": ["Inspect all early-return branches in the helper before reporting a zero-division defect."],
+                        "countercheck": "Do not report division-by-zero when an explicit zero guard returns a safe default.",
+                        "example": "Static review missed an early zero check directly above the division expression.",
+                    },
+                },
+            ]
+
+        res = reflect_and_evolve(
+            report_path=report_path,
+            manifest_path=manifest_path,
+            methods_base=self.methods_base,
+            current_store=live_store,
+            candidate_store=cand_store,
+            target="demo",
+            proposer=fake_proposer,
+            max_attempts=2,
+        )
+        self.assertFalse(res["skipped"])
+        self.assertEqual(res["attempts"], 2)
+        self.assertEqual(len(res["accepted"]), 2)
+        self.assertEqual(res["rejected"], [])
+        self.assertIsNone(seen_feedback[0])
+        self.assertTrue(any("SlotBufferManager" in r["error"] for r in seen_feedback[1]))
+        # Live store remains untouched while candidate store holds both rules
+        self.assertEqual(json.loads(live_store.read_text(encoding="utf-8")), [])
+        self.assertEqual(len(json.loads(cand_store.read_text(encoding="utf-8"))), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
