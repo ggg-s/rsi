@@ -759,6 +759,7 @@ def diagnose_runs(
 
 
 CODE_EVOLUTION_ALLOWLIST: frozenset[str] = frozenset({
+    "rsi-analysis/prompts.py",
     "rsi-analysis/convergence.py",
     "rsi-analysis/pr_sharding.py",
     "rsi-analysis/pr_input.py",
