@@ -526,7 +526,8 @@ def evolve_candidate(
     """Apply proposals onto an isolated candidate store copy with SKIP/MERGE/ADD semantic dedup & anti-overfitting checks."""
     candidate_store.parent.mkdir(parents=True, exist_ok=True)
     if current_store.is_file():
-        shutil.copy2(current_store, candidate_store)
+        if current_store.resolve() != candidate_store.resolve():
+            shutil.copy2(current_store, candidate_store)
     else:
         candidate_store.write_text("[]\n", encoding="utf-8")
 

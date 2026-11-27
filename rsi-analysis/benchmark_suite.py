@@ -518,6 +518,7 @@ def run_suite_batch(
     model: str = "gemini-4-neon-medium",
     workers: int = 4,
     max_turns: int = 0,
+    methods_store: Path | None = None,
 ) -> dict:
     """Run all cases in a benchmark suite in parallel (resumable), grading and diagnosing incrementally."""
     from self_iterate import diagnose_runs
@@ -597,6 +598,8 @@ def run_suite_batch(
         ])
         if max_turns and max_turns > 0:
             cmd.extend(["--max-turns", str(max_turns)])
+        if methods_store is not None:
+            cmd.extend(["--methods-store", str(methods_store)])
         # Scale subprocess timeout for large sharded PRs (>6 production files) so completed shards aren't killed prematurely
         gt_files = (case.get("ground_truth") or {}).get("prod_files") or (case.get("ground_truth") or {}).get("overlap_files") or []
         case_timeout = 3600 if len(gt_files) > 6 or case.get("kind") == "pr_positive" else 1800
@@ -655,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model", default="gemini-4-neon-medium")
     p_run.add_argument("--workers", type=int, default=4)
     p_run.add_argument("--max-turns", type=int, default=0, help="Optional per-PR turn cap (default: 0, disabled for self-convergence)")
+    p_run.add_argument("--methods-store", type=Path, help="Optional isolated learned_methods.json for A/B candidate runs")
 
     p_grade = sub.add_parser("grade", help="Grade existing blind report JSONs against a benchmark suite JSON")
     p_grade.add_argument("--suite", type=Path, required=True)
@@ -696,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             workers=args.workers,
             max_turns=args.max_turns,
+            methods_store=args.methods_store,
         )
         print(json.dumps({"progress": res["progress"], "recall": res["scorecard"]["recall"],
                           "false_positives": res["scorecard"]["false_positives"],
