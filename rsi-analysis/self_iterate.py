@@ -1286,9 +1286,13 @@ def _build_strategy_decider(provider: str, model_name: str | None):
         "- 'JOINT_EVOLVE': both a new structural rule AND a strategy code/prompt fix are genuinely needed.\n"
         "Return ONLY a raw JSON object:\n"
         '{"strategy": "NO_OP|DYNAMIC_VERIFY_FIRST|RULE_EVOLVE|CODE_EVOLVE|JOINT_EVOLVE", '
+        '"promotion_mode": "IMMEDIATE|STAGE_CANDIDATE", '
         '"rationale": "concise root-cause explanation", '
         '"target_files": ["rsi-analysis/prompts.py"], '
-        '"focus_guidance": "concrete domain-agnostic instruction for the chosen executor(s)"}.'
+        '"focus_guidance": "concrete domain-agnostic instruction for the chosen executor(s)"}.\n'
+        "Use promotion_mode='STAGE_CANDIDATE' when sample size is small (e.g. single PR code patch) and "
+        "should be staged for batch regression rather than promoted immediately; use 'IMMEDIATE' when "
+        "evidence is verified on a suite or low-risk localized rule."
     )
 
     def _decide(context: dict) -> dict:
@@ -1344,8 +1348,13 @@ def decide_evolution_strategy(
             if f in allowlist
         ] or sorted(allowlist)[:2]
 
+    promotion_mode = str(raw_decision.get("promotion_mode") or "IMMEDIATE").strip().upper()
+    if promotion_mode not in ("IMMEDIATE", "STAGE_CANDIDATE"):
+        promotion_mode = "IMMEDIATE"
+
     return {
         "strategy": strategy,
+        "promotion_mode": promotion_mode,
         "rationale": str(raw_decision.get("rationale") or "").strip(),
         "target_files": sanitized_files,
         "focus_guidance": str(raw_decision.get("focus_guidance") or "").strip(),
@@ -1467,6 +1476,7 @@ def run_autonomous_evolution(
             else:
                 cand_score = eval_out
 
+    effective_promote = bool(promote and decision.get("promotion_mode", "IMMEDIATE") == "IMMEDIATE")
     gate_res = evaluate_gate(
         methods_base,
         current_store,
@@ -1480,15 +1490,26 @@ def run_autonomous_evolution(
         mock_gate_path=mock_gate_path,
         mock_hardening_root=mock_hardening_root,
         run_tests=run_tests,
-        promote=promote,
+        promote=effective_promote,
         log_path=log_path,
     )
+    staged_dir: str | None = None
+    if gate_res["passed"] and not effective_promote and decision.get("promotion_mode") == "STAGE_CANDIDATE":
+        st_dir = work_dir / "staged_candidate"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cand_store, st_dir / "learned_methods.json")
+        if patch_path is not None and patch_path.is_file():
+            shutil.copy2(patch_path, st_dir / "code.patch")
+        (st_dir / "decision.json").write_text(json.dumps(decision, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        staged_dir = str(st_dir)
     return {
         "decision": decision,
         "rule_evolution": rule_res,
         "code_evolution": code_res,
         "gate": gate_res,
         "promoted": bool(gate_res.get("decision") == "promoted"),
+        "staged": staged_dir is not None,
+        "staged_dir": staged_dir,
     }
 
 

@@ -1,0 +1,1018 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSI 代码可靠性自进化系统 — 架构与核心能力汇报</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --ink: #0f172a;
+      --ink-muted: #475569;
+      --ink-light: #64748b;
+      --border: #e2e8f0;
+      --primary: #2563eb;
+      --primary-dark: #1e40af;
+      --primary-soft: #eff6ff;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.06);
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Top Nav */
+    .topnav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(255, 255, 255, 0.9);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topnav-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      color: var(--ink);
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #2563eb, #10b981);
+      box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.14);
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      font-size: 13.5px;
+    }
+    .nav-links a {
+      color: var(--ink-muted);
+      text-decoration: none;
+      font-weight: 500;
+      transition: color 0.15s;
+    }
+    .nav-links a:hover { color: var(--primary); }
+
+    /* Hero */
+    .hero {
+      background: radial-gradient(circle at 15% 20%, #1e3a8a 0%, #0f172a 55%, #020617 100%);
+      color: #f8fafc;
+      padding: 58px 24px 66px;
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+      background-size: 26px 26px;
+      pointer-events: none;
+    }
+    .hero-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      position: relative;
+      z-index: 2;
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      background: rgba(59, 130, 246, 0.2);
+      border: 1px solid rgba(147, 197, 253, 0.35);
+      color: #dbeafe;
+    }
+    .badge.green {
+      background: rgba(16, 185, 129, 0.2);
+      border-color: rgba(110, 231, 183, 0.35);
+      color: #d1fae5;
+    }
+    .hero h1 {
+      margin: 0 0 14px;
+      font-size: clamp(28px, 4vw, 42px);
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+    .hero p.lead {
+      margin: 0 0 32px;
+      max-width: 820px;
+      font-size: 16.5px;
+      color: #cbd5e1;
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+    }
+    .kpi-card {
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      backdrop-filter: blur(6px);
+    }
+    .kpi-label {
+      font-size: 12.5px;
+      color: #94a3b8;
+      margin-bottom: 6px;
+    }
+    .kpi-value {
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+      line-height: 1.15;
+    }
+    .kpi-sub {
+      margin-top: 6px;
+      font-size: 12.5px;
+      color: #93c5fd;
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 40px 24px 72px;
+    }
+    section {
+      margin-bottom: 52px;
+    }
+    .sec-head {
+      margin-bottom: 22px;
+    }
+    .sec-tag {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--primary);
+      margin-bottom: 4px;
+    }
+    .sec-head h2 {
+      margin: 0 0 6px;
+      font-size: 25px;
+      letter-spacing: -0.015em;
+    }
+    .sec-head p {
+      margin: 0;
+      color: var(--ink-muted);
+      font-size: 15px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Architecture SVG wrapper */
+    .arch-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow-md);
+      overflow-x: auto;
+    }
+    .arch-box svg {
+      width: 100%;
+      min-width: 880px;
+      height: auto;
+      display: block;
+    }
+
+    /* Feature Grid */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 18px;
+    }
+    .feat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .feat-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 15px;
+    }
+    .icon-blue { background: var(--primary-soft); color: var(--primary); }
+    .icon-green { background: var(--emerald-soft); color: var(--emerald); }
+    .icon-violet { background: var(--violet-soft); color: var(--violet); }
+    .icon-amber { background: var(--amber-soft); color: var(--amber); }
+    .icon-rose { background: var(--rose-soft); color: var(--rose); }
+
+    .feat-card h3 {
+      margin: 0;
+      font-size: 16.5px;
+    }
+    .feat-card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--ink-muted);
+    }
+    .pill-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: auto;
+      padding-top: 6px;
+    }
+    .pill {
+      font-size: 12px;
+      padding: 2px 9px;
+      border-radius: 6px;
+      background: var(--surface-soft);
+      color: var(--ink-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      padding: 12px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface-soft);
+      color: var(--ink);
+      font-weight: 600;
+      font-size: 13px;
+    }
+    tr:last-child td { border-bottom: none; }
+    .num-up { color: var(--emerald); font-weight: 700; }
+    .num-good { color: var(--primary); font-weight: 700; }
+
+    /* Bar Chart */
+    .bar-group {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .bar-item-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13.5px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .bar-track {
+      height: 12px;
+      background: var(--surface-soft);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+    }
+    .bar-blue { background: linear-gradient(90deg, #3b82f6, #2563eb); }
+    .bar-green { background: linear-gradient(90deg, #10b981, #059669); }
+    .bar-violet { background: linear-gradient(90deg, #8b5cf6, #7c3aed); }
+
+    /* Timeline */
+    .timeline {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+    .gen-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      position: relative;
+    }
+    .gen-card.current {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    .gen-tag {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      color: var(--ink-muted);
+      margin-bottom: 10px;
+    }
+    .gen-card.current .gen-tag {
+      background: var(--primary);
+      color: #fff;
+    }
+    .gen-card h4 {
+      margin: 0 0 8px;
+      font-size: 15px;
+    }
+    .gen-card p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    /* Guardrails */
+    .guard-list {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 14px;
+    }
+    .guard-item {
+      border-left: 4px solid var(--emerald);
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      border-radius: 0 10px 10px 0;
+      padding: 14px 16px;
+    }
+    .guard-item strong {
+      display: block;
+      font-size: 14.5px;
+      margin-bottom: 4px;
+    }
+    .guard-item span {
+      font-size: 13.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Code blocks */
+    pre {
+      margin: 0;
+      padding: 16px 18px;
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 10px;
+      font-size: 13px;
+      line-height: 1.55;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .cmd-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+      margin: 0 0 8px;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 24px;
+      text-align: center;
+      color: var(--ink-light);
+      font-size: 13px;
+    }
+
+    @media (max-width: 960px) {
+      .kpi-grid, .grid-3, .timeline { grid-template-columns: repeat(2, 1fr); }
+      .grid-2, .guard-list { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 600px) {
+      .kpi-grid, .grid-3, .timeline { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+    @media print {
+      .topnav { display: none; }
+      .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      body { background: #fff; }
+      .card, .feat-card, .arch-box, .gen-card { box-shadow: none; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+
+  <nav class="topnav">
+    <div class="topnav-inner">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>RSI · 代码可靠性自进化系统</span>
+      </div>
+      <div class="nav-links">
+        <a href="#arch">系统架构</a>
+        <a href="#capabilities">核心能力</a>
+        <a href="#results">实测战果</a>
+        <a href="#evolution">演进与安全</a>
+        <a href="#roadmap">下一步规划</a>
+        <a href="#usage">运行方式</a>
+      </div>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="hero-inner">
+      <div class="badge-row">
+        <span class="badge">Recursive Self-Improvement · Gen 4</span>
+        <span class="badge green">vllm-ascend 真实社区百 PR 盲测验证</span>
+        <span class="badge">离线审查 · CPU Mock 复现 · 双层自进化</span>
+      </div>
+      <h1>RSI 代码可靠性分析与自进化系统</h1>
+      <p class="lead">
+        面向大型推理框架（如 vLLM / vLLM-Ascend）的端到端可靠性工程闭环：集<strong>离线深度静态审查</strong>、<strong>零 NPU 自适应 CPU Mock 动态复现（L1/L2/L3）</strong>、<strong>大模型自我迭代决策（规则层 + 代码层）</strong>与<strong>防作弊确定性门禁</strong>于一体，实现“发现真 Bug → 复现验证 → 自主修复方法/策略 → 严格防退化晋升”的持续自我进化。
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">100-PR 离线盲测正样本召回</div>
+          <div class="kpi-value">66.0%</div>
+          <div class="kpi-sub">Gen 3 (62.0%) → Gen 4 (+4.0%) · 有效拦截 70%+</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">负对照抗误报 / 真 0-day 挖掘</div>
+          <div class="kpi-value">94%–100%</div>
+          <div class="kpi-sub">50 负对照中挖出并实测确认 8 个社区未修 0-day</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">零 NPU 动态复现能力</div>
+          <div class="kpi-value">L1 / L2 / L3</div>
+          <div class="kpi-sub">自适应构建 12 假 .so · 跑通真实 vllm serve HTTP</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">工程质量与自迭代状态</div>
+          <div class="kpi-value">133 / 133</div>
+          <div class="kpi-sub">单元测试全绿 · 已安全自主演进至 Gen 4</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- Section 1: Architecture -->
+    <section id="arch">
+      <div class="sec-head">
+        <span class="sec-tag">Architecture &amp; Workflow</span>
+        <h2>整体架构与使用方式</h2>
+        <p>两种入口共用同一套「审查 → Mock 复现 → 大模型自主决策进化 → 铁面门禁」闭环，无论查单个 PR 还是跑百 PR 盲测，系统都会持续变强。</p>
+      </div>
+
+      <div class="arch-box">
+        <svg viewBox="0 0 1120 535" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RSI 整体架构与双入口共享底座流程图">
+          <defs>
+            <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+            </marker>
+            <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+            </marker>
+            <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+            </marker>
+          </defs>
+
+          <!-- Left Column: Two Usage Entrypoints -->
+          <rect x="14" y="14" width="268" height="394" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+          <text x="32" y="42" font-size="13.5" font-weight="800" fill="#0f172a">怎么用 · 两种入口任选</text>
+
+          <!-- Entry A -->
+          <g transform="translate(28, 60)">
+            <rect width="240" height="148" rx="12" fill="#ffffff" stroke="#3b82f6" stroke-width="1.8"/>
+            <rect x="14" y="14" width="108" height="22" rx="6" fill="#dbeafe"/>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#1d4ed8">入口 A · 单仓 / PR</text>
+            <text x="14" y="56" font-size="15" font-weight="800" fill="#0f172a">日常交付 + 边用边进化</text>
+            <text x="14" y="77" font-size="12" fill="#64748b">1 条命令离线查错、复现并自迭代</text>
+            <rect x="14" y="93" width="212" height="40" rx="7" fill="#0f172a"/>
+            <text x="22" y="109" font-size="10.5" font-family="ui-monospace, monospace" fill="#93c5fd">inner_loop.py &lt;repo&gt;</text>
+            <text x="22" y="125" font-size="10.5" font-family="ui-monospace, monospace" fill="#6ee7b7">--remote-mock server182</text>
+          </g>
+
+          <!-- Entry B -->
+          <g transform="translate(28, 228)">
+            <rect width="240" height="158" rx="12" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/>
+            <rect x="14" y="14" width="116" height="22" rx="6" fill="#ede9fe"/>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#6d28d9">入口 B · 百 PR 盲测</text>
+            <text x="14" y="56" font-size="15" font-weight="800" fill="#0f172a">批量回归 + 代际大升级</text>
+            <text x="14" y="77" font-size="12" fill="#64748b">社区挖题并行评测、集中进化</text>
+            <rect x="14" y="94" width="212" height="48" rx="7" fill="#0f172a"/>
+            <text x="22" y="112" font-size="10.5" font-family="ui-monospace, monospace" fill="#c4b5fd">outer_loop.py --target-recall 0.95</text>
+            <text x="22" y="130" font-size="10.5" font-family="ui-monospace, monospace" fill="#6ee7b7">--remote-mock server182</text>
+          </g>
+
+          <!-- Right Area: Shared Closed-Loop Core -->
+          <rect x="314" y="14" width="792" height="394" rx="14" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.5"/>
+          <text x="334" y="42" font-size="13.5" font-weight="800" fill="#1e40af">共享核心闭环（入口 A / B 均由大模型自主决策，持续越用越强）</text>
+
+          <!-- Top Row: Inspect & Verify -->
+          <g transform="translate(334, 60)">
+            <rect width="225" height="104" rx="12" fill="#ffffff" stroke="#3b82f6" stroke-width="2"/>
+            <rect x="14" y="14" width="58" height="22" rx="6" fill="#dbeafe"/>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#1d4ed8">Step 1</text>
+            <text x="14" y="57" font-size="15" font-weight="800" fill="#0f172a">静态深度审查</text>
+            <text x="14" y="80" font-size="12" fill="#64748b">6 阶段追踪 · 强反证降误报</text>
+          </g>
+
+          <g transform="translate(598, 60)">
+            <rect width="225" height="104" rx="12" fill="#ffffff" stroke="#10b981" stroke-width="2"/>
+            <rect x="14" y="14" width="58" height="22" rx="6" fill="#d1fae5"/>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#047857">Step 2</text>
+            <text x="14" y="57" font-size="15" font-weight="800" fill="#0f172a">CPU Mock 复现</text>
+            <text x="14" y="80" font-size="12" fill="#64748b">L1/L2/L3 · before→after</text>
+          </g>
+
+          <g transform="translate(862, 60)">
+            <rect width="224" height="104" rx="12" fill="#0f172a" stroke="#0f172a" stroke-width="1.6"/>
+            <rect x="14" y="14" width="56" height="22" rx="6" fill="#10b981"/>
+            <text x="26" y="29" font-size="11.5" font-weight="700" fill="#ffffff">产出</text>
+            <text x="14" y="57" font-size="15" font-weight="800" fill="#ffffff">缺陷 + 补丁 + 评分</text>
+            <text x="14" y="80" font-size="12" fill="#94a3b8">report · gate · 双层打分</text>
+          </g>
+
+          <!-- Bottom Row: Shared LLM Self-Iteration -->
+          <rect x="330" y="222" width="760" height="168" rx="12" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.5"/>
+          <text x="348" y="247" font-size="12.5" font-weight="800" fill="#5b21b6">共享自进化大脑（每次运行自动触发）</text>
+
+          <g transform="translate(856, 262)">
+            <rect width="218" height="108" rx="12" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
+            <rect x="14" y="14" width="76" height="22" rx="6" fill="#ede9fe"/>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#6d28d9">大模型决策</text>
+            <text x="14" y="57" font-size="15" font-weight="800" fill="#0f172a">自主拍板怎么修</text>
+            <text x="14" y="80" font-size="12" fill="#64748b">改规则 / 改代码 / 联合 / 不改</text>
+          </g>
+
+          <g transform="translate(598, 262)">
+            <rect width="220" height="108" rx="12" fill="#ffffff" stroke="#7c3aed" stroke-width="1.6"/>
+            <rect x="14" y="14" width="76" height="22" rx="6" fill="#ede9fe"/>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#6d28d9">隔离演化</text>
+            <text x="14" y="57" font-size="15" font-weight="800" fill="#0f172a">规则库 + 白名单代码</text>
+            <text x="14" y="80" font-size="12" fill="#64748b">语义去重 · worktree 沙盒</text>
+          </g>
+
+          <g transform="translate(346, 262)">
+            <rect width="214" height="108" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="2"/>
+            <rect x="14" y="14" width="76" height="22" rx="6" fill="#059669"/>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#ffffff">铁面门禁</text>
+            <text x="14" y="57" font-size="15" font-weight="800" fill="#065f46">通过晋升 · 失败回滚</text>
+            <text x="14" y="80" font-size="12" fill="#047857">0 误报 · 133 单测 · 防作弊</text>
+          </g>
+
+          <!-- Entry Merge Arrows -->
+          <path d="M 268 134 L 298 134 L 298 112 L 330 112" stroke="#2563eb" stroke-width="2.2" fill="none" marker-end="url(#arr-b)"/>
+          <path d="M 268 308 L 298 308 L 298 112" stroke="#7c3aed" stroke-width="2.2" fill="none"/>
+
+          <!-- Top Row Arrows -->
+          <line x1="559" y1="112" x2="594" y2="112" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-b)"/>
+          <line x1="823" y1="112" x2="858" y2="112" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-b)"/>
+
+          <!-- Down to LLM Decision -->
+          <path d="M 974 164 L 974 258" stroke="#7c3aed" stroke-width="2.2" fill="none" marker-end="url(#arr-p)"/>
+
+          <!-- Bottom Row Arrows (Right to Left) -->
+          <line x1="856" y1="316" x2="822" y2="316" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arr-p)"/>
+          <line x1="598" y1="316" x2="564" y2="316" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arr-p)"/>
+
+          <!-- Feedback Loop Up to Step 1 -->
+          <path d="M 446 262 L 446 168" stroke="#059669" stroke-width="2.6" stroke-dasharray="6,4" fill="none" marker-end="url(#arr-g)"/>
+          <rect x="372" y="187" width="148" height="24" rx="12" fill="#059669"/>
+          <text x="386" y="203" font-size="11.5" font-weight="700" fill="#ffffff">自动升级 Gen N+1</text>
+
+          <!-- Unified Shared Foundation Bar -->
+          <rect x="14" y="424" width="1092" height="98" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+          <text x="32" y="448" font-size="12.5" font-weight="800" fill="#93c5fd">统一共享底座（入口 A / 入口 B 100% 共用同一套方法、知识库、Mock 仿真与门禁）</text>
+
+          <!-- 4 Unified Pillars -->
+          <g transform="translate(32, 460)">
+            <rect width="248" height="48" rx="8" fill="rgba(255,255,255,0.08)" stroke="rgba(147,197,253,0.35)"/>
+            <text x="14" y="21" font-size="13" font-weight="700" fill="#ffffff">通用方法库</text>
+            <text x="14" y="39" font-size="11" font-family="ui-monospace, monospace" fill="#93c5fd">methods.json · prompts.py</text>
+          </g>
+          <g transform="translate(300, 460)">
+            <rect width="248" height="48" rx="8" fill="rgba(255,255,255,0.08)" stroke="rgba(196,181,253,0.35)"/>
+            <text x="14" y="21" font-size="13" font-weight="700" fill="#ffffff">沉淀知识库（读写统一）</text>
+            <text x="14" y="39" font-size="11" font-family="ui-monospace, monospace" fill="#c4b5fd">learned_methods.json · 语义去重</text>
+          </g>
+          <g transform="translate(568, 460)">
+            <rect width="248" height="48" rx="8" fill="rgba(255,255,255,0.08)" stroke="rgba(110,231,183,0.35)"/>
+            <text x="14" y="21" font-size="13" font-weight="700" fill="#ffffff">Mock 仿真验证底座</text>
+            <text x="14" y="39" font-size="11" font-family="ui-monospace, monospace" fill="#6ee7b7">rsi-mock L1/L2/L3 · v8.5 gate</text>
+          </g>
+          <g transform="translate(836, 460)">
+            <rect width="252" height="48" rx="8" fill="rgba(255,255,255,0.08)" stroke="rgba(253,230,138,0.35)"/>
+            <text x="14" y="21" font-size="13" font-weight="700" fill="#ffffff">进化与防作弊门禁</text>
+            <text x="14" y="39" font-size="11" font-family="ui-monospace, monospace" fill="#fde68a">self_iterate · worktree · ledger</text>
+          </g>
+
+          <!-- Vertical connectors from Foundation to Lanes -->
+          <line x1="156" y1="424" x2="156" y2="408" stroke="#64748b" stroke-width="1.8" stroke-dasharray="3,3"/>
+          <line x1="424" y1="424" x2="424" y2="408" stroke="#64748b" stroke-width="1.8" stroke-dasharray="3,3"/>
+          <line x1="692" y1="424" x2="692" y2="408" stroke="#64748b" stroke-width="1.8" stroke-dasharray="3,3"/>
+          <line x1="962" y1="424" x2="962" y2="408" stroke="#64748b" stroke-width="1.8" stroke-dasharray="3,3"/>
+        </svg>
+      </div>
+    </section>
+
+    <!-- Section 2: Core Capabilities -->
+    <section id="capabilities">
+      <div class="sec-head">
+        <span class="sec-tag">Capabilities</span>
+        <h2>六大核心工程能力</h2>
+        <p>所有模块均已完成工程化封装、单元测试覆盖与真实社区代码验证。</p>
+      </div>
+
+      <div class="grid-3">
+        <div class="feat-card">
+          <div class="feat-icon icon-blue">01</div>
+          <h3>离线深度静态审查</h3>
+          <p>按 6 阶段请求生命周期追踪跨文件调用链与不变量；严格区分 PR 引入缺陷与历史遗留；对依赖未证实运行期假设的边界禁止草率放行，自动转交动态复现裁决。</p>
+          <div class="pill-list">
+            <span class="pill">main.py</span>
+            <span class="pill">prompts.py</span>
+            <span class="pill">pr_sharding.py</span>
+          </div>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-icon icon-green">02</div>
+          <h3>自适应昇腾 CPU Mock（L1/L2/L3）</h3>
+          <p>无需真实 NPU 卡即可自动探测 CANN 环境编译 12 个假 .so 与 58 个算子；支持 L1 单元探针、L2 全 PR 仓 <code>before→patch→after</code> 闭环审计、L3 真实 <code>vllm serve</code> HTTP 推理。</p>
+          <div class="pill-list">
+            <span class="pill">rsi-mock</span>
+            <span class="pill">adapt_to_env.sh</span>
+            <span class="pill">v8.5 gate.json</span>
+          </div>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-icon icon-violet">03</div>
+          <h3>大模型自我迭代决策大脑</h3>
+          <p>内外循环共享元决策代理：读取评分、诊断与失败案例后，自主决定 <code>NO_OP</code>、<code>DYNAMIC_VERIFY_FIRST</code>、<code>RULE_EVOLVE</code>、<code>CODE_EVOLVE</code> 或 <code>JOINT_EVOLVE</code>，不再依赖写死脚本。</p>
+          <div class="pill-list">
+            <span class="pill">decide_evolution_strategy</span>
+            <span class="pill">run_autonomous_evolution</span>
+          </div>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-icon icon-amber">04</div>
+          <h3>规则层 + 代码层双层安全进化</h3>
+          <p>规则层内置演化必要性门与 <code>SKIP/MERGE/ADD</code> 中英文语义去重（防规则膨胀与模型名/类名过拟合）；代码层在隔离 <code>git worktree</code> 生成补丁，硬白名单严禁触碰打分器与门禁。</p>
+          <div class="pill-list">
+            <span class="pill">evolve-code</span>
+            <span class="pill">CODE_EVOLUTION_ALLOWLIST</span>
+          </div>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-icon icon-rose">05</div>
+          <h3>PR 级 + Defect 级双层打分</h3>
+          <p>支持复合修复 PR 拆分为多缺陷 <code>defects[]</code> 精细计分，同时识别经动态复现证实的额外真 0-day 为 <code>EXTRA_REAL_BUG</code>，不再误判为误报，为门禁提供高信噪比反馈。</p>
+          <div class="pill-list">
+            <span class="pill">benchmark_suite.py</span>
+            <span class="pill">defect_recall</span>
+            <span class="pill">EXTRA_REAL_BUG</span>
+          </div>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-icon icon-blue">06</div>
+          <h3>零 API Key 跨机自动协同</h3>
+          <p>支持 <code>--remote-mock host:container</code> 一键协同：本机侧执行大模型推理与门禁决策，远端 ARM64 容器自动同步代码、跑完 <code>rsi-mock</code> 复现并回传 <code>v8.5 gate.json</code>。</p>
+          <div class="pill-list">
+            <span class="pill">inner_loop.py</span>
+            <span class="pill">auto_repro.py</span>
+            <span class="pill">--executor auto</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Real Benchmark & Production Findings -->
+    <section id="results">
+      <div class="sec-head">
+        <span class="sec-tag">Verified Results</span>
+        <h2>真实社区实测数据与 0-day 战果</h2>
+        <p>所有评测均在 <code>vllm-project/vllm-ascend</code> 真实历史 PR 上完全离线（<code>--community off</code>）盲测获得。</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin:0 0 14px; font-size:16.5px;">100-PR 同题库离线盲测对比（Gen 3 vs Gen 4）</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>核心指标</th>
+                <th>Gen 3 基线</th>
+                <th>Gen 4 最新版（100/100）</th>
+                <th>变化</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>正样本精确召回（50 PR）</td>
+                <td>62.0%（31/50）</td>
+                <td><span class="num-up">66.0%（33/50）</span></td>
+                <td><span class="num-up">+4.0%</span></td>
+              </tr>
+              <tr>
+                <td>有效缺陷拦截率（含兄弟文件真 Bug）</td>
+                <td>70.0%（35/50）</td>
+                <td><span class="num-up">72.0%（36/50）</span></td>
+                <td><span class="num-up">+2.0%</span></td>
+              </tr>
+              <tr>
+                <td>负对照原始拦截数（50 PR）</td>
+                <td>9（41 放行）</td>
+                <td><span class="num-up">8（42 放行，含 5 已证 0-day）</span></td>
+                <td><span class="num-up">误报下降</span></td>
+              </tr>
+              <tr>
+                <td>收敛率 / 平均轮次 / 控制器错误</td>
+                <td>99% / 24.49 轮 / 244</td>
+                <td><span class="num-up">100% / 23.07 轮 / 243</span></td>
+                <td><span class="num-up">全面更优</span></td>
+              </tr>
+            </tbody>
+          </table>
+          <p style="margin:12px 0 0; font-size:12.5px; color:var(--ink-light);">
+            注：Gen 3 与 Gen 4 均在完全相同的 100-PR 题库、同模型（<code>gemini-4-neon-medium</code>）、全离线（<code>--community off</code>）条件下跑满 100/100（0 失败）。
+          </p>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 14px; font-size:16.5px;">关键能力实测达标率</h3>
+          <div class="bar-group">
+            <div>
+              <div class="bar-item-head">
+                <span>负对照真实特异性（扣除已证实 0-day）</span>
+                <span class="num-up">94% – 100%</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill bar-green" style="width:97%"></div></div>
+            </div>
+            <div>
+              <div class="bar-item-head">
+                <span>100-PR 批量自动收敛率（Gen 4）</span>
+                <span class="num-up">100.0%（100 / 100）</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill bar-blue" style="width:100%"></div></div>
+            </div>
+            <div>
+              <div class="bar-item-head">
+                <span>社区 0-day CPU Mock 闭环复现率（before→after）</span>
+                <span class="num-up">100%（8 / 8）</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill bar-green" style="width:100%"></div></div>
+            </div>
+            <div>
+              <div class="bar-item-head">
+                <span>L3 真实 vllm serve HTTP 压测通过率（修复后）</span>
+                <span class="num-violet">100%（6 / 6 · 200 OK）</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill bar-violet" style="width:100%"></div></div>
+            </div>
+            <div>
+              <div class="bar-item-head">
+                <span>核心框架单元测试通过率</span>
+                <span class="num-good">100%（133 / 133）</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill bar-blue" style="width:100%"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:18px;">
+        <h3 style="margin:0 0 12px; font-size:16.5px;">代表性真实缺陷捕获与动态复现案例</h3>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:18%;">案例类型</th>
+              <th style="width:22%;">目标 PR / 组件</th>
+              <th style="width:38%;">捕获的真实根因</th>
+              <th style="width:22%;">验证凭证</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>离线盲测精准命中</strong></td>
+              <td><code>vllm-ascend#22488</code><br><code>pool_worker.py:1808</code></td>
+              <td>完全离线 11 轮即精准定位：KVPool 同步 GET 前的流同步仅限定 <code>mooncake</code> 后端，遗漏同级 <code>memcache</code> 导致块清零竞态覆盖（社区后续 <code>#23195</code> 修复的同一根因）。</td>
+              <td><code>rsi-mock</code> 实测 <code>before=CONFIRMED → after=NOT_TRIGGERED</code>，<code>v8.5 gate.json</code> 0 信号</td>
+            </tr>
+            <tr>
+              <td><strong>社区未修 0-day 批量挖掘</strong></td>
+              <td><code>#22394, #22742, #22453, #21414, #22517, #23017, #22201, #22172</code></td>
+              <td>在被标注为“干净负对照”的社区已合入 PR 中，独立发现 8 个真实未修复稳定性缺陷（空指针、并发状态竞态、清理泄漏、越界等）。</td>
+              <td>L1/L2 <code>rsi-mock</code> 8/8 全量复现 <code>CONFIRMED → FIXED</code>，<code>v8.5 gate</code> 全绿</td>
+            </tr>
+            <tr>
+              <td><strong>L3 真实服务实弹抓 Bug</strong></td>
+              <td><code>vllm-ascend 0.25.1</code><br><code>block_table.py:178</code></td>
+              <td>在纯 CPU 容器内以 35MB 稀疏假权重拉起真实 <code>vllm serve</code>，第 2 条长前缀 HTTP 请求直接抓出 <code>compress_ratio</code> 缩放越界（<code>IndexError</code> → HTTP 500）。</td>
+              <td>2 行修复补丁重跑后 6/6 <code>/v1/completions</code> 全部 <code>200 OK</code>，0 违约</td>
+            </tr>
+            <tr>
+              <td><strong>代码层自主进化验证</strong></td>
+              <td><code>vllm-ascend#17913</code><br><code>kda_state_copy_plan.py</code></td>
+              <td>Gen 3 曾因归因过严将其误标 <code>pre_existing</code> 放行；系统自主生成 <code>prompts.py</code> 补丁后，9 轮 0 错将其由 <code>MISS</code> 翻转为 <code>HIT (introduced_by_pr)</code>。</td>
+              <td>隔离 <code>git worktree</code> 133 单测 + A/B 对比 <code>FP=0</code> 晋升 Gen 4</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 4: Evolution & Safety -->
+    <section id="evolution">
+      <div class="sec-head">
+        <span class="sec-tag">Evolution &amp; Governance</span>
+        <h2>代际演进历程与防作弊安全护栏</h2>
+        <p>每一次代际升级均经过客观量化 A/B 对比与确定性门禁审核，不达标候选自动回滚，确保系统“只进不退”。</p>
+      </div>
+
+      <div class="timeline" style="margin-bottom:22px;">
+        <div class="gen-card">
+          <span class="gen-tag">Gen 1</span>
+          <h4>基础闭环建立</h4>
+          <p>沉淀首批 3 条跨模块域无关规则（异步队列排空、切片去重、同级请求头透传），打通基础单测与评分账本。</p>
+        </div>
+        <div class="gen-card">
+          <span class="gen-tag">Gen 2</span>
+          <h4>盲测经验扩充</h4>
+          <p>新增 4 条经 Mock 验证的通用规则（抢占全序列恢复、哑条目余量保护、兄弟清理空值保护等），规则库达 7 条。</p>
+        </div>
+        <div class="gen-card">
+          <span class="gen-tag">Gen 3</span>
+          <h4>分片调度与误报清零</h4>
+          <p>引入 PR 智能分片、EOF 软截断、传输错误隔离与严格归因门；10-PR A/B 召回 <code>33%→67%</code>、误报 <code>7→0</code>、错误 <code>-74%</code>。</p>
+        </div>
+        <div class="gen-card current">
+          <span class="gen-tag">Gen 4 · 当前</span>
+          <h4>双层自主进化闭环</h4>
+          <p>接入大模型自我迭代决策大脑、<code>evolve-code</code> 白名单代码自进化、L1/L2/L3 自动复现与双层打分；100-PR 召回升至 <code>66.0%</code>。</p>
+        </div>
+      </div>
+
+      <div class="guard-list">
+        <div class="guard-item">
+          <strong>防作弊白名单（Anti-Reward-Hacking）</strong>
+          <span>代码层自进化严格限定在策略/提示词/调度白名单内（<code>prompts.py</code>、<code>convergence.py</code>、<code>pr_sharding.py</code> 等），硬禁止触碰打分器、门禁与测试代码，杜绝“改卷子拿满分”。</span>
+        </div>
+        <div class="guard-item">
+          <strong>隔离执行与原子回滚（Zero-Pollution）</strong>
+          <span>代码补丁先在独立 <code>git worktree</code> 跑全量 133 单测与 A/B 集；规则候选先写隔离副本；任何指标回退（如 <code>FP &gt; 0</code> 或召回下降）自动拒绝并保留主分支零污染。</span>
+        </div>
+        <div class="guard-item">
+          <strong>反过拟合与语义去重（SKIP / MERGE / ADD）</strong>
+          <span>硬拦截具体模型名与 <code>CamelCase</code> 类名，强制沉淀通用结构机制；入库前先过必要性门与语义相似度去重，防止规则库无限膨胀稀释注意力。</span>
+        </div>
+        <div class="guard-item">
+          <strong>确定性动态证据审计（v8.5 Gate）</strong>
+          <span>所有动态复现必须在隔离仓库副本完成 <code>before_fix=CONFIRMED → patch → after_fix=NOT_TRIGGERED</code>，并通过 <code>rsi-mock</code> v8.5 审计器（0 BLOCKER / 0 WEAK）。</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Next Steps Roadmap -->
+    <section id="roadmap">
+      <div class="sec-head">
+        <span class="sec-tag">Next Steps · Roadmap to 95%</span>
+        <h2>下一步演进规划：全面接入 <code>rsi-mock</code>，持续自迭代冲击 95% 召回</h2>
+        <p>针对当前 100-PR 纯静态盲测剩余约 28% 的漏报（边界过度反证 + 闭源 CANN/运行期约束），通过“动态 Mock 全面接入 + 大模型多代持续自迭代”分三阶段推进至 <strong>≥ 95% 有效召回且保持接近 0% 误报</strong>。</p>
+      </div>
+
+      <div class="grid-3">
+        <div class="feat-card" style="border-top: 4px solid #2563eb;">
+          <div class="feat-icon icon-blue">P1</div>
+          <h3>外循环全面接入 <code>rsi-mock</code>（72% → ~85%）</h3>
+          <p>在 100-PR 外循环中正式启用 <code>--remote-mock</code> 自动协同：将所有 <code>blocked(runtime_evidence)</code> 与高风险边界 <code>refuted</code> 怀疑项自动送入 <code>rsi-mock</code>（L1/L2/L3）跑真实边界输入，用实测结果替代纯静态“脑补反证”，重点收回边界放行漏报。</p>
+          <div class="pill-list">
+            <span class="pill">--remote-mock</span>
+            <span class="pill">L1/L2/L3 自动升级</span>
+            <span class="pill">消除过度反证</span>
+          </div>
+        </div>
+
+        <div class="feat-card" style="border-top: 4px solid #7c3aed;">
+          <div class="feat-icon icon-violet">P2</div>
+          <h3>CANN 算子契约沉淀 + 多代自主迭代（~85% → ~92%）</h3>
+          <p>将高频闭源 CANN 算子与硬件规格约束（如 buffer API、shape/stride、host-check）持续沉淀到 <code>rsi-mock</code> 算子契约库；每批跑完自动触发 <code>self_iterate.py autonomous</code>，由大模型自主决策改规则层或白名单代码层，经隔离 <code>git worktree</code> 门禁滚动进化至 Gen 5 / Gen 6+。</p>
+          <div class="pill-list">
+            <span class="pill">CANN host-check</span>
+            <span class="pill">autonomous 决策</span>
+            <span class="pill">Gen 4 → Gen N</span>
+          </div>
+        </div>
+
+        <div class="feat-card" style="border-top: 4px solid #059669;">
+          <div class="feat-icon icon-green">P3</div>
+          <h3>多缺陷拆题 + 无人值守滚动闭环（~92% → 95%+）</h3>
+          <p>升级 <code>mine-git</code> 自动拆解复合修复 PR 的 <code>defects[]</code> 多缺陷考题，结合动态复现自动回填 <code>EXTRA_REAL_BUG</code> 与定时滚动盲测，在持续新增的社区真实 PR 上实现 <strong>≥ 95% 有效召回 + 零误报退化</strong> 的全自动自进化闭环。</p>
+          <div class="pill-list">
+            <span class="pill">defects[] 自动拆题</span>
+            <span class="pill">定时外循环</span>
+            <span class="pill">目标 ≥ 95%</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Quick Start -->
+    <section id="usage">
+      <div class="sec-head">
+        <span class="sec-tag">Operations</span>
+        <h2>统一运行入口（内循环 / 外循环 / 跨机协同）</h2>
+        <p>所有能力均收敛为标准化 CLI 命令，支持本机零 API Key 与服务器容器自动协同。</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <p class="cmd-title">1. 单仓库 / 单 PR 一键内循环（本机推理 + 远程 rsi-mock 自动协同）</p>
+          <pre>python3 rsi-analysis/inner_loop.py /path/to/target_repo \
+  --work-dir reports/inner_loop_run \
+  --remote-mock server182:gq-vllm-backup \
+  --provider antigravity \
+  --model gemini-4-neon-medium \
+  --community off</pre>
+        </div>
+
+        <div class="card">
+          <p class="cmd-title">2. 无人值守目标驱动外循环（接入 rsi-mock，自动迭代至 ≥ 95% 召回）</p>
+          <pre>caffeinate -i python3 rsi-analysis/outer_loop.py \
+  --suite reports/batch_100pr/suite_100pr.json \
+  --work-dir reports/outer_goal_95 \
+  --target-recall 0.95 \
+  --remote-mock server182:gq-vllm-backup \
+  --provider antigravity --model gemini-4-neon-medium --workers 4</pre>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer>
+    RSI (Recursive Self-Improvement) · 仓库 <code>ggg-s/rsi</code> · 版本 <code>Gen 4 (b7563f7)</code> · 生成日期 2026-11-27
+  </footer>
+
+</body>
+</html>

@@ -381,6 +381,7 @@ def run_inner_loop(
             if (HERE.parent / "rsi-mock/mock-hardening").is_dir()
             else None
         )
+        effective_promote = strategy_decision.get("promotion_mode", "IMMEDIATE") == "IMMEDIATE"
         gate_res = evaluate_gate(
             methods_base,
             methods_store,
@@ -392,13 +393,23 @@ def run_inner_loop(
             mock_gate_path=mock_gate_path,
             mock_hardening_root=effective_hardening_root,
             run_tests=run_tests,
-            promote=True,
+            promote=effective_promote,
             log_path=log_path,
         )
         round_record["gate"] = gate_res
+        if gate_res["passed"] and not effective_promote:
+            staged_dir = round_dir / "staged_candidate"
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(candidate_store, staged_dir / "learned_methods.json")
+            if patch_path is not None and patch_path.is_file():
+                shutil.copy2(patch_path, staged_dir / "code.patch")
+            round_record["staged_dir"] = str(staged_dir)
         rounds.append(round_record)
 
         if gate_res["passed"]:
+            if not effective_promote:
+                stop_reason = "staged_candidate_for_batch_regression"
+                break
             if gate_res.get("generation") is not None:
                 promoted_generations.append(int(gate_res["generation"]))
             if candidate_score["false_positives"] == 0 and not candidate_score["missed_confirmed"]:

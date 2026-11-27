@@ -519,6 +519,10 @@ def run_suite_batch(
     workers: int = 4,
     max_turns: int = 0,
     methods_store: Path | None = None,
+    verify_mock: bool = False,
+    remote_mock: str | None = None,
+    remote_workspace_host: str = "/root/gq_workspace",
+    remote_workspace_container: str = "/workspace",
 ) -> dict:
     """Run all cases in a benchmark suite in parallel (resumable), grading and diagnosing incrementally."""
     from self_iterate import diagnose_runs
@@ -604,9 +608,33 @@ def run_suite_batch(
         gt_files = (case.get("ground_truth") or {}).get("prod_files") or (case.get("ground_truth") or {}).get("overlap_files") or []
         case_timeout = 3600 if len(gt_files) > 6 or case.get("kind") == "pr_positive" else 1800
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=case_timeout)
+        mock_verified_path: Path | None = None
+        if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            rep_path.write_text(proc.stdout, encoding="utf-8")
+            if (verify_mock or remote_mock) and case.get("repo_path"):
+                try:
+                    from auto_repro import verify_report
+                    repro_res = verify_report(
+                        report_path=rep_path,
+                        target_repo=Path(case["repo_path"]),
+                        out_dir=out_dir / "repro" / cid,
+                        target_name=cid,
+                        executor="auto",
+                        remote_mock=remote_mock,
+                        remote_workspace_host=remote_workspace_host,
+                        remote_workspace_container=remote_workspace_container,
+                        provider=provider,
+                        model_name=model,
+                    )
+                    vpath = Path(repro_res["verified_report"])
+                    if vpath.is_file():
+                        rep_path.write_text(vpath.read_text(encoding="utf-8"), encoding="utf-8")
+                        mock_verified_path = vpath
+                except Exception as exc:  # noqa: BLE001 - dynamic mock verification must never crash batch
+                    with lock:
+                        state["errors"].append({"case_id": cid, "mock_repro_warning": str(exc)[-300:]})
         with lock:
-            if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
-                rep_path.write_text(proc.stdout, encoding="utf-8")
+            if proc.returncode == 0 and rep_path.is_file():
                 state["completed"] += 1
             else:
                 state["failed"] += 1
@@ -659,6 +687,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--workers", type=int, default=4)
     p_run.add_argument("--max-turns", type=int, default=0, help="Optional per-PR turn cap (default: 0, disabled for self-convergence)")
     p_run.add_argument("--methods-store", type=Path, help="Optional isolated learned_methods.json for A/B candidate runs")
+    p_run.add_argument("--verify-mock", action="store_true", help="Run auto_repro dynamic verification after each PR report")
+    p_run.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock execution (e.g. server182:gq-vllm-backup)")
+    p_run.add_argument("--remote-workspace-host", default="/root/gq_workspace")
+    p_run.add_argument("--remote-workspace-container", default="/workspace")
 
     p_grade = sub.add_parser("grade", help="Grade existing blind report JSONs against a benchmark suite JSON")
     p_grade.add_argument("--suite", type=Path, required=True)
@@ -701,6 +733,10 @@ def main(argv: list[str] | None = None) -> int:
             workers=args.workers,
             max_turns=args.max_turns,
             methods_store=args.methods_store,
+            verify_mock=args.verify_mock,
+            remote_mock=args.remote_mock,
+            remote_workspace_host=args.remote_workspace_host,
+            remote_workspace_container=args.remote_workspace_container,
         )
         print(json.dumps({"progress": res["progress"], "recall": res["scorecard"]["recall"],
                           "false_positives": res["scorecard"]["false_positives"],
