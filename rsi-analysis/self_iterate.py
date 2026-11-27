@@ -1246,6 +1246,252 @@ def auto_escalate_evolution(
     }
 
 
+EVOLUTION_STRATEGIES: tuple[str, ...] = (
+    "NO_OP",
+    "DYNAMIC_VERIFY_FIRST",
+    "RULE_EVOLVE",
+    "CODE_EVOLVE",
+    "JOINT_EVOLVE",
+)
+
+
+def _build_strategy_decider(provider: str, model_name: str | None):
+    """Build an LLM meta-decision agent that inspects evidence and decides HOW RSI should self-iterate."""
+    if provider == "antigravity":
+        from antigravity_model import AntigravityModel
+        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180)
+    elif provider == "codex":
+        from codex_model import CodexModel
+        model = CodexModel(model_name, timeout=180)
+    else:
+        from main import ChatModel
+        model = ChatModel(
+            os.getenv("RSI_MODEL_URL", ""),
+            model_name or os.getenv("RSI_MODEL", ""),
+            os.getenv("RSI_API_KEY"),
+            timeout=120,
+        )
+
+    sys_prompt = (
+        "You are the RSI Meta-Decision Agent governing both inner-loop and outer-loop self-iteration.\n"
+        "Given objective scorecards, diagnosis, failure cases, existing learned methods, and the allowlisted "
+        "strategy source files, decide the single best next self-improvement action:\n"
+        "- 'NO_OP': current methods/code already cover the findings cleanly with 0 FP and no actionable gap.\n"
+        "- 'DYNAMIC_VERIFY_FIRST': findings are ambiguous boundary/runtime assumptions that should be "
+        "verified in rsi-mock before modifying rules or code.\n"
+        "- 'RULE_EVOLVE': failure is a new structural defect pattern or missing countercheck best solved by "
+        "adding/merging a domain-agnostic refinement in learned_methods.json.\n"
+        "- 'CODE_EVOLVE': failure is caused by attribution policy, prompt directives, convergence/repair flow, "
+        "or sharding/lifecycle logic — select 1..2 files from `allowed_code_files`.\n"
+        "- 'JOINT_EVOLVE': both a new structural rule AND a strategy code/prompt fix are genuinely needed.\n"
+        "Return ONLY a raw JSON object:\n"
+        '{"strategy": "NO_OP|DYNAMIC_VERIFY_FIRST|RULE_EVOLVE|CODE_EVOLVE|JOINT_EVOLVE", '
+        '"rationale": "concise root-cause explanation", '
+        '"target_files": ["rsi-analysis/prompts.py"], '
+        '"focus_guidance": "concrete domain-agnostic instruction for the chosen executor(s)"}.'
+    )
+
+    def _decide(context: dict) -> dict:
+        raw = model.respond([
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+        ])
+        parsed = json.loads(_unwrap_json_envelope(raw))
+        if not isinstance(parsed, dict) or not parsed.get("strategy"):
+            raise ValueError("Strategy decider must return a JSON object containing 'strategy'")
+        return parsed
+
+    return _decide
+
+
+def decide_evolution_strategy(
+    *,
+    scorecard: dict | None = None,
+    diagnosis: dict | None = None,
+    failure_cases: list[dict] | None = None,
+    existing_refinements: list[dict] | None = None,
+    allowlist: frozenset[str] = CODE_EVOLUTION_ALLOWLIST,
+    decider=None,
+    provider: str = "antigravity",
+    model_name: str | None = None,
+) -> dict:
+    """Ask the LLM meta-decision agent how to self-iterate, enforcing deterministic allowlist/enum sanitization."""
+    context = {
+        "scorecard": scorecard or {},
+        "diagnosis": diagnosis or {},
+        "failure_cases": failure_cases or [],
+        "existing_refinements": [
+            {"method_id": e.get("method_id"), "id": e.get("id"), "phases": e.get("phases"), "when": e.get("when")}
+            for e in (existing_refinements or [])
+        ],
+        "allowed_code_files": sorted(allowlist),
+    }
+    decide_fn = decider or _build_strategy_decider(provider, model_name)
+    raw_decision = decide_fn(context)
+
+    strategy = str(raw_decision.get("strategy") or "NO_OP").strip().upper()
+    if strategy not in EVOLUTION_STRATEGIES:
+        strategy = "NO_OP"
+
+    raw_files = raw_decision.get("target_files") or []
+    sanitized_files = [
+        str(p).strip() for p in raw_files
+        if isinstance(p, str) and str(p).strip() in allowlist
+    ]
+    if strategy in ("CODE_EVOLVE", "JOINT_EVOLVE") and not sanitized_files:
+        sanitized_files = [
+            f for f in ("rsi-analysis/prompts.py", "rsi-analysis/convergence.py")
+            if f in allowlist
+        ] or sorted(allowlist)[:2]
+
+    return {
+        "strategy": strategy,
+        "rationale": str(raw_decision.get("rationale") or "").strip(),
+        "target_files": sanitized_files,
+        "focus_guidance": str(raw_decision.get("focus_guidance") or "").strip(),
+    }
+
+
+def run_autonomous_evolution(
+    *,
+    repo_root: Path,
+    methods_base: Path,
+    current_store: Path,
+    work_dir: Path,
+    report_path: Path | None = None,
+    manifest_path: Path | None = None,
+    target: str | None = None,
+    baseline_score: dict | None = None,
+    baseline_suite: dict | None = None,
+    diagnosis: dict | None = None,
+    failure_cases: list[dict] | None = None,
+    mock_gate_path: Path | None = None,
+    mock_hardening_root: Path | None = None,
+    decider=None,
+    rule_proposer=None,
+    code_proposer=None,
+    candidate_evaluator=None,
+    provider: str = "antigravity",
+    model_name: str | None = None,
+    run_tests: bool = True,
+    promote: bool = True,
+    log_path: Path | None = None,
+) -> dict:
+    """LLM-driven autonomous self-iteration engine shared by inner & outer loops."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    existing = MethodLibrary(methods_base, current_store).load() if current_store.is_file() else []
+    eff_score = baseline_suite or baseline_score
+    if eff_score is None and report_path and manifest_path and report_path.is_file() and manifest_path.is_file():
+        eff_score = score_run(report_path, manifest_path, target=target)
+    if diagnosis is None and report_path and report_path.is_file():
+        diagnosis = diagnose_runs([report_path], suite_scorecard=baseline_suite)
+
+    decision = decide_evolution_strategy(
+        scorecard=eff_score,
+        diagnosis=diagnosis,
+        failure_cases=failure_cases,
+        existing_refinements=existing,
+        decider=decider,
+        provider=provider,
+        model_name=model_name,
+    )
+    strategy = decision["strategy"]
+    if strategy in ("NO_OP", "DYNAMIC_VERIFY_FIRST"):
+        return {
+            "decision": decision,
+            "rule_evolution": None,
+            "code_evolution": None,
+            "gate": None,
+            "promoted": False,
+        }
+
+    cand_store = work_dir / "candidate_learned_methods.json"
+    if current_store.is_file():
+        shutil.copy2(current_store, cand_store)
+    else:
+        cand_store.write_text("[]\n", encoding="utf-8")
+
+    rule_res: dict | None = None
+    code_res: dict | None = None
+    patch_path: Path | None = None
+
+    if strategy in ("RULE_EVOLVE", "JOINT_EVOLVE"):
+        if report_path and manifest_path and report_path.is_file() and manifest_path.is_file():
+            rule_res = reflect_and_evolve(
+                report_path=report_path,
+                manifest_path=manifest_path,
+                methods_base=methods_base,
+                current_store=current_store,
+                candidate_store=cand_store,
+                target=target,
+                proposer=rule_proposer,
+                provider=provider,
+                model_name=model_name,
+            )
+
+    if strategy in ("CODE_EVOLVE", "JOINT_EVOLVE"):
+        guided_cases = list(failure_cases or [])
+        if decision["focus_guidance"]:
+            guided_cases.append({"meta_decision_guidance": decision["focus_guidance"]})
+        patch_out = work_dir / "autonomous_code.patch"
+        code_res = evolve_code_patch(
+            repo_root=repo_root,
+            target_files=decision["target_files"],
+            out_patch_path=patch_out,
+            diagnosis=diagnosis,
+            failure_cases=guided_cases,
+            proposer=code_proposer,
+            provider=provider,
+            model_name=model_name,
+            run_tests=run_tests,
+        )
+        if code_res["passed"] and code_res.get("patch_path"):
+            patch_path = Path(code_res["patch_path"])
+        elif strategy == "CODE_EVOLVE":
+            return {
+                "decision": decision,
+                "rule_evolution": rule_res,
+                "code_evolution": code_res,
+                "gate": None,
+                "promoted": False,
+            }
+
+    # Evaluate candidate (if evaluator callback provided) and pass through deterministic iron-clad gate
+    cand_score = baseline_score
+    cand_suite = None
+    if candidate_evaluator is not None:
+        eval_out = candidate_evaluator(cand_store, patch_path)
+        if isinstance(eval_out, dict):
+            if "total_cases" in eval_out:
+                cand_suite = eval_out
+            else:
+                cand_score = eval_out
+
+    gate_res = evaluate_gate(
+        methods_base,
+        current_store,
+        cand_store,
+        baseline_score=baseline_score,
+        candidate_score=cand_score,
+        baseline_suite=baseline_suite,
+        candidate_suite=cand_suite,
+        worktree_patch=patch_path,
+        repo_root=repo_root,
+        mock_gate_path=mock_gate_path,
+        mock_hardening_root=mock_hardening_root,
+        run_tests=run_tests,
+        promote=promote,
+        log_path=log_path,
+    )
+    return {
+        "decision": decision,
+        "rule_evolution": rule_res,
+        "code_evolution": code_res,
+        "gate": gate_res,
+        "promoted": bool(gate_res.get("decision") == "promoted"),
+    }
+
+
 def read_history(log_path: Path) -> list[dict]:
     if not log_path.is_file():
         return []
@@ -1322,6 +1568,25 @@ def main(argv: list[str] | None = None) -> int:
 
     p_hist = sub.add_parser("history", help="Print evolution ledger from iteration_log.jsonl")
     p_hist.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
+
+    p_auto_llm = sub.add_parser("autonomous", help="LLM-decided autonomous self-iteration (NO_OP / RULE / CODE / JOINT) + deterministic gate")
+    p_auto_llm.add_argument("--work-dir", type=Path, required=True)
+    p_auto_llm.add_argument("--repo-root", type=Path, default=HERE.parent)
+    p_auto_llm.add_argument("--report", type=Path, help="Optional single-target report JSON")
+    p_auto_llm.add_argument("--manifest", type=Path, help="Optional manifest.tsv")
+    p_auto_llm.add_argument("--target", help="Optional target filter in manifest.tsv")
+    p_auto_llm.add_argument("--baseline-suite", type=Path, help="Optional suite scorecard JSON")
+    p_auto_llm.add_argument("--diagnosis", type=Path, help="Optional diagnosis JSON")
+    p_auto_llm.add_argument("--failure-cases", type=Path, help="Optional failure cases JSON")
+    p_auto_llm.add_argument("--mock-gate", type=Path, help="Optional rsi-mock v8.5+ gate.json")
+    p_auto_llm.add_argument("--mock-hardening-root", type=Path)
+    p_auto_llm.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
+    p_auto_llm.add_argument("--model", help="Model name for meta-decision and evolution")
+    p_auto_llm.add_argument("--methods-base", type=Path, default=HERE / "methods.json")
+    p_auto_llm.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
+    p_auto_llm.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
+    p_auto_llm.add_argument("--skip-tests", action="store_true")
+    p_auto_llm.add_argument("--promote", action="store_true")
 
     p_auto = sub.add_parser("auto", help="Run score -> evolve -> gate --promote in one background-friendly pass")
     p_auto.add_argument("--report", type=Path, required=True)
@@ -1430,6 +1695,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["passed"] else 1
+
+    if args.command == "autonomous":
+        base_su = json.loads(args.baseline_suite.read_text(encoding="utf-8")) if args.baseline_suite and args.baseline_suite.is_file() else None
+        diag_doc = json.loads(args.diagnosis.read_text(encoding="utf-8")) if args.diagnosis and args.diagnosis.is_file() else None
+        fc_doc = json.loads(args.failure_cases.read_text(encoding="utf-8")) if args.failure_cases and args.failure_cases.is_file() else None
+        res = run_autonomous_evolution(
+            repo_root=args.repo_root,
+            methods_base=args.methods_base,
+            current_store=args.methods_store,
+            work_dir=args.work_dir,
+            report_path=args.report,
+            manifest_path=args.manifest,
+            target=args.target,
+            baseline_suite=base_su,
+            diagnosis=diag_doc,
+            failure_cases=fc_doc,
+            mock_gate_path=args.mock_gate,
+            mock_hardening_root=args.mock_hardening_root,
+            provider=args.provider,
+            model_name=args.model,
+            run_tests=not args.skip_tests,
+            promote=args.promote,
+            log_path=args.log,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if (res.get("gate") is None or res["gate"].get("passed")) else 1
 
     if args.command == "auto":
         if args.mock_gate is not None:

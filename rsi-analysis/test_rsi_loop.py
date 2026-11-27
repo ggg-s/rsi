@@ -639,6 +639,64 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertEqual(esc["gate"]["decision"], "promoted")
         self.assertIn("POLICY = 'v4'", pr_file.read_text(encoding="utf-8"))
 
+    def test_llm_strategy_decision_and_autonomous_evolution(self) -> None:
+        import subprocess
+        from self_iterate import decide_evolution_strategy, run_autonomous_evolution
+
+        # 1. Decider tries to touch disallowed grader file -> deterministic sanitizer strips it!
+        dec = decide_evolution_strategy(
+            scorecard={"recall": 0.6, "false_positives": 1},
+            decider=lambda ctx: {
+                "strategy": "CODE_EVOLVE",
+                "rationale": "Fix attribution policy in prompts.py",
+                "target_files": ["rsi-analysis/self_iterate.py", "rsi-analysis/prompts.py"],
+                "focus_guidance": "Tighten amplified_by_pr evidence requirement.",
+            },
+        )
+        self.assertEqual(dec["strategy"], "CODE_EVOLVE")
+        self.assertEqual(dec["target_files"], ["rsi-analysis/prompts.py"])
+
+        # 2. Full autonomous evolution (outer-loop style) -> LLM decides CODE_EVOLVE -> gate promotes & applies
+        repo = self.root / "auto_evo_repo"
+        (repo / "rsi-analysis").mkdir(parents=True)
+        pr_file = repo / "rsi-analysis" / "prompts.py"
+        pr_file.write_text("POLICY = 'old'\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@rsi.local"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "RSI Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+        live_store = self.root / "auto_evo_live.json"
+        live_store.write_text("[]\n", encoding="utf-8")
+        base_suite = {"total_cases": 5, "recall": 0.2, "defect_recall": 0.2, "false_positives": 0, "total_controller_errors": 4}
+        cand_suite = {"total_cases": 5, "recall": 0.6, "defect_recall": 0.6, "false_positives": 0, "total_controller_errors": 5}
+
+        res = run_autonomous_evolution(
+            repo_root=repo,
+            methods_base=self.methods_base,
+            current_store=live_store,
+            work_dir=self.root / "auto_evo_work",
+            baseline_suite=base_suite,
+            decider=lambda ctx: {
+                "strategy": "CODE_EVOLVE",
+                "rationale": "Prompt attribution fix needed",
+                "target_files": ["rsi-analysis/prompts.py"],
+                "focus_guidance": "Upgrade policy to new.",
+            },
+            code_proposer=lambda ctx, err: {
+                "rationale": "upgrade prompts policy",
+                "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'old'", "replacement": "POLICY = 'new'"}],
+            },
+            candidate_evaluator=lambda store, patch: cand_suite,
+            run_tests=False,
+            promote=True,
+            log_path=self.root / "auto_evo_log.jsonl",
+        )
+        self.assertTrue(res["promoted"])
+        self.assertEqual(res["decision"]["strategy"], "CODE_EVOLVE")
+        self.assertIn("POLICY = 'new'", pr_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,13 +22,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable
 
 from auto_repro import verify_report
-from self_iterate import evaluate_gate, reflect_and_evolve, score_run
+from method_library import MethodLibrary
+from self_iterate import (
+    build_reflection_packet,
+    decide_evolution_strategy,
+    evaluate_gate,
+    evolve_code_patch,
+    reflect_and_evolve,
+    score_run,
+)
 
 HERE = Path(__file__).resolve().parent
 
@@ -123,6 +133,9 @@ def run_inner_loop(
     analyzer: Callable[[Path, Path, Path], Path] | None = None,
     repro_synthesizer=None,
     reflect_proposer=None,
+    strategy_decider=None,
+    code_proposer=None,
+    repo_root: Path | None = None,
 ) -> dict:
     """Execute the full inner-loop self-iteration cycle on a single local codebase."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -199,7 +212,9 @@ def run_inner_loop(
                 "inconclusive_ids": repro["inconclusive_ids"],
             },
             "baseline_score": baseline_score,
+            "strategy_decision": None,
             "reflection": None,
+            "code_evolution": None,
             "candidate_report": None,
             "candidate_score": None,
             "gate": None,
@@ -211,30 +226,151 @@ def run_inner_loop(
             rounds.append(round_record)
             break
 
-        # Stage 3: Reflection & candidate method adjustment
-        print(f"[inner_loop] round {iteration}/{max_iterations} stage 3/5: reflection & evolution", file=sys.stderr, flush=True)
-        candidate_store = round_dir / "candidate_learned_methods.json"
-        reflection = reflect_and_evolve(
-            report_path=verified_report_path,
-            manifest_path=manifest_path,
+        # Stage 3: LLM Meta-Decision -> RULE_EVOLVE / CODE_EVOLVE / JOINT_EVOLVE / NO_OP
+        print(f"[inner_loop] round {iteration}/{max_iterations} stage 3/5: LLM evolution decision & synthesis", file=sys.stderr, flush=True)
+        packet = build_reflection_packet(
+            verified_report_path,
+            manifest_path,
+            target=target_label,
             methods_base=methods_base,
             current_store=methods_store,
-            candidate_store=candidate_store,
-            target=target_label,
-            proposer=reflect_proposer,
-            provider=provider,
-            model_name=model_name,
-            max_attempts=max_reflect_attempts,
         )
-        round_record["reflection"] = reflection
-        if reflection.get("skipped") or not reflection.get("accepted"):
-            stop_reason = "no_new_refinements_accepted"
+        if strategy_decider is None and reflect_proposer is not None and code_proposer is None:
+            # Backward-compatible test harness default when only a rule proposer is injected
+            strategy_decision = {
+                "strategy": "RULE_EVOLVE",
+                "rationale": "rule_proposer_injected",
+                "target_files": [],
+                "focus_guidance": "",
+            }
+        else:
+            strategy_decision = decide_evolution_strategy(
+                scorecard=baseline_score,
+                diagnosis=packet.get("diagnosis"),
+                failure_cases=[
+                    *(packet.get("refuted_false_positives") or []),
+                    *(packet.get("confirmed_issues") or []),
+                ],
+                existing_refinements=MethodLibrary(methods_base, methods_store).load() if methods_store.is_file() else [],
+                decider=strategy_decider,
+                provider=provider,
+                model_name=model_name,
+            )
+        round_record["strategy_decision"] = strategy_decision
+        strategy = strategy_decision["strategy"]
+
+        if strategy in ("NO_OP", "DYNAMIC_VERIFY_FIRST"):
+            stop_reason = f"llm_decided_{strategy.lower()}"
             rounds.append(round_record)
             break
 
-        # Stage 4: Re-run static analysis with candidate_store & score against verified manifest
+        candidate_store = round_dir / "candidate_learned_methods.json"
+        if methods_store.is_file():
+            shutil.copy2(methods_store, candidate_store)
+        else:
+            candidate_store.write_text("[]\n", encoding="utf-8")
+
+        reflection: dict | None = None
+        code_evo: dict | None = None
+        patch_path: Path | None = None
+
+        if strategy in ("RULE_EVOLVE", "JOINT_EVOLVE"):
+            reflection = reflect_and_evolve(
+                report_path=verified_report_path,
+                manifest_path=manifest_path,
+                methods_base=methods_base,
+                current_store=methods_store,
+                candidate_store=candidate_store,
+                target=target_label,
+                proposer=reflect_proposer,
+                provider=provider,
+                model_name=model_name,
+                max_attempts=max_reflect_attempts,
+            )
+            round_record["reflection"] = reflection
+            if strategy == "RULE_EVOLVE" and (reflection.get("skipped") or not reflection.get("accepted")):
+                stop_reason = "no_new_refinements_accepted"
+                rounds.append(round_record)
+                break
+
+        if strategy in ("CODE_EVOLVE", "JOINT_EVOLVE"):
+            eff_repo_root = repo_root or HERE.parent
+            patch_out = round_dir / "candidate_code.patch"
+            guided_failures = [
+                *(packet.get("refuted_false_positives") or []),
+                *(packet.get("confirmed_issues") or []),
+            ]
+            if strategy_decision.get("focus_guidance"):
+                guided_failures.append({"meta_decision_guidance": strategy_decision["focus_guidance"]})
+            code_evo = evolve_code_patch(
+                repo_root=eff_repo_root,
+                target_files=strategy_decision["target_files"],
+                out_patch_path=patch_out,
+                diagnosis=packet.get("diagnosis"),
+                failure_cases=guided_failures,
+                proposer=code_proposer,
+                provider=provider,
+                model_name=model_name,
+                run_tests=run_tests,
+            )
+            round_record["code_evolution"] = code_evo
+            if code_evo["passed"] and code_evo.get("patch_path"):
+                patch_path = Path(code_evo["patch_path"])
+            elif strategy == "CODE_EVOLVE":
+                stop_reason = "code_evolution_failed"
+                rounds.append(round_record)
+                break
+
+        # Stage 4: Re-run static analysis with candidate_store (and isolated worktree if code patch present)
         print(f"[inner_loop] round {iteration}/{max_iterations} stage 4/5: candidate re-analysis", file=sys.stderr, flush=True)
-        candidate_report = _run_analyzer(candidate_store, round_dir / "candidate_report.json")
+        if patch_path is not None and analyzer is None:
+            eff_repo_root = repo_root or HERE.parent
+            with TemporaryDirectory(prefix="rsi_inner_wt_") as tmp_wt:
+                wt_dir = Path(tmp_wt) / "worktree"
+                added = False
+                try:
+                    subprocess.run(
+                        ["git", "-C", str(eff_repo_root), "worktree", "add", "--detach", str(wt_dir), "HEAD"],
+                        check=True, capture_output=True, text=True, timeout=60,
+                    )
+                    added = True
+                    subprocess.run(
+                        ["git", "-C", str(wt_dir), "apply", str(patch_path.resolve())],
+                        check=True, capture_output=True, text=True, timeout=30,
+                    )
+                    cmd = [
+                        sys.executable, str(wt_dir / "rsi-analysis" / "main.py"),
+                        str(target_repo), "--methods-store", str(candidate_store),
+                        "--provider", provider, "--community", community,
+                    ]
+                    if model_name:
+                        cmd.extend(["--model", model_name])
+                    if base_ref:
+                        cmd.extend(["--base", base_ref])
+                    elif previous_release:
+                        cmd.extend(["--previous-release", previous_release])
+                    if target_ref:
+                        cmd.extend(["--ref", target_ref])
+                    if upstream:
+                        cmd.extend(["--upstream", str(upstream)])
+                    if scenario:
+                        cmd.extend(["--scenario", scenario])
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"Worktree candidate main.py failed: {proc.stderr[-800:]}")
+                    candidate_report = round_dir / "candidate_report.json"
+                    candidate_report.write_text(
+                        json.dumps(json.loads(proc.stdout), ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                finally:
+                    if added:
+                        subprocess.run(
+                            ["git", "-C", str(eff_repo_root), "worktree", "remove", "--force", str(wt_dir)],
+                            capture_output=True, text=True, timeout=60,
+                        )
+        else:
+            candidate_report = _run_analyzer(candidate_store, round_dir / "candidate_report.json")
         candidate_score = score_run(candidate_report, manifest_path, target=target_label)
         round_record["candidate_report"] = str(candidate_report)
         round_record["candidate_score"] = candidate_score
@@ -251,6 +387,8 @@ def run_inner_loop(
             candidate_store,
             baseline_score=baseline_score,
             candidate_score=candidate_score,
+            worktree_patch=patch_path,
+            repo_root=repo_root or HERE.parent,
             mock_gate_path=mock_gate_path,
             mock_hardening_root=effective_hardening_root,
             run_tests=run_tests,

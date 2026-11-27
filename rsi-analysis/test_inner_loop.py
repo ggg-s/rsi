@@ -229,6 +229,83 @@ class InnerLoopTests(unittest.TestCase):
             ledger = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(ledger[0]["decision"], "rejected")
 
+    def test_inner_loop_llm_decides_code_evolve_and_promotes(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_repo = _make_sample_repo(root)
+            rsi_repo = root / "rsi_repo"
+            (rsi_repo / "rsi-analysis").mkdir(parents=True)
+            pr_file = rsi_repo / "rsi-analysis" / "prompts.py"
+            pr_file.write_text("POLICY = 'gen3'\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(rsi_repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(rsi_repo), "config", "user.email", "test@rsi.local"], check=True)
+            subprocess.run(["git", "-C", str(rsi_repo), "config", "user.name", "RSI Test"], check=True)
+            subprocess.run(["git", "-C", str(rsi_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(rsi_repo), "commit", "-q", "-m", "init"], check=True)
+
+            live_store = root / "learned_methods.json"
+            live_store.write_text("[]\n", encoding="utf-8")
+            log_path = root / "iteration_log.jsonl"
+            call_count = [0]
+
+            def two_step_analyzer(repo_p: Path, store_p: Path, out_file: Path) -> Path:
+                call_count[0] += 1
+                is_candidate = call_count[0] >= 2
+                report = {
+                    "model_rounds": 6,
+                    "investigation_status": "converged",
+                    "analysis_stats": {"controller_errors": 0},
+                    "issues": [
+                        {
+                            "id": "I1",
+                            "phase": "kv_transfer",
+                            "status": "supported",
+                            "question": "append_slot overflows max_slots",
+                            "decision": "overflow",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 1, "end_line": 3}],
+                        },
+                        {
+                            "id": "I2",
+                            "phase": "prefill",
+                            "status": "refuted" if is_candidate else "supported",
+                            "question": "safe_divide zero denominator",
+                            "decision": "guarded" if is_candidate else "crash",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 5, "end_line": 8}],
+                        },
+                    ],
+                }
+                out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                return out_file
+
+            summary = inner_loop.run_inner_loop(
+                target_repo=target_repo,
+                work_dir=root / "work",
+                methods_base=HERE / "methods.json",
+                methods_store=live_store,
+                log_path=log_path,
+                repo_root=rsi_repo,
+                max_iterations=2,
+                run_tests=False,
+                analyzer=two_step_analyzer,
+                repro_synthesizer=_sample_repro_synth,
+                strategy_decider=lambda ctx: {
+                    "strategy": "CODE_EVOLVE",
+                    "rationale": "FP caused by prompt directive",
+                    "target_files": ["rsi-analysis/prompts.py"],
+                    "focus_guidance": "Upgrade policy to gen4.",
+                },
+                code_proposer=lambda ctx, err: {
+                    "rationale": "upgrade prompt policy",
+                    "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'gen3'", "replacement": "POLICY = 'gen4'"}],
+                },
+            )
+            self.assertTrue(summary["converged"])
+            self.assertEqual(summary["rounds"][0]["strategy_decision"]["strategy"], "CODE_EVOLVE")
+            self.assertEqual(summary["promoted_generations"], [1])
+            self.assertIn("POLICY = 'gen4'", pr_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
