@@ -579,6 +579,66 @@ class RSIClosedLoopTests(unittest.TestCase):
         # Original working tree MUST remain untouched!
         self.assertEqual(conv.read_text(encoding="utf-8"), "RULE = 'strict_pre_existing'\n")
 
+    def test_gate_jitter_tolerance_and_auto_escalation(self) -> None:
+        import subprocess
+        from self_iterate import auto_escalate_evolution
+
+        live_store = self.root / "esc_live.json"
+        live_store.write_text("[]\n", encoding="utf-8")
+
+        base_suite = {"total_cases": 5, "recall": 0.0, "defect_recall": 0.0, "false_positives": 0, "total_controller_errors": 4}
+        # 1. Recall strictly improved with 0 FP and +3 jitter (<= 4 + 5) -> PASSES
+        win_suite = {"total_cases": 5, "recall": 0.3333, "defect_recall": 0.3333, "false_positives": 0, "total_controller_errors": 7}
+        ok = evaluate_gate(
+            self.methods_base, live_store, live_store,
+            baseline_suite=base_suite, candidate_suite=win_suite,
+            run_tests=False, promote=False,
+        )
+        self.assertTrue(ok["passed"])
+
+        # 2. Recall flat with +3 errors -> REJECTED
+        flat_suite = {"total_cases": 5, "recall": 0.0, "defect_recall": 0.0, "false_positives": 0, "total_controller_errors": 7}
+        rej_flat = evaluate_gate(
+            self.methods_base, live_store, live_store,
+            baseline_suite=base_suite, candidate_suite=flat_suite,
+            run_tests=False, promote=False,
+        )
+        self.assertFalse(rej_flat["passed"])
+
+        # 3. Rule-layer rejected -> auto_escalate_evolution escalates to code-layer & auto-applies patch on promote
+        repo = self.root / "esc_repo"
+        (repo / "rsi-analysis").mkdir(parents=True)
+        pr_file = repo / "rsi-analysis" / "prompts.py"
+        pr_file.write_text("POLICY = 'v3'\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@rsi.local"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "RSI Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+        esc = auto_escalate_evolution(
+            repo_root=repo,
+            methods_base=self.methods_base,
+            current_store=live_store,
+            work_dir=self.root / "esc_work",
+            baseline_suite=base_suite,
+            rule_gate_result={"passed": False, "decision": "rejected"},
+            target_files=["rsi-analysis/prompts.py"],
+            code_proposer=lambda ctx, err: {
+                "rationale": "upgrade policy to v4",
+                "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'v3'", "replacement": "POLICY = 'v4'"}],
+            },
+            suite_evaluator=lambda patch_p: win_suite,
+            run_tests=False,
+            promote=True,
+            log_path=self.root / "esc_log.jsonl",
+        )
+        self.assertTrue(esc["escalated"])
+        self.assertEqual(esc["layer"], "code")
+        self.assertTrue(esc["gate"]["passed"])
+        self.assertEqual(esc["gate"]["decision"], "promoted")
+        self.assertIn("POLICY = 'v4'", pr_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
