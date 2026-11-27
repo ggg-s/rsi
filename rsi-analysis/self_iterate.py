@@ -758,17 +758,228 @@ def diagnose_runs(
     }
 
 
+CODE_EVOLUTION_ALLOWLIST: frozenset[str] = frozenset({
+    "rsi-analysis/convergence.py",
+    "rsi-analysis/pr_sharding.py",
+    "rsi-analysis/pr_input.py",
+    "rsi-analysis/paths.py",
+    "rsi-analysis/lifecycle.py",
+})
+
+
+def check_patch_allowlist(patch_text: str, *, allowlist: frozenset[str] = CODE_EVOLUTION_ALLOWLIST) -> dict:
+    """Enforce anti-reward-hacking guard: reject patches touching graders, gates, or tests."""
+    touched: list[str] = []
+    for line in patch_text.splitlines():
+        if line.startswith("+++ b/"):
+            rel = line[len("+++ b/") :].strip()
+            if rel and rel != "/dev/null" and rel not in touched:
+                touched.append(rel)
+        elif line.startswith("--- a/"):
+            rel = line[len("--- a/") :].strip()
+            if rel and rel != "/dev/null" and rel not in touched:
+                touched.append(rel)
+    if not touched:
+        return {"allowed": False, "touched_files": [], "disallowed_files": [], "reason": "Empty or unparseable patch"}
+    disallowed = [p for p in touched if p not in allowlist]
+    if disallowed:
+        return {
+            "allowed": False,
+            "touched_files": touched,
+            "disallowed_files": disallowed,
+            "reason": f"Anti-reward-hacking violation: patch touches non-allowlisted file(s): {disallowed}",
+        }
+    return {"allowed": True, "touched_files": touched, "disallowed_files": [], "reason": None}
+
+
+def _build_code_patch_proposer(provider: str, model_name: str | None):
+    """Build an LLM proposer that emits minimal domain-agnostic search/replace edits for allowlisted files."""
+    if provider == "antigravity":
+        from antigravity_model import AntigravityModel
+        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=240)
+    elif provider == "codex":
+        from codex_model import CodexModel
+        model = CodexModel(model_name, timeout=240)
+    else:
+        from main import ChatModel
+        model = ChatModel(
+            os.getenv("RSI_MODEL_URL", ""),
+            model_name or os.getenv("RSI_MODEL", ""),
+            os.getenv("RSI_API_KEY"),
+            timeout=180,
+        )
+
+    sys_prompt = (
+        "You are an RSI code-layer self-improvement engineer. Given recurring failure cases and diagnosis "
+        "from benchmark runs plus the current source of allowlisted strategy file(s), propose a MINIMAL, "
+        "domain-agnostic code/prompt improvement.\n"
+        "STRICT RULES:\n"
+        "1. ONLY edit files in `allowed_files`. Never mention specific PR numbers, repo names, model names "
+        "(DeepSeek, Qwen, GLM, Llama, MiniMax), or target-specific class names in the edits.\n"
+        "2. Each edit's `target` MUST match an EXACT contiguous substring of the current file.\n"
+        "3. Keep changes surgical and preserve all existing unit test contracts.\n"
+        "4. Return ONLY a raw JSON object:\n"
+        '{"rationale": "...", "edits": [{"path": "rsi-analysis/convergence.py", "target": "...", "replacement": "..."}]}.'
+    )
+
+    def _propose(context: dict, previous_error: str | None) -> dict:
+        payload = dict(context)
+        if previous_error:
+            payload["previous_attempt_error"] = previous_error[-2000:]
+        raw = model.respond([
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ])
+        parsed = json.loads(_unwrap_json_envelope(raw))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("edits"), list):
+            raise ValueError("Code patch proposer must return a JSON object with an 'edits' list")
+        return parsed
+
+    return _propose
+
+
+def evolve_code_patch(
+    *,
+    repo_root: Path,
+    target_files: list[str],
+    out_patch_path: Path,
+    diagnosis: dict | None = None,
+    failure_cases: list[dict] | None = None,
+    proposer=None,
+    provider: str = "antigravity",
+    model_name: str | None = None,
+    max_attempts: int = 2,
+    run_tests: bool = True,
+    allowlist: frozenset[str] = CODE_EVOLUTION_ALLOWLIST,
+) -> dict:
+    """Autonomously synthesize and worktree-verify a minimal code patch for allowlisted strategy files."""
+    disallowed_targets = [f for f in target_files if f not in allowlist]
+    if disallowed_targets or not target_files:
+        return {
+            "passed": False,
+            "attempts": 0,
+            "patch_path": None,
+            "rationale": None,
+            "reasons": [f"Anti-reward-hacking violation: target_files must be non-empty subset of allowlist; got disallowed={disallowed_targets}"],
+        }
+
+    file_contents: dict[str, str] = {}
+    for rel in target_files:
+        fp = repo_root / rel
+        if not fp.is_file():
+            return {"passed": False, "attempts": 0, "patch_path": None, "rationale": None, "reasons": [f"Target file not found: {rel}"]}
+        file_contents[rel] = fp.read_text(encoding="utf-8")
+
+    context = {
+        "allowed_files": target_files,
+        "diagnosis": diagnosis or {},
+        "failure_cases": failure_cases or [],
+        "files": file_contents,
+    }
+    prop_fn = proposer or _build_code_patch_proposer(provider, model_name)
+    last_err: str | None = None
+    last_rationale: str | None = None
+    attempts_used = 0
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        attempts_used = attempt
+        try:
+            proposal = prop_fn(context, last_err)
+            last_rationale = str(proposal.get("rationale") or "")
+            edits = proposal.get("edits") or []
+            if not edits:
+                raise ValueError("Proposer returned empty edits list")
+
+            with TemporaryDirectory(prefix="rsi_code_evo_") as tmp_dir:
+                wt_path = Path(tmp_dir) / "worktree"
+                added = False
+                try:
+                    proc = subprocess.run(
+                        ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(wt_path), "HEAD"],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
+                    added = True
+
+                    for edit in edits:
+                        rel_path = str(edit.get("path") or "").strip()
+                        if rel_path not in allowlist:
+                            raise ValueError(f"Anti-reward-hacking violation: edit targets disallowed file '{rel_path}'")
+                        target_str = str(edit.get("target") or "")
+                        repl_str = str(edit.get("replacement") or "")
+                        if not target_str:
+                            raise ValueError("Edit 'target' must be non-empty")
+                        wt_file = wt_path / rel_path
+                        src_text = wt_file.read_text(encoding="utf-8")
+                        if target_str not in src_text:
+                            raise ValueError(f"Edit target not found verbatim in {rel_path}")
+                        wt_file.write_text(src_text.replace(target_str, repl_str, 1), encoding="utf-8")
+
+                    diff_proc = subprocess.run(
+                        ["git", "-C", str(wt_path), "diff"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    patch_text = diff_proc.stdout
+                    al_check = check_patch_allowlist(patch_text, allowlist=allowlist)
+                    if not al_check["allowed"]:
+                        raise ValueError(str(al_check["reason"]))
+
+                    if run_tests:
+                        test_dir = wt_path / "rsi-analysis" if (wt_path / "rsi-analysis").is_dir() else wt_path
+                        env = {**os.environ, "PYTHONPATH": str(test_dir)}
+                        tp = subprocess.run(
+                            [sys.executable, "-m", "unittest", "discover", "-s", str(test_dir), "-p", "test_*.py"],
+                            capture_output=True, text=True, env=env, timeout=180,
+                        )
+                        if tp.returncode != 0:
+                            tail = "\n".join((tp.stderr or tp.stdout).splitlines()[-12:])
+                            raise RuntimeError(f"Worktree unit tests failed:\n{tail}")
+
+                    out_patch_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_patch_path.write_text(patch_text, encoding="utf-8")
+                    return {
+                        "passed": True,
+                        "attempts": attempts_used,
+                        "patch_path": str(out_patch_path),
+                        "touched_files": al_check["touched_files"],
+                        "rationale": last_rationale,
+                        "reasons": [],
+                    }
+                finally:
+                    if added:
+                        subprocess.run(
+                            ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)],
+                            capture_output=True, text=True, timeout=60,
+                        )
+        except Exception as exc:  # noqa: BLE001 - bounded code-patch self-repair
+            last_err = f"attempt {attempt}: {exc}"
+
+    return {
+        "passed": False,
+        "attempts": attempts_used,
+        "patch_path": None,
+        "rationale": last_rationale,
+        "reasons": [last_err or "code_patch_evolution_failed"],
+    }
+
+
 def validate_worktree_patch(
     repo_root: Path,
     patch_path: Path,
     *,
     run_tests: bool = True,
+    enforce_allowlist: bool = False,
 ) -> dict:
     """Validate a candidate code/prompt patch inside an isolated git worktree without touching HEAD."""
     reasons: list[str] = []
     tests_ok = True
     if not patch_path.is_file():
         return {"passed": False, "tests_ok": False, "reasons": [f"Patch file not found: {patch_path}"]}
+    if enforce_allowlist:
+        al = check_patch_allowlist(patch_path.read_text(encoding="utf-8"))
+        if not al["allowed"]:
+            return {"passed": False, "tests_ok": False, "reasons": [str(al["reason"])]}
 
     with TemporaryDirectory(prefix="rsi_wt_") as tmp_dir:
         wt_path = Path(tmp_dir) / "worktree"
@@ -909,8 +1120,9 @@ def evaluate_gate(
     # 5. Isolated git worktree code/prompt patch gate (optional)
     worktree_res: dict | None = None
     if worktree_patch is not None and not reasons:
+        eff_root = repo_root or HERE.parent
         worktree_res = validate_worktree_patch(
-            repo_root or HERE.parent, worktree_patch, run_tests=run_tests
+            eff_root, worktree_patch, run_tests=run_tests, enforce_allowlist=(eff_root / "rsi-analysis").is_dir()
         )
         if not worktree_res["passed"]:
             reasons.extend(worktree_res["reasons"])
@@ -998,6 +1210,17 @@ def main(argv: list[str] | None = None) -> int:
     p_reflect.add_argument("--methods-store", type=Path, default=HERE / "learned_methods.json")
     p_reflect.add_argument("--candidate-store", type=Path, required=True)
 
+    p_code = sub.add_parser("evolve-code", help="Synthesize and worktree-verify a minimal code patch for allowlisted strategy files")
+    p_code.add_argument("--repo-root", type=Path, default=HERE.parent)
+    p_code.add_argument("--target-files", nargs="+", required=True, help="Allowlisted repo-relative file paths (e.g. rsi-analysis/convergence.py)")
+    p_code.add_argument("--diagnosis", type=Path, help="Optional diagnosis JSON from diagnose_runs")
+    p_code.add_argument("--failure-cases", type=Path, help="Optional JSON list of summarized failure cases")
+    p_code.add_argument("--out-patch", type=Path, required=True, help="Output path for verified unified diff patch")
+    p_code.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
+    p_code.add_argument("--model", help="Model name for code evolution")
+    p_code.add_argument("--max-attempts", type=int, default=2)
+    p_code.add_argument("--skip-tests", action="store_true")
+
     p_gate = sub.add_parser("gate", help="Validate and optionally promote a candidate learned_methods store")
     p_gate.add_argument("--candidate-store", type=Path, required=True)
     p_gate.add_argument("--methods-base", type=Path, default=HERE / "methods.json")
@@ -1072,6 +1295,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "evolve-code":
+        diag_doc = json.loads(args.diagnosis.read_text(encoding="utf-8")) if args.diagnosis and args.diagnosis.is_file() else None
+        fc_doc = json.loads(args.failure_cases.read_text(encoding="utf-8")) if args.failure_cases and args.failure_cases.is_file() else None
+        res = evolve_code_patch(
+            repo_root=args.repo_root,
+            target_files=args.target_files,
+            out_patch_path=args.out_patch,
+            diagnosis=diag_doc,
+            failure_cases=fc_doc,
+            provider=args.provider,
+            model_name=args.model,
+            max_attempts=args.max_attempts,
+            run_tests=not args.skip_tests,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["passed"] else 1
 
     if args.command == "diagnose":
         paths: list[Path] = []

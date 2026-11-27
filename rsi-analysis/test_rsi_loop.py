@@ -508,6 +508,77 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertEqual(len(merged["steps"]), 3)
         self.assertIn("decode", merged["phases"])
 
+    def test_code_evolution_allowlist_and_worktree_synthesis(self) -> None:
+        import subprocess
+        from self_iterate import check_patch_allowlist, evolve_code_patch
+
+        # 1. Anti-reward-hacking guard MUST reject edits to grader/gate/test files
+        bad_patch = (
+            "diff --git a/rsi-analysis/self_iterate.py b/rsi-analysis/self_iterate.py\n"
+            "--- a/rsi-analysis/self_iterate.py\n"
+            "+++ b/rsi-analysis/self_iterate.py\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        al_bad = check_patch_allowlist(bad_patch)
+        self.assertFalse(al_bad["allowed"])
+        self.assertIn("rsi-analysis/self_iterate.py", al_bad["disallowed_files"])
+
+        good_patch = (
+            "diff --git a/rsi-analysis/convergence.py b/rsi-analysis/convergence.py\n"
+            "--- a/rsi-analysis/convergence.py\n"
+            "+++ b/rsi-analysis/convergence.py\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        al_good = check_patch_allowlist(good_patch)
+        self.assertTrue(al_good["allowed"])
+
+        # 2. Isolated git worktree synthesis + bounded self-repair on a temp git repo
+        repo = self.root / "mini_repo"
+        (repo / "rsi-analysis").mkdir(parents=True)
+        conv = repo / "rsi-analysis" / "convergence.py"
+        conv.write_text("RULE = 'strict_pre_existing'\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@rsi.local"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "RSI Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+        # Attempt 1 targets non-allowlisted file -> rejected & retried; Attempt 2 edits allowlisted file -> passes
+        calls = []
+
+        def fake_code_proposer(ctx, prev_err):
+            calls.append(prev_err)
+            if prev_err is None:
+                return {
+                    "rationale": "bad attempt",
+                    "edits": [{"path": "rsi-analysis/benchmark_suite.py", "target": "x", "replacement": "y"}],
+                }
+            return {
+                "rationale": "refine asymmetric attribution rule",
+                "edits": [{
+                    "path": "rsi-analysis/convergence.py",
+                    "target": "RULE = 'strict_pre_existing'",
+                    "replacement": "RULE = 'asymmetric_update_is_introduced_by_pr'",
+                }],
+            }
+
+        out_patch = self.root / "cand_code.patch"
+        res = evolve_code_patch(
+            repo_root=repo,
+            target_files=["rsi-analysis/convergence.py"],
+            out_patch_path=out_patch,
+            proposer=fake_code_proposer,
+            max_attempts=2,
+            run_tests=False,
+        )
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["attempts"], 2)
+        self.assertIn("Anti-reward-hacking", calls[1] or "")
+        self.assertTrue(out_patch.is_file())
+        self.assertIn("asymmetric_update_is_introduced_by_pr", out_patch.read_text(encoding="utf-8"))
+        # Original working tree MUST remain untouched!
+        self.assertEqual(conv.read_text(encoding="utf-8"), "RULE = 'strict_pre_existing'\n")
+
 
 if __name__ == "__main__":
     unittest.main()
