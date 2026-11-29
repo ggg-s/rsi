@@ -179,11 +179,22 @@ def run_goal_driven_outer_loop(
     stop_reason = "max_generations_reached"
     current_eval: dict | None = None
 
+    expected_case_ids: list[str] = []
+    if suite_runner is None:
+        suite = json.loads(suite_path.read_text(encoding="utf-8"))
+        expected_case_ids = sorted(
+            case["id"]
+            for pool in ("regression_pool", "rolling_blind_pool")
+            for case in suite.get(pool, [])
+        )
+        if not expected_case_ids or len(set(expected_case_ids)) != len(expected_case_ids):
+            raise ValueError("Benchmark suite must have non-empty, unique case IDs")
+
     def _eval(store: Path, out_d: Path, patch_p: Path | None) -> dict:
         if suite_runner is not None:
             return suite_runner(store, out_d, patch_p)
         if patch_p is None:
-            res = run_suite_batch(
+            result = run_suite_batch(
                 suite_path,
                 out_dir=out_d,
                 provider=provider,
@@ -195,22 +206,30 @@ def run_goal_driven_outer_loop(
                 remote_workspace_host=remote_workspace_host,
                 remote_workspace_container=remote_workspace_container,
             )
-            return {"scorecard": res["scorecard"], "diagnosis": res["diagnosis"]}
-        sc = _run_suite_in_isolated_worktree(
-            repo_root=repo_root,
-            patch_path=patch_p,
-            suite_path=suite_path,
-            out_dir=out_d,
-            methods_store=store,
-            provider=provider,
-            model=model,
-            workers=workers,
-            verify_mock=verify_mock,
-            remote_mock=remote_mock,
-            remote_workspace_host=remote_workspace_host,
-            remote_workspace_container=remote_workspace_container,
-        )
-        return {"scorecard": sc, "diagnosis": {}}
+        else:
+            scorecard = _run_suite_in_isolated_worktree(
+                repo_root=repo_root,
+                patch_path=patch_p,
+                suite_path=suite_path,
+                out_dir=out_d,
+                methods_store=store,
+                provider=provider,
+                model=model,
+                workers=workers,
+                verify_mock=verify_mock,
+                remote_mock=remote_mock,
+                remote_workspace_host=remote_workspace_host,
+                remote_workspace_container=remote_workspace_container,
+            )
+            result = {"scorecard": scorecard, "diagnosis": {}}
+
+        graded_case_ids = sorted(case["case_id"] for case in result["scorecard"]["cases"])
+        if graded_case_ids != expected_case_ids:
+            raise RuntimeError(
+                f"Incomplete benchmark in {out_d}: expected {len(expected_case_ids)} "
+                f"distinct cases, graded {len(graded_case_ids)} entries"
+            )
+        return {"scorecard": result["scorecard"], "diagnosis": result["diagnosis"]}
 
     for gen_idx in range(1, max(1, max_generations) + 1):
         gen_dir = work_dir / f"gen_{gen_idx}"
