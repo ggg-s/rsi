@@ -65,6 +65,48 @@ class ModelContextTests(unittest.TestCase):
         self.assertEqual(payload["source_text"][0]["lines"], source["lines"])
         self.assertEqual(json.loads(packed[3]["content"])["results"][0]["result"]["source_text"], "included")
 
+    def test_history_beyond_window_is_truncated_but_repair_turns_are_kept(self):
+        """Smart truncation: old turns beyond max_history_turns are dropped; repair turns are retained."""
+        source = self.read("target:R1", 1, ["1 | check_guard()"])
+        messages = [
+            {"role": "system", "content": "Investigate"},
+            {"role": "user", "content": json.dumps({"scope": "ctx"})},
+        ]
+        # Build 30 history turns (15 assistant+user pairs); embed a repair turn at pair 2.
+        for i in range(15):
+            messages.append({"role": "assistant", "content": json.dumps({"calls": [{"tool": "list_files", "args": {}}]})})
+            if i == 2:
+                # Repair user turn — must always be retained regardless of window.
+                messages.append({"role": "user", "content": json.dumps({"error": "bad schema", "results": []})})
+            else:
+                messages.append({"role": "user", "content": json.dumps({"results": []})})
+        messages.append({"role": "user", "content": json.dumps({
+            "work_item": {"id": "I1"}, "shared_evidence": [source]})})
+
+        # With max_history_turns=10 only last 10 turns + the repair turn should survive.
+        packed, stats = compact_messages(messages, max_history_turns=10)
+        # Total history turns = 30 (15 pairs). Repair turn is at index 4 (0-based pair turns).
+        self.assertIn("truncated_history_turns", stats)
+        self.assertGreater(stats["truncated_history_turns"], 0)
+        # The repair user turn content must appear in packed.
+        repair_found = any(
+            "bad schema" in msg["content"]
+            for msg in packed if msg["role"] == "user"
+        )
+        self.assertTrue(repair_found, "Repair turn must survive truncation")
+        # Source is still in the final payload.
+        payload = json.loads(packed[-1]["content"])
+        self.assertEqual(payload["source_text"][0]["lines"], source["lines"])
+
+    def test_short_dialogue_below_window_is_not_truncated(self):
+        """When history is within max_history_turns, nothing is truncated."""
+        source = self.read("target:R1", 1, ["1 | value = 1"])
+        messages = self.messages({"work_item": {"id": "I1"}, "shared_evidence": [source]})
+        # Only 1 pair in history (messages[2:-1] = 2 turns), well within window.
+        packed, stats = compact_messages(messages, max_history_turns=24)
+        self.assertNotIn("truncated_history_turns", stats)
+        self.assertEqual(len(packed), len(messages))
+
     def test_wire_usage_is_recorded_even_for_a_blank_billed_reply(self):
         client = ChatModel("http://local.test/chat/completions", "fixture", None)
         body = {"choices": [{"message": {"content": ""}}],

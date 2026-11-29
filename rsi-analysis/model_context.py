@@ -85,8 +85,15 @@ def compact_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def compact_messages(messages):
-    """Deduplicate source losslessly without truncating source or dialogue history."""
+def compact_messages(messages, max_history_turns=24):
+    """Deduplicate source and smart-truncate old dialogue turns to cap token growth.
+
+    Source (source_text) is always retained in full via source_delivery deduplication.
+    Investigation state (issues[], coverage[]) is always present in the latest work_item.
+    Old dialogue turns beyond max_history_turns are dropped EXCEPT repair turns that
+    contain validation errors (error / update_errors / tool_errors), which are always
+    kept so the model can avoid repeating the same schema mistake.
+    """
     original_size = sum(len(message["content"]) for message in messages)
     stats = {"original_characters": original_size, "sent_characters": original_size}
     if not messages:
@@ -117,7 +124,8 @@ def compact_messages(messages):
         entries = payload.get(field, [])
         collect(list(reversed(entries)) if field != "work_evidence" else entries)
 
-    history = []
+    # Collect full history with metadata before filtering.
+    all_turns = []
     for message in messages[2:-1]:
         entry = dict(message)
         try:
@@ -126,7 +134,26 @@ def compact_messages(messages):
             value = None
         if value is not None and message["role"] == "user":
             collect(value)
-        history.append((entry, value))
+        # Mark user turns that carry validation errors so we can always retain them.
+        is_repair = (
+            value is not None
+            and isinstance(value, dict)
+            and message["role"] == "user"
+            and any(value.get(k) for k in ("error", "update_errors", "tool_errors"))
+        )
+        all_turns.append((entry, value, is_repair))
+
+    # Smart truncation: keep last max_history_turns turns + all repair turns.
+    # For short conversations this is a no-op; for deep analyses it caps O(N²) growth.
+    keep_from = max(0, len(all_turns) - max_history_turns)
+    history = [
+        (entry, value)
+        for i, (entry, value, is_repair) in enumerate(all_turns)
+        if i >= keep_from or is_repair
+    ]
+    truncated = len(all_turns) - len(history)
+    if truncated:
+        stats["truncated_history_turns"] = truncated
 
     selected = {}
     for block in blocks:
@@ -148,7 +175,7 @@ def compact_messages(messages):
                               for (repo, path), lines in files.items()]
     included_characters = sum(len(line) for line in selected.values())
     payload["source_delivery"] = {
-        "instruction": "All supplied source text is pooled once by repo/path and numbered line, including historical tool results. Read IDs and ranges remain valid. No source or dialogue is removed to meet an application context budget. Earlier records are historical; the latest investigation state is authoritative.",
+        "instruction": "All supplied source text is pooled once by repo/path and numbered line, including historical tool results. Read IDs and ranges remain valid. Early dialogue turns beyond the recent window may be omitted to control context size; source and investigation state are never truncated. The latest work_item is authoritative.",
         "source_character_budget": None,
         "included_source_characters": included_characters,
     }
