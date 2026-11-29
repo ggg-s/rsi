@@ -23,9 +23,10 @@ RECOVERABLE = (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpir
 class ModelServiceError(ValueError):
     """A rejected model request; keep its HTTP cause in interrupted reports."""
 
-    def __init__(self, status):
+    def __init__(self, status, message=None):
         self.status = status
-        super().__init__(f"Model endpoint returned HTTP {status}")
+        detail = f": {message}" if message else ""
+        super().__init__(f"Model endpoint returned HTTP {status}{detail}")
 
 
 def observed_reads(sources, value):
@@ -745,7 +746,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             return result("interrupted", reason="operator_interrupt")
         except ModelServiceError as error:
             transport_errors += 1
-            if error.status in (400, 401, 402, 403, 404, 413, 422):
+            if error.status in (400, 401, 402, 403, 404, 413, 422, 429):
                 persist()
                 return {**result("interrupted", reason="model_service_error"),
                         "model_error": {"http_status": error.status, "message": str(error)}}

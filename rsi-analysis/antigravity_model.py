@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from convergence import ModelServiceError
 from model_context import compact_messages
 
 
@@ -122,6 +123,15 @@ class AntigravityModel:
             capture_output=True, encoding="utf-8", errors="replace", timeout=self.timeout,
         )
 
+    @staticmethod
+    def _is_rate_limit_error(result, failures=()):
+        haystack = "\n".join([
+            *(str(f) for f in failures),
+            result.stderr or "",
+            result.stdout or "",
+        ])
+        return "RESOURCE_EXHAUSTED" in haystack or "error_code\":429" in haystack or "code 429" in haystack
+
     def respond(self, messages):
         messages, self.last_context_stats = compact_messages(messages)
         self.last_usage = {}
@@ -129,8 +139,9 @@ class AntigravityModel:
         prompt = self._build_prompt(messages, use_session=use_session)
         result = self._run_cli(prompt, conversation_id=self.conversation_id if use_session else None)
 
-        # If a resumed session fails (e.g., expired on server), transparently fall back to a fresh session once.
-        if use_session and result.returncode != 0:
+        # If a resumed session fails (e.g., expired on server), transparently fall back to a fresh session once,
+        # unless the failure is a 429 quota/rate-limit error (retrying immediately would only burn another hit).
+        if use_session and result.returncode != 0 and not self._is_rate_limit_error(result):
             self.conversation_id = None
             self._sent_source_lines.clear()
             prompt = self._build_prompt(messages, use_session=False)
@@ -138,6 +149,8 @@ class AntigravityModel:
 
         replies, failures = [], []
         returned_cid = None
+        result_usage = None
+        step_usage = None
         for line in result.stdout.splitlines():
             line = line.strip()
             if not line:
@@ -159,7 +172,7 @@ class AntigravityModel:
                     replies.append(reply)
                 usage = res_obj.get("usage") or event.get("usage")
                 if isinstance(usage, dict):
-                    self._parse_usage(usage)
+                    result_usage = usage
             elif event_type == "step_update":
                 step_obj = event.get("step_update", {})
                 item = step_obj.get("item", {}) or event.get("item", {})
@@ -168,7 +181,7 @@ class AntigravityModel:
                     replies.append(reply)
                 usage = step_obj.get("usage") or event.get("usage")
                 if isinstance(usage, dict):
-                    self._parse_usage(usage)
+                    step_usage = usage
             elif event_type in ("error", "failed", "turn.failed"):
                 detail = event.get("error", event)
                 if isinstance(detail, dict):
@@ -176,6 +189,10 @@ class AntigravityModel:
                 else:
                     msg = str(detail)
                 failures.append(msg)
+
+        final_usage = result_usage if result_usage is not None else step_usage
+        if isinstance(final_usage, dict):
+            self._parse_usage(final_usage)
 
         if self.last_usage:
             self.last_usage["total_tokens"] = sum(
@@ -193,6 +210,8 @@ class AntigravityModel:
             error_lines = result.stderr.strip().splitlines()
             message = failures[-1] if failures else (error_lines[-1] if error_lines else "")
             detail = f". {message[:500]}" if message else ""
+            if self._is_rate_limit_error(result, failures):
+                raise ModelServiceError(429, f"Antigravity model call failed ({result.returncode}){detail}")
             raise ValueError(f"Antigravity model call failed ({result.returncode}){detail}")
 
         if not replies or not replies[-1].strip():

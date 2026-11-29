@@ -510,6 +510,18 @@ def mine_rolling_pr_pool_from_git(
     return positives + negatives
 
 
+def _is_invalid_transport_report(report: dict) -> bool:
+    """Return True when a report failed due to model service / 100% transport errors and must not be cached."""
+    if not isinstance(report, dict):
+        return True
+    if report.get("interruption_reason") == "model_service_error":
+        return True
+    stats = report.get("analysis_stats") or {}
+    calls = int(stats.get("current_run_model_calls") or 0)
+    transport_errs = int(stats.get("transport_errors") or 0)
+    return calls > 0 and transport_errs >= calls
+
+
 def run_suite_batch(
     suite_path: Path,
     *,
@@ -574,15 +586,15 @@ def run_suite_batch(
         ckpt_path = out_dir / f"{cid}.ckpt.json"
         if rep_path.is_file() and rep_path.stat().st_size > 100:
             try:
-                json.loads(rep_path.read_text(encoding="utf-8"))
-                with lock:
-                    state["completed"] += 1
-                    state["skipped_cached"] += 1
-                return
+                cached = json.loads(rep_path.read_text(encoding="utf-8"))
+                if not _is_invalid_transport_report(cached):
+                    with lock:
+                        state["completed"] += 1
+                        state["skipped_cached"] += 1
+                    return
+                rep_path.unlink()
             except ValueError:
                 pass
-        if ckpt_path.exists():
-            ckpt_path.unlink()
 
         if case.get("repo_path") and case.get("base_sha") and case.get("head_sha"):
             cmd = [
@@ -600,6 +612,8 @@ def run_suite_batch(
             "--model", model,
             "--checkpoint", str(ckpt_path),
         ])
+        if ckpt_path.exists():
+            cmd.append("--resume")
         if max_turns and max_turns > 0:
             cmd.extend(["--max-turns", str(max_turns)])
         if methods_store is not None:
@@ -609,39 +623,52 @@ def run_suite_batch(
         case_timeout = 3600 if len(gt_files) > 6 or case.get("kind") == "pr_positive" else 1800
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=case_timeout)
         mock_verified_path: Path | None = None
+        invalid_transport_msg: str | None = None
         if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
-            rep_path.write_text(proc.stdout, encoding="utf-8")
-            if (verify_mock or remote_mock) and case.get("repo_path"):
-                try:
-                    from auto_repro import verify_report
-                    repro_res = verify_report(
-                        report_path=rep_path,
-                        target_repo=Path(case["repo_path"]),
-                        out_dir=out_dir / "repro" / cid,
-                        target_name=cid,
-                        executor="auto",
-                        remote_mock=remote_mock,
-                        remote_workspace_host=remote_workspace_host,
-                        remote_workspace_container=remote_workspace_container,
-                        provider=provider,
-                        model_name=model,
-                    )
-                    vpath = Path(repro_res["verified_report"])
-                    if vpath.is_file():
-                        rep_path.write_text(vpath.read_text(encoding="utf-8"), encoding="utf-8")
-                        mock_verified_path = vpath
-                except Exception as exc:  # noqa: BLE001 - dynamic mock verification must never crash batch
-                    with lock:
-                        state["errors"].append({"case_id": cid, "mock_repro_warning": str(exc)[-300:]})
+            try:
+                rep_data = json.loads(proc.stdout)
+            except ValueError:
+                rep_data = None
+            if rep_data is not None and _is_invalid_transport_report(rep_data):
+                merr = rep_data.get("model_error") or {}
+                invalid_transport_msg = (
+                    f"Aborted due to model_service_error/transport failure: "
+                    f"status={merr.get('http_status')} reason={rep_data.get('interruption_reason')} "
+                    f"msg={str(merr.get('message') or '')[:200]}"
+                )
+            elif rep_data is not None:
+                rep_path.write_text(proc.stdout, encoding="utf-8")
+                if (verify_mock or remote_mock) and case.get("repo_path"):
+                    try:
+                        from auto_repro import verify_report
+                        repro_res = verify_report(
+                            report_path=rep_path,
+                            target_repo=Path(case["repo_path"]),
+                            out_dir=out_dir / "repro" / cid,
+                            target_name=cid,
+                            executor="auto",
+                            remote_mock=remote_mock,
+                            remote_workspace_host=remote_workspace_host,
+                            remote_workspace_container=remote_workspace_container,
+                            provider=provider,
+                            model_name=model,
+                        )
+                        vpath = Path(repro_res["verified_report"])
+                        if vpath.is_file():
+                            rep_path.write_text(vpath.read_text(encoding="utf-8"), encoding="utf-8")
+                            mock_verified_path = vpath
+                    except Exception as exc:  # noqa: BLE001 - dynamic mock verification must never crash batch
+                        with lock:
+                            state["errors"].append({"case_id": cid, "mock_repro_warning": str(exc)[-300:]})
         with lock:
-            if proc.returncode == 0 and rep_path.is_file():
+            if proc.returncode == 0 and invalid_transport_msg is None and rep_path.is_file():
                 state["completed"] += 1
             else:
                 state["failed"] += 1
                 state["errors"].append({
                     "case_id": cid,
                     "returncode": proc.returncode,
-                    "stderr_tail": (proc.stderr or "")[-300:],
+                    "stderr_tail": invalid_transport_msg or (proc.stderr or "")[-300:],
                 })
             _flush_progress()
 

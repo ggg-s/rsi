@@ -321,6 +321,18 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(report["model_error"]["http_status"], 402)
         self.assertTrue(checkpoint.is_file())
 
+    def test_rate_limit_429_stops_immediately_instead_of_looping(self):
+        class RateLimited:
+            def respond(self, messages):
+                raise ModelServiceError(429, "RESOURCE_EXHAUSTED")
+        checkpoint = self.root / "ratelimit.json"
+        with open_repository(self.source, kind="directory") as repo:
+            report = analyze(repo, RateLimited(), community=self.community, checkpoint=checkpoint)
+        self.assertEqual(report["model_rounds"], 1)
+        self.assertEqual(report["interruption_reason"], "model_service_error")
+        self.assertEqual(report["model_error"]["http_status"], 429)
+        self.assertTrue(checkpoint.is_file())
+
     def test_corrected_record_is_not_replayed_through_old_assistant_dialogue(self):
         captured = []
         bad = {**self.issue("I1", "ingress", "open"), "status": "undecided"}

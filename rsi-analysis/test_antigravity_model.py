@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from antigravity_model import AntigravityModel
+from convergence import ModelServiceError
 
 
 class AntigravityModelTests(unittest.TestCase):
@@ -112,6 +113,43 @@ class AntigravityModelTests(unittest.TestCase):
             cmd4 = run.call_args_list[3].args[0]
             self.assertNotIn('--conversation', cmd4)
             self.assertEqual(model.conversation_id, 'cid-456')
+
+    @patch('antigravity_model.shutil.which', return_value='/bin/agy')
+    def test_rate_limit_429_raises_model_service_error_without_session_fallback(self, _):
+        turn1 = self.result({'event': 'result', 'result': {
+            'conversation_id': 'cid-123', 'status': 'SUCCESS', 'response': '{"calls":[]}'}})
+        err_429 = SimpleNamespace(
+            returncode=3,
+            stdout='',
+            stderr='AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached.","error_code":429}',
+        )
+        with patch('antigravity_model.subprocess.run', side_effect=[turn1, err_429]) as run:
+            model = AntigravityModel('gemini-4-hydrogen-medium')
+            model.respond([{'role': 'user', 'content': 'ok'}])
+            with self.assertRaises(ModelServiceError) as ctx:
+                model.respond([{'role': 'user', 'content': 'next'}])
+            self.assertEqual(ctx.exception.status, 429)
+            # Must NOT retry without --conversation on 429
+            self.assertEqual(run.call_count, 2)
+
+    @patch('antigravity_model.shutil.which', return_value='/bin/agy')
+    def test_step_update_and_result_usage_are_not_double_counted(self, _):
+        res = self.result(
+            {'event': 'step_update', 'step_update': {
+                'item': {'type': 'agent_message', 'text': '{"calls":[]}'},
+                'usage': {'input_tokens': 100, 'cache_read_tokens': 60, 'output_tokens': 15},
+            }},
+            {'event': 'result', 'result': {
+                'status': 'SUCCESS', 'response': '{"calls":[]}',
+                'usage': {'input_tokens': 100, 'cache_read_tokens': 60, 'output_tokens': 15},
+            }},
+        )
+        with patch('antigravity_model.subprocess.run', return_value=res):
+            model = AntigravityModel('gemini-4-hydrogen-medium')
+            model.respond([{'role': 'user', 'content': 'hi'}])
+        self.assertEqual(model.usage_totals['prompt_tokens'], 100)
+        self.assertEqual(model.usage_totals['prompt_cache_hit_tokens'], 60)
+        self.assertEqual(model.usage_totals['completion_tokens'], 15)
 
 
 if __name__ == '__main__':
