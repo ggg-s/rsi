@@ -37,6 +37,12 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
+from active_mock_probe import (
+    build_active_probe_plan,
+    build_active_probe_prompt,
+    classify_probe_targets,
+    inject_confirmed_probes_into_report,
+)
 from convergence import _unwrap_json_envelope
 from mock_bridge import MANIFEST_COLUMNS, _default_fingerprint, _sanitize_tsv, triage_issue
 from pr_mock_e2e import run_closed_loop as run_rsimock_closed_loop
@@ -534,6 +540,10 @@ def verify_report(
     provider: str = "antigravity",
     model_name: str | None = None,
     max_attempts: int = 2,
+    active_mock_probe: bool = False,
+    max_active_probes: int = 2,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
     mock_runtime_pkgs: Path | None = None,
     mock_hardening_root: Path | None = None,
     vllm_src: Path | None = None,
@@ -728,6 +738,204 @@ def verify_report(
             "gate_path": gate_path,
         })
 
+    # Mock-First active probing: when enabled and passive triage yielded 0 CONFIRMED issues
+    # (e.g. static review gave APPROVE with issues=0), actively probe high-risk changed files.
+    active_probe_results: list[dict] = []
+    if active_mock_probe and not any(r["verdict"] == "CONFIRMED" for r in results):
+        comp = report.get("comparison") or {}
+        eff_base = base_sha or comp.get("baseline_commit") or comp.get("merge_base")
+        eff_head = head_sha or comp.get("target_commit")
+        plan: dict | None = None
+        if eff_base and eff_head:
+            try:
+                plan = build_active_probe_plan(
+                    target_repo, str(eff_base), str(eff_head), max_targets=max(1, max_active_probes)
+                )
+            except Exception:
+                plan = None
+        if plan is None:
+            changed_paths = [str(p) for p in (report.get("changed_paths") or []) if p]
+            plan = {
+                "repo_path": str(target_repo),
+                "base_sha": eff_base or "",
+                "head_sha": eff_head or "",
+                "changed_paths": changed_paths,
+                "targets": classify_probe_targets(changed_paths, "")[: max(1, max_active_probes)],
+                "diff_excerpt": "",
+            }
+
+        for p_idx, p_target in enumerate(plan.get("targets") or [], start=1):
+            issue_id = f"M{p_idx}"
+            cat = str(p_target.get("category") or "active_mock_probe")
+            case_id = f"{target_label}-{issue_id.lower()}"
+            case_dir = cases_dir / case_id
+            case_dir.mkdir(parents=True, exist_ok=True)
+            if synth_fn is None:
+                synth_fn = _build_synthesizer(provider, model_name)
+
+            snippets: list[dict] = []
+            for rel_f in (p_target.get("files") or [])[:4]:
+                fpath = target_repo / rel_f
+                if fpath.is_file():
+                    try:
+                        raw_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                        snippets.append({
+                            "path": rel_f,
+                            "start": 1,
+                            "end": min(len(raw_lines), 160),
+                            "code": "\n".join(f"{ln}: {txt}" for ln, txt in enumerate(raw_lines[:160], 1)),
+                        })
+                    except OSError:
+                        pass
+
+            probe_issue = {
+                "id": issue_id,
+                "phase": "prefill",
+                "status": "open",
+                "question": f"Mock-First active probe ({cat}) on {', '.join(p_target.get('files') or [])}",
+                "observation": build_active_probe_prompt(plan, p_target),
+                "probe_category": cat,
+                "_verification_plan": {
+                    "level": "L2" if resolved_executor in ("rsimock", "remote_rsimock") else "L1",
+                    "execution_mode": "active_mock_probe",
+                    "reason": f"Mock-First active probe for category={cat}",
+                },
+            }
+            last_err = None
+            exec_res = None
+            entry_point = (p_target.get("files") or ["unknown"])[0]
+            script_path = case_dir / "case_script.py"
+            patch_path = case_dir / "fix.patch"
+
+            for attempt in range(1, max(1, max_attempts) + 1):
+                try:
+                    artifact = synth_fn(probe_issue, snippets, last_err)
+                    script_path.write_text(artifact["case_script"], encoding="utf-8")
+                    raw_patch = str(artifact.get("fix_patch") or "")
+                    has_patch = bool(raw_patch.strip())
+                    if has_patch:
+                        patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
+                    elif patch_path.exists():
+                        patch_path.unlink()
+                    if artifact.get("entry"):
+                        entry_point = str(artifact["entry"])
+
+                    if resolved_executor == "remote_rsimock":
+                        if not remote_mock:
+                            raise RuntimeError("remote_rsimock executor requires --remote-mock")
+                        if not remote_repo_synced:
+                            ssh_host, _ = parse_remote_mock(remote_mock)
+                            _sync_repo_to_remote(
+                                ssh_host=ssh_host,
+                                target_repo=target_repo,
+                                remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
+                            )
+                            remote_repo_synced = True
+                        exec_res = _execute_remote_rsimock(
+                            remote_mock=remote_mock,
+                            target_label=target_label,
+                            case_id=case_id,
+                            case_script=script_path,
+                            fix_patch=patch_path if has_patch else None,
+                            local_gate_out=case_dir / "gate.json",
+                            remote_workspace_host=remote_workspace_host,
+                            remote_workspace_container=remote_workspace_container,
+                        )
+                    elif resolved_executor == "rsimock":
+                        if not has_patch:
+                            raise RuntimeError("rsimock executor requires a non-empty fix_patch")
+                        gate_out = case_dir / "gate.json"
+                        default_pkgs = (
+                            Path("/workspace/rsi-mock/mock-runtime/mock_packages")
+                            if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
+                            else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
+                        )
+                        default_hard = (
+                            Path("/workspace/rsi-mock/mock-hardening")
+                            if Path("/workspace/rsi-mock/mock-hardening").is_dir()
+                            else HERE.parent / "rsi-mock/mock-hardening"
+                        )
+                        exec_res = run_rsimock_closed_loop(
+                            pr_id=case_id,
+                            pr_repo=target_repo,
+                            case_script=script_path,
+                            fix_patch=patch_path,
+                            gate_out=gate_out,
+                            mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
+                            mock_hardening_root=mock_hardening_root or default_hard,
+                            vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
+                        )
+                    else:
+                        exec_res = _execute_local_closed_loop(
+                            target_repo=target_repo,
+                            case_script=script_path,
+                            fix_patch=patch_path if has_patch else None,
+                        )
+                    before_st = str((exec_res.get("before_fix") or {}).get("status") or "").upper()
+                    if before_st == "ERROR" and attempt < max(1, max_attempts):
+                        raise RuntimeError(
+                            f"Active probe returned status=ERROR: {(exec_res.get('before_fix') or {}).get('detail', '')}"
+                        )
+                    last_err = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"attempt {attempt}: {exc}"
+
+            if exec_res is None:
+                verdict = "INCONCLUSIVE"
+                note = _sanitize_tsv(f"active_probe_failed: {last_err}", max_len=180)
+                gate_path = None
+                before_res = None
+                after_res = None
+            else:
+                verdict, detail_note = _classify_verdict(exec_res)
+                note = _sanitize_tsv(detail_note, max_len=180)
+                gate_path = exec_res.get("gate_path")
+                before_res = exec_res.get("before_fix")
+                after_res = exec_res.get("after_fix")
+
+            active_probe_results.append({
+                "issue_id": issue_id,
+                "category": cat,
+                "files": list(p_target.get("files") or []),
+                "status": "CONFIRMED" if verdict == "CONFIRMED" else "NOT_TRIGGERED",
+                "detail": (before_res or {}).get("detail") or note,
+                "entry": (before_res or {}).get("entry") or entry_point,
+                "phase": "prefill",
+            })
+            manifest_rows.append({
+                "case_id": case_id,
+                "target": target_label,
+                "finding": issue_id,
+                "level": "L2" if resolved_executor in ("rsimock", "remote_rsimock") else "L1",
+                "entry": _sanitize_tsv(entry_point, max_len=120),
+                "trigger_conditions": _sanitize_tsv(f"active_mock_probe:{cat}", max_len=140),
+                "expected_symptom": _sanitize_tsv(note, max_len=140),
+                "control": "active_mock_probe",
+                "observe": cat,
+                "verdict": verdict,
+                "fingerprint": fingerprint,
+                "rerun": f"python3 {HERE / 'auto_repro.py'} --report {report_path} --target-repo {target_repo} --out-dir {out_dir} --active-mock-probe",
+                "last_run": today,
+                "notes": note,
+            })
+            results.append({
+                "issue_id": issue_id,
+                "case_id": case_id,
+                "route": f"active_mock_probe:{cat}",
+                "level": "L2" if resolved_executor in ("rsimock", "remote_rsimock") else "L1",
+                "execution_mode": "active_mock_probe",
+                "level_reason": f"Mock-First active probe ({cat})",
+                "verdict": verdict,
+                "note": note,
+                "before_fix": before_res,
+                "after_fix": after_res,
+                "gate_path": gate_path,
+            })
+
+        if active_probe_results:
+            verified_report = inject_confirmed_probes_into_report(verified_report, active_probe_results)
+
     manifest_path = out_dir / "manifest.tsv"
     with manifest_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=MANIFEST_COLUMNS, delimiter="\t")
@@ -774,6 +982,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Synthesizer model name")
     parser.add_argument("--max-attempts", type=int, default=2, help="Max probe synthesis/repair attempts per issue")
+    parser.add_argument("--active-mock-probe", action="store_true", help="Run Mock-First active probing on high-risk PR diffs even when static review emitted APPROVE")
+    parser.add_argument("--max-active-probes", type=int, default=2, help="Max active probe categories to execute per PR")
+    parser.add_argument("--base-sha", help="Optional git base SHA for active probe diff extraction")
+    parser.add_argument("--head-sha", help="Optional git head SHA for active probe diff extraction")
     parser.add_argument("--mock-runtime-pkgs", type=Path)
     parser.add_argument("--mock-hardening-root", type=Path)
     parser.add_argument("--vllm-src", type=Path)
@@ -791,6 +1003,10 @@ def main(argv: list[str] | None = None) -> int:
         provider=args.provider,
         model_name=args.model,
         max_attempts=args.max_attempts,
+        active_mock_probe=args.active_mock_probe,
+        max_active_probes=args.max_active_probes,
+        base_sha=args.base_sha,
+        head_sha=args.head_sha,
         mock_runtime_pkgs=args.mock_runtime_pkgs,
         mock_hardening_root=args.mock_hardening_root,
         vllm_src=args.vllm_src,

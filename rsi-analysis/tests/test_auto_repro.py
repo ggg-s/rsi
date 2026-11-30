@@ -279,6 +279,55 @@ class AutoReproTests(unittest.TestCase):
         parsed = auto_repro._extract_json_object(banner_output)
         self.assertTrue(parsed["closed_loop_passed"])
 
+    def test_active_mock_probe_flips_static_approve_miss_to_confirmed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / "worker" / "v2").mkdir(parents=True)
+            (repo / "worker" / "v2" / "utils.py").write_text(
+                "def check_component(c):\n    return c is not None and c.numel() > 0\n",
+                encoding="utf-8",
+            )
+            rep_path = root / "static_report.json"
+            rep_path.write_text(
+                json.dumps({
+                    "issues": [],
+                    "changed_paths": ["worker/v2/utils.py"],
+                    "pr_verdict": {"decision": "APPROVE", "blocking_issue_ids": [], "summary": "clean"},
+                }),
+                encoding="utf-8",
+            )
+
+            def fake_synth(issue, snippets, prev_err):
+                return {
+                    "entry": "worker/v2/utils.py:check_component",
+                    "case_script": (
+                        "def run_e2e(phase='before'):\n"
+                        "    from worker.v2.utils import check_component\n"
+                        "    try:\n"
+                        "        check_component({'non_tensor': 1})\n"
+                        "    except AttributeError as e:\n"
+                        "        return {'status': 'CONFIRMED', 'detail': str(e), 'entry': 'worker/v2/utils.py:check_component'}\n"
+                        "    return {'status': 'NOT_TRIGGERED', 'detail': 'ok', 'entry': 'worker/v2/utils.py:check_component'}\n"
+                    ),
+                    "fix_patch": "",
+                }
+
+            summary = auto_repro.verify_report(
+                report_path=rep_path,
+                target_repo=repo,
+                out_dir=root / "repro_out",
+                executor="local",
+                synthesizer=fake_synth,
+                active_mock_probe=True,
+                max_active_probes=1,
+            )
+            self.assertEqual(summary["confirmed_ids"], ["M1"])
+            verified = json.loads((root / "repro_out" / "report_verified.json").read_text(encoding="utf-8"))
+            self.assertEqual(verified["pr_verdict"]["decision"], "REQUEST_CHANGES")
+            self.assertEqual(len(verified["issues"]), 1)
+            self.assertTrue(verified["issues"][0]["verified_real_bug"])
+
 
 if __name__ == "__main__":
     unittest.main()

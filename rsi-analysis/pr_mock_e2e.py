@@ -63,11 +63,50 @@ if _saved_bi is not None:
     sys.modules["vllm_ascend._build_info"] = _saved_bi
     setattr(_va_real, "_build_info", _saved_bi)
 
+# Upstream vllm.* auto-compat shim (opt-out via MOCK_VLLM_AUTO_COMPAT=0):
+# Bridges minor version skew when the container's vllm predates a newer PR's upstream symbols
+# (e.g. CircularBufferSpec or vllm.v1.attention.ops.pcp) without masking vllm_ascend.* errors.
+import os as _os, types as _types, importlib.abc as _iabc, importlib.machinery as _imach
+_vllm_compat_used = []
+if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
+    def _make_compat_symbol(mod_name, attr_name):
+        _vllm_compat_used.append(f"{{mod_name}}.{{attr_name}}")
+        class _CompatSymbol:
+            def __init__(self, *a, **k): pass
+            def __call__(self, *a, **k): return None
+        _CompatSymbol.__name__ = attr_name
+        return _CompatSymbol
+
+    class _VllmMissingSubmoduleFinder(_iabc.MetaPathFinder, _iabc.Loader):
+        def find_spec(self, fullname, path, target=None):
+            if not fullname.startswith("vllm."):
+                return None
+            # Only act as last-resort fallback after standard finders
+            return _imach.ModuleSpec(fullname, self)
+        def create_module(self, spec):
+            mod = _types.ModuleType(spec.name)
+            mod.__path__ = []
+            mod.__getattr__ = lambda attr, _m=spec.name: _make_compat_symbol(_m, attr)
+            _vllm_compat_used.append(spec.name)
+            return mod
+        def exec_module(self, module):
+            pass
+
+    sys.meta_path.append(_VllmMissingSubmoduleFinder())
+    try:
+        import vllm.v1.kv_cache_interface as _kv_iface
+        if not hasattr(_kv_iface, "__getattr__"):
+            _kv_iface.__getattr__ = lambda attr: _make_compat_symbol("vllm.v1.kv_cache_interface", attr)
+    except Exception:
+        pass
+
 spi_live = {{k: (type(spi.get(k)).__module__ if spi.get(k) is not None else None)
              for k in ("comm_ledger", "engine_probe", "kv_contract", "offload_hook", "runtime_pool")}}
 ns = runpy.run_path({str(case_script)!r}, run_name="__rsimock_e2e__")
 res = ns["run_e2e"](phase={phase_label!r})
 res["spi_live"] = spi_live
+if _vllm_compat_used:
+    res["vllm_compat_shims"] = sorted(set(_vllm_compat_used))
 with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
     json.dump(res, _f, indent=2, ensure_ascii=False)
 """
