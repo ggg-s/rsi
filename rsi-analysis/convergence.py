@@ -154,7 +154,7 @@ def blocker(value):
             for key in ("kind", "missing", "why_unavailable", "attempted", "next_action")}
 
 
-def checked_record(sources, raw, *, issue):
+def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
     if not isinstance(raw, dict) or raw.get("phase") not in LIFECYCLE_PHASES:
         raise ValueError("Use a known lifecycle phase")
     status = raw.get("status")
@@ -164,7 +164,8 @@ def checked_record(sources, raw, *, issue):
     row = {key: raw[key] for key in ("phase", "status")}
     if repairs:
         row["protocol_repairs"] = repairs
-    row["evidence"] = citations(sources, raw.get("evidence", []), required=issue or status in ("checked", "not_applicable"))
+    require_evidence = issue or status == "checked" or (status == "not_applicable" and not allow_unreferenced_na)
+    row["evidence"] = citations(sources, raw.get("evidence", []), required=require_evidence)
     row["observation"] = text_field(raw.get("observation"), "observation")
     if issue:
         identifier = raw.get("id")
@@ -534,6 +535,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     assessment_focus = None
     seen_observations = {}
     scope_reviews = []
+    allow_unreferenced_na = context.get("investigation_mode") == "pr_diff" or bool(context.get("changed_paths"))
 
     if resume:
         with checkpoint.open(encoding="utf-8") as file:
@@ -552,7 +554,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     raise ValueError("Checkpoint initial source window no longer matches")
         for field, state in (("issues", issues), ("coverage", coverage)):
             for identifier, raw in prior[field].items():
-                row = checked_record(sources, raw, issue=field == "issues")
+                row = checked_record(
+                    sources, raw, issue=field == "issues",
+                    allow_unreferenced_na=allow_unreferenced_na,
+                )
                 if field == "issues":
                     try:
                         require_original_scope(row)
@@ -804,7 +809,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             for field, state in (("issues", issues), ("coverage", coverage)):
                 for raw in items(updates.get(field, []), field, maximum=16):
                     try:
-                        row = checked_record(sources, raw, issue=field == "issues")
+                        row = checked_record(
+                            sources, raw, issue=field == "issues",
+                            allow_unreferenced_na=allow_unreferenced_na,
+                        )
                         key = row["id"] if field == "issues" else row["phase"]
                         previous = state.get(key, {})
                         if field == "issues":

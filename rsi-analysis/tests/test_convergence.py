@@ -707,3 +707,21 @@ class ConvergenceTests(unittest.TestCase):
             with self.assertRaises(ValueError) as bad_ctx:
                 checked_record(sources, bad_id, issue=True)
             self.assertIn("call_chain.edges.activation.evidence", str(bad_ctx.exception))
+
+    def test_pr_diff_allows_batch_not_applicable_without_extra_evidence_reads(self):
+        from convergence import checked_record
+        from repository import Sources
+        with open_repository(self.source, kind="directory") as repo:
+            sources = Sources(repo)
+            # In pr_diff mode, not_applicable does not require fabricating read_id evidence
+            na_rec = {"phase": "ingress", "status": "not_applicable", "observation": "PR only modifies ops kernel", "evidence": []}
+            row = checked_record(sources, na_rec, issue=False, allow_unreferenced_na=True)
+            self.assertEqual(row["status"], "not_applicable")
+            self.assertEqual(row["evidence"], [])
+            # Non-pr_diff mode still requires evidence for not_applicable
+            with self.assertRaises(ValueError):
+                checked_record(sources, na_rec, issue=False, allow_unreferenced_na=False)
+            # Even in pr_diff mode, checked coverage still strictly requires evidence
+            chk_rec = {"phase": "prefill", "status": "checked", "boundaries": ["op"], "observation": "ok", "evidence": []}
+            with self.assertRaises(ValueError):
+                checked_record(sources, chk_rec, issue=False, allow_unreferenced_na=True)
