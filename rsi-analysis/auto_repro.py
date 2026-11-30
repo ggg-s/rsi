@@ -563,6 +563,34 @@ def verify_report(
     out_dir.mkdir(parents=True, exist_ok=True)
     cases_dir = out_dir / "cases"
     cases_dir.mkdir(parents=True, exist_ok=True)
+    # When verifying a specific git PR commit (`head_sha`), materialize an isolated snapshot
+    # of that exact commit so parallel workers never collide on the shared git working tree.
+    comp_meta = report.get("comparison") or {}
+    eff_head_for_snap = head_sha or comp_meta.get("target_commit")
+    exec_repo = target_repo
+    is_git_repo = (target_repo / ".git").exists() or (
+        (target_repo / "HEAD").is_file() and (target_repo / "objects").is_dir()
+    )
+    if eff_head_for_snap and is_git_repo:
+        snap_dir = out_dir / "_pr_snapshot"
+        if snap_dir.exists():
+            shutil.rmtree(snap_dir)
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        arch = subprocess.run(
+            ["git", "-C", str(target_repo), "archive", str(eff_head_for_snap)],
+            capture_output=True,
+            timeout=60,
+        )
+        if arch.returncode == 0 and arch.stdout:
+            untar = subprocess.run(
+                ["tar", "-x", "-C", str(snap_dir)],
+                input=arch.stdout,
+                capture_output=True,
+                timeout=60,
+            )
+            if untar.returncode == 0:
+                exec_repo = snap_dir
+
     remote_repo_synced = False
 
     synth_fn = synthesizer
@@ -633,7 +661,7 @@ def verify_report(
                             ssh_host, _ = parse_remote_mock(remote_mock)
                             _sync_repo_to_remote(
                                 ssh_host=ssh_host,
-                                target_repo=target_repo,
+                                target_repo=exec_repo,
                                 remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
                             )
                             remote_repo_synced = True
@@ -663,7 +691,7 @@ def verify_report(
                         )
                         exec_res = run_rsimock_closed_loop(
                             pr_id=case_id,
-                            pr_repo=target_repo,
+                            pr_repo=exec_repo,
                             case_script=script_path,
                             fix_patch=patch_path,
                             gate_out=gate_out,
@@ -673,7 +701,7 @@ def verify_report(
                         )
                     else:
                         exec_res = _execute_local_closed_loop(
-                            target_repo=target_repo,
+                            target_repo=exec_repo,
                             case_script=script_path,
                             fix_patch=patch_path if has_patch else None,
                         )
@@ -775,7 +803,7 @@ def verify_report(
 
             snippets: list[dict] = []
             for rel_f in (p_target.get("files") or [])[:4]:
-                fpath = target_repo / rel_f
+                fpath = exec_repo / rel_f
                 if fpath.is_file():
                     try:
                         raw_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -827,7 +855,7 @@ def verify_report(
                             ssh_host, _ = parse_remote_mock(remote_mock)
                             _sync_repo_to_remote(
                                 ssh_host=ssh_host,
-                                target_repo=target_repo,
+                                target_repo=exec_repo,
                                 remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
                             )
                             remote_repo_synced = True
@@ -857,7 +885,7 @@ def verify_report(
                         )
                         exec_res = run_rsimock_closed_loop(
                             pr_id=case_id,
-                            pr_repo=target_repo,
+                            pr_repo=exec_repo,
                             case_script=script_path,
                             fix_patch=patch_path,
                             gate_out=gate_out,
@@ -867,7 +895,7 @@ def verify_report(
                         )
                     else:
                         exec_res = _execute_local_closed_loop(
-                            target_repo=target_repo,
+                            target_repo=exec_repo,
                             case_script=script_path,
                             fix_patch=patch_path if has_patch else None,
                         )
