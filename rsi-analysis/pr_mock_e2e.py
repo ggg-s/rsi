@@ -85,8 +85,13 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
             return _imach.ModuleSpec(fullname, self)
         def create_module(self, spec):
             mod = _types.ModuleType(spec.name)
+            mod.__file__ = f"<vllm-compat:{{spec.name}}>"
             mod.__path__ = []
-            mod.__getattr__ = lambda attr, _m=spec.name: _make_compat_symbol(_m, attr)
+            def _getattr(attr, _m=spec.name):
+                if attr.startswith("__") and attr.endswith("__"):
+                    raise AttributeError(attr)
+                return _make_compat_symbol(_m, attr)
+            mod.__getattr__ = _getattr
             _vllm_compat_used.append(spec.name)
             return mod
         def exec_module(self, module):
