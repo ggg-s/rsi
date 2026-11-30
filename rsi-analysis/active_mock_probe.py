@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Mock-First Active Probing for PR stability verification.
+
+Solves the static-blindspot bottleneck where static LLM review emits `APPROVE (issues=0)`
+on subtle dynamic/operator/compiler/distributed PRs, leaving passive `auto_repro` with
+`total_triaged = 0`.
+
+Workflow:
+1. `classify_probe_targets(changed_paths, diff_text)` inspects the PR's changed Python
+   files and diff hunks to detect high-risk dynamic categories:
+   - `triton_kernel`: `@triton.jit` kernels or `kernel[grid](...)` launch sites
+   - `torch_compile`: `@torch.compile` / `support_torch_compile` / dynamic slicing
+   - `kv_cache_boundary`: KV cache / block zeroer / pool worker / tensor iteration
+   - `dist_sync`: `torch.distributed.barrier` / collective init / DP synchronization
+   - `hardware_config`: `hardware_profile` / `platform.py` / TP-DP-EP limit checks
+   - `cann_op_contract`: `torch_npu.npu_*` / `_C_ascend` / CANN buffer APIs
+2. `build_active_probe_plan(repo_path, base_sha, head_sha)` extracts the diff & symbols
+   and produces concrete probe targets (even when static `issues` is empty).
+3. `synthesize_active_probe_script(...)` uses a pluggable synthesizer (or LLM) to emit
+   a self-contained `case_script.py` with `run_e2e(phase)` that exercises the modified
+   code paths under `rsi-mock` (with `MOCK_TRITON_CONTRACT_GUARD=1`,
+   `MOCK_KERNEL_HOSTCHECK=1`, and optional `TRITON_INTERPRET=1`).
+4. `inject_confirmed_probes_into_report(report, probe_results)` promotes any `CONFIRMED`
+   runtime failure directly into `report["issues"]` and flips `pr_verdict.decision` from
+   `APPROVE` to `REQUEST_CHANGES` backed by real execution tracebacks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+
+
+_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "triton_kernel",
+        ("triton", "kernel"),
+        ("@triton.jit", "triton.language", "tl.load", "tl.store", "tl.constexpr", "register_warmup"),
+    ),
+    (
+        "torch_compile",
+        ("embedding", "compile", "graph", "ops/"),
+        ("torch.compile", "support_torch_compile", "mark_dynamic", "dynamo", "torch._dynamo"),
+    ),
+    (
+        "kv_cache_boundary",
+        ("kv_cache", "kv_pool", "pool_worker", "block_table", "worker/v2/utils"),
+        ("kv_cache", "zero_", "block_table", "prefix_retention", "slot_mapping"),
+    ),
+    (
+        "dist_sync",
+        ("distributed", "connector", "memcache", "mooncake", "comm"),
+        ("dist.barrier", "torch.distributed.barrier", "all_gather", "all_reduce", "dp_group"),
+    ),
+    (
+        "hardware_config",
+        ("hardware_profile", "platform.py", "device/"),
+        ("tensor_parallel", "hardware_profile", "soc_version", "check_and_update_config"),
+    ),
+    (
+        "cann_op_contract",
+        ("fused_moe", "mega_moe", "attention", "ops/"),
+        ("torch_npu.npu_", "_C_ascend", "npu_format_cast", "FRACTAL_NZ", "acl_format"),
+    ),
+)
+
+_DEF_RE = re.compile(r"^\+\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE)
+_CLASS_RE = re.compile(r"^\+\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(:]", re.MULTILINE)
+
+
+def classify_probe_targets(
+    changed_paths: list[str],
+    diff_text: str = "",
+) -> list[dict[str, Any]]:
+    """Identify high-risk dynamic/operator probe categories from changed files and diff text."""
+    prod_py = [
+        p for p in changed_paths
+        if p.endswith(".py")
+        and not p.startswith("tests/")
+        and "/tests/" not in p
+        and not Path(p).name.startswith("test_")
+    ]
+    if not prod_py:
+        return []
+
+    lower_diff = diff_text.lower()
+    modified_funcs = sorted(set(_DEF_RE.findall(diff_text)))[:16]
+    modified_classes = sorted(set(_CLASS_RE.findall(diff_text)))[:12]
+
+    targets: list[dict[str, Any]] = []
+    for category, path_cues, diff_cues in _CATEGORY_RULES:
+        matched_files = [p for p in prod_py if any(cue in p.lower() for cue in path_cues)]
+        matched_cues = [cue for cue in diff_cues if cue.lower() in lower_diff]
+        if matched_files or matched_cues:
+            targets.append({
+                "category": category,
+                "files": matched_files or prod_py[:4],
+                "matched_cues": matched_cues,
+                "modified_functions": modified_funcs,
+                "modified_classes": modified_classes,
+            })
+    return targets
+
+
+def _git_diff_info(repo_path: Path, base_sha: str, head_sha: str) -> tuple[list[str], str]:
+    files_out = subprocess.check_output(
+        ["git", "-C", str(repo_path), "diff", "--name-only", f"{base_sha}..{head_sha}"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    changed_paths = [line.strip() for line in files_out.splitlines() if line.strip()]
+    diff_text = subprocess.check_output(
+        ["git", "-C", str(repo_path), "diff", "--unified=3", f"{base_sha}..{head_sha}"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    return changed_paths, diff_text
+
+
+def build_active_probe_plan(
+    repo_path: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    max_targets: int = 3,
+) -> dict[str, Any]:
+    """Build a Mock-First active probing plan directly from a PR's git diff."""
+    changed_paths, diff_text = _git_diff_info(repo_path, base_sha, head_sha)
+    targets = classify_probe_targets(changed_paths, diff_text)[:max_targets]
+    return {
+        "repo_path": str(repo_path),
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "changed_paths": changed_paths,
+        "targets": targets,
+        "diff_excerpt": diff_text[:12000],
+    }
+
+
+def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> str:
+    """Construct a focused prompt instructing an LLM synthesizer to emit an adversarial rsi-mock probe."""
+    cat = target["category"]
+    category_guidance = {
+        "triton_kernel": (
+            "Test every Triton kernel launch and fallback compiled launch path. "
+            "rsi-mock enables MOCK_TRITON_CONTRACT_GUARD=1 (validating arg count/names/tl.constexpr/pointers) "
+            "and optionally TRITON_INTERPRET=1 (CPU execution). Try out-of-bounds/negative slots, empty tensors, "
+            "and fallback launch paths to expose signature mismatches or missing clamp/mask guards."
+        ),
+        "torch_compile": (
+            "Wrap the modified forward/op call in torch.compile(fn, dynamic=True, backend='eager') on CPU "
+            "and run with varying dynamic token/batch sizes (e.g., T=1, T=7, T=16) to expose "
+            "ConstraintViolationError or symbolic-shape slicing failures."
+        ),
+        "kv_cache_boundary": (
+            "Exercise the modified KV cache / block utility with heterogeneous/edge inputs: "
+            "nested lists/tuples containing non-Tensor metadata (None, int, dict), empty tensors, "
+            "and unaligned/boundary block sizes."
+        ),
+        "dist_sync": (
+            "Exercise the modified distributed/DP init path under simulated multi-rank / asymmetric rank "
+            "conditions or inspect whether an unconditional barrier is called on a subset of ranks."
+        ),
+        "hardware_config": (
+            "Exercise the modified platform/hardware_profile validation across multiple hardware profiles "
+            "and valid/invalid TP/DP/EP combinations to expose inconsistent limits."
+        ),
+        "cann_op_contract": (
+            "Exercise the modified torch_npu / CANN op or buffer wrapper with MOCK_KERNEL_HOSTCHECK=1 "
+            "using rectangular BF16/FP16 shapes, non-16-aligned dims, and repeated acquire/share/release calls."
+        ),
+    }.get(cat, "Exercise the modified functions with adversarial boundary inputs under rsi-mock.")
+
+    return (
+        f"You are writing a Mock-First active probe (`case_script.py`) for category `{cat}`.\n"
+        f"Target files: {target['files']}\n"
+        f"Modified functions: {target.get('modified_functions', [])}\n"
+        f"Modified classes: {target.get('modified_classes', [])}\n"
+        f"Guidance: {category_guidance}\n\n"
+        "Requirements:\n"
+        "1. Define `run_e2e(phase: str) -> dict` returning:\n"
+        "   `{'status': 'CONFIRMED' | 'NOT_TRIGGERED', 'detail': str, 'entry': str, 'category': str}`.\n"
+        "2. Return `CONFIRMED` ONLY when the real modified PR code raises an unhandled exception or "
+        "violates a concrete contract (TritonContractError, KernelContractError, ConstraintViolationError, "
+        "AttributeError, TypeError, IndexError, AssertionError) on a valid/reachable input.\n"
+        "3. Return `NOT_TRIGGERED` if the modified code handles all adversarial inputs cleanly.\n"
+        "4. Return JSON: `{\"case_script\": \"...\", \"rationale\": \"...\"}`.\n\n"
+        f"Diff excerpt:\n```diff\n{plan.get('diff_excerpt', '')[:6000]}\n```\n"
+    )
+
+
+def inject_confirmed_probes_into_report(
+    report: dict[str, Any],
+    probe_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Inject CONFIRMED Mock-First probe results into an rsi-analysis report.
+
+    Preserves zero-FP discipline: only `CONFIRMED` runtime failures mutate `issues`
+    and upgrade `pr_verdict.decision` to `REQUEST_CHANGES`.
+    """
+    updated = copy.deepcopy(report)
+    issues = updated.get("issues")
+    if not isinstance(issues, list):
+        issues = []
+        updated["issues"] = issues
+
+    confirmed_ids: list[str] = []
+    for idx, res in enumerate(probe_results, 1):
+        if str(res.get("status", "")).upper() != "CONFIRMED":
+            continue
+        iid = res.get("issue_id") or f"M{idx}"
+        category = res.get("category") or "active_mock_probe"
+        detail = str(res.get("detail") or "Runtime contract/stability violation confirmed by rsi-mock")
+        entry = str(res.get("entry") or (res.get("files") or ["unknown"])[0])
+        issues.append({
+            "id": iid,
+            "phase": res.get("phase") or "prefill",
+            "status": "supported",
+            "attribution": "introduced_by_pr",
+            "question": f"Active rsi-mock probe ({category}) on {entry}",
+            "observation": detail,
+            "decision": f"Confirmed runtime failure in {entry}: {detail}",
+            "runtime_verdict": "CONFIRMED",
+            "verified_real_bug": True,
+            "probe_category": category,
+            "evidence": [],
+        })
+        confirmed_ids.append(iid)
+
+    updated["active_mock_probes"] = probe_results
+    if confirmed_ids:
+        verdict = updated.get("pr_verdict")
+        if not isinstance(verdict, dict):
+            verdict = {}
+            updated["pr_verdict"] = verdict
+        verdict["decision"] = "REQUEST_CHANGES"
+        blocking = list(verdict.get("blocking_issue_ids") or [])
+        for iid in confirmed_ids:
+            if iid not in blocking:
+                blocking.append(iid)
+        verdict["blocking_issue_ids"] = blocking
+        verdict["summary"] = (
+            f"Mock-First active probe confirmed {len(confirmed_ids)} runtime stability defect(s): "
+            + ", ".join(confirmed_ids)
+        )
+    return updated
+
+
+def run_active_probes_with_runner(
+    plan: dict[str, Any],
+    *,
+    synthesizer: Callable[[dict[str, Any], dict[str, Any]], str],
+    executor: Callable[[str, dict[str, Any]], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Execute Mock-First active probes for each classified target using pluggable synthesizer & executor."""
+    results: list[dict[str, Any]] = []
+    for idx, target in enumerate(plan.get("targets", []), 1):
+        script = synthesizer(plan, target)
+        outcome = executor(script, target)
+        results.append({
+            "issue_id": f"M{idx}",
+            "category": target["category"],
+            "files": target["files"],
+            "status": outcome.get("status", "NOT_TRIGGERED"),
+            "detail": outcome.get("detail", ""),
+            "entry": outcome.get("entry", (target["files"] or [""])[0]),
+        })
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Mock-First active probe planner for PR diffs")
+    parser.add_argument("repo_path", type=Path)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--ref", required=True)
+    parser.add_argument("--max-targets", type=int, default=3)
+    args = parser.parse_args(argv)
+    plan = build_active_probe_plan(args.repo_path, args.base, args.ref, max_targets=args.max_targets)
+    print(json.dumps({k: v for k, v in plan.items() if k != "diff_excerpt"}, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

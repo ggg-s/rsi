@@ -605,12 +605,24 @@ def install() -> None:
     _orig_run = JITFunction.run
 
     def _patched_run(self, *args, grid=None, warmup: bool = False, **kwargs):
-        """先查 CPU 接管表；命中则执行等价实现，否则走真 run。"""
+        """先做 Triton 启动签名与契约校验，再查 CPU 接管表；命中则执行等价实现，否则走真 run。"""
         fn = getattr(self, "fn", None)
         name = getattr(fn, "__name__", None)
+        if fn is not None:
+            from mock_torch_npu.triton_contract_guard import (
+                is_guard_enabled,
+                is_interpret_fallback_enabled,
+                validate_triton_launch,
+            )
+            if is_guard_enabled():
+                validate_triton_launch(fn, args, kwargs, grid=grid, jit_obj=self, kernel_name=name)
+        else:
+            is_interpret_fallback_enabled = lambda: False  # noqa: E731
         impl = _CPU_KERNELS.get(name) if name else None
         if impl is not None and not warmup:
             return impl(grid=grid, *args, **kwargs)
+        if impl is None and is_interpret_fallback_enabled():
+            os.environ.setdefault("TRITON_INTERPRET", "1")
         return _orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
 
     _patched_run._mock_f41_wrapped = True  # type: ignore[attr-defined]

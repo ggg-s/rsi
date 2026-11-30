@@ -73,6 +73,8 @@ with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
 """
     env = dict(os.environ)
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env.setdefault("MOCK_TRITON_CONTRACT_GUARD", "1")
+    env.setdefault("MOCK_KERNEL_HOSTCHECK", "1")
     proc = subprocess.run(
         [sys.executable, "-S", "-c", bootstrap_code],
         env=env,

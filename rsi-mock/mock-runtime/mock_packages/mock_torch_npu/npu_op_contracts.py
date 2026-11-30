@@ -156,10 +156,23 @@ def install() -> None:
         _installed = True
         return
 
-    for attr, fn in _build_contracts().items():
-        setattr(mod, attr, fn)
-        _CONTRACTS[attr] = fn
+    from mock_torch_npu.kernel_hostcheck_contracts import register_fake_npu_ops, validate_npu_op_inputs
 
+    def _wrap_with_hostcheck(op_name: str, orig_fn: Callable) -> Callable:
+        def _checked(*args, **kwargs):
+            import os as _os
+            if _os.environ.get("MOCK_KERNEL_HOSTCHECK", "0") == "1":
+                validate_npu_op_inputs(op_name, *args, **kwargs)
+            return orig_fn(*args, **kwargs)
+        _checked.__name__ = getattr(orig_fn, "__name__", op_name)
+        return _checked
+
+    for attr, fn in _build_contracts().items():
+        wrapped = _wrap_with_hostcheck(attr, fn)
+        setattr(mod, attr, wrapped)
+        _CONTRACTS[attr] = wrapped
+
+    register_fake_npu_ops()
     _installed = True
 
 
