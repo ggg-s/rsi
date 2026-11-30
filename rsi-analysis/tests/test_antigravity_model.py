@@ -1,5 +1,10 @@
 """Offline checks for Antigravity selection, complete evidence and usage reporting."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import json
 import unittest
 from types import SimpleNamespace
@@ -150,6 +155,56 @@ class AntigravityModelTests(unittest.TestCase):
         self.assertEqual(model.usage_totals['prompt_tokens'], 100)
         self.assertEqual(model.usage_totals['prompt_cache_hit_tokens'], 60)
         self.assertEqual(model.usage_totals['completion_tokens'], 15)
+
+    @patch('antigravity_model.shutil.which', return_value='/bin/agy')
+    def test_session_reuse_deduplicates_observations_read_refs_and_unchanged_state(self, _):
+        r1 = [{'read_id': 'target:R1', 'repo': 'target', 'path': 'a.py', 'start': 1, 'end': 2, 'lines': ['1 | x = 1', '2 | y = 2']}]
+        r2 = [{'read_id': 'target:R2', 'repo': 'target', 'path': 'b.py', 'start': 1, 'end': 1, 'lines': ['1 | z = 3']}]
+        obs1 = [{'tool': 'search_code', 'result': {'matches': ['a.py:1: x = 1'] * 20}}]
+        obs2 = [{'tool': 'search_code', 'result': {'matches': ['b.py:1: z = 3']}}]
+        long_obs = 'detailed analysis observation ' * 10
+        cov = [{'phase': 'ingress', 'status': 'checked', 'observation': long_obs}]
+
+        msg1 = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': '{}'},
+                {'role': 'user', 'content': json.dumps({
+                    'work_item': {'kind': 'phase', 'id': 'prefill'},
+                    'recent_source': r1, 'work_observations': [obs1], 'coverage': cov,
+                })}]
+        msg2 = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': '{}'},
+                {'role': 'user', 'content': json.dumps({
+                    'work_item': {'kind': 'phase', 'id': 'prefill'},
+                    'recent_source': r1 + r2, 'work_observations': [obs1, obs2], 'coverage': cov,
+                })}]
+        t1 = self.result({'event': 'result', 'result': {'conversation_id': 'cid-1', 'response': '{"calls":[]}'}})
+        t2 = self.result({'event': 'result', 'result': {'conversation_id': 'cid-1', 'response': '{"calls":[]}'}})
+        with patch('antigravity_model.subprocess.run', side_effect=[t1, t2]) as run:
+            model = AntigravityModel('gemini-4-neon-medium')
+            model.respond(msg1)
+            model.respond(msg2)
+            delta = json.loads(run.call_args_list[1].kwargs['input'].split('\n\n', 1)[1])
+            # Only the new read descriptor R2 and new observation obs2 should be sent on turn 2
+            self.assertEqual([e['read_id'] for e in delta['recent_source']], ['target:R2'])
+            self.assertEqual(delta['work_observations'], [obs2])
+            # Unchanged verbose coverage observation should be compressed
+            self.assertEqual(delta['coverage'][0]['observation'], '(unchanged; see prior turn)')
+
+    @patch('antigravity_model.shutil.which', return_value='/bin/agy')
+    def test_session_resets_cleanly_after_max_session_turns(self, _):
+        r1 = [{'read_id': 'target:R1', 'repo': 'target', 'path': 'a.py', 'start': 1, 'end': 1, 'lines': ['1 | x = 1']}]
+        msg = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': '{}'},
+               {'role': 'user', 'content': json.dumps({'work_item': {'id': 'I1'}, 'work_reads': r1})}]
+        t1 = self.result({'event': 'result', 'result': {'conversation_id': 'cid-1', 'response': '{"calls":[]}'}})
+        t2 = self.result({'event': 'result', 'result': {'conversation_id': 'cid-1', 'response': '{"calls":[]}'}})
+        t3 = self.result({'event': 'result', 'result': {'conversation_id': 'cid-2', 'response': '{"calls":[]}'}})
+        with patch('antigravity_model.subprocess.run', side_effect=[t1, t2, t3]) as run:
+            model = AntigravityModel('gemini-4-neon-medium', max_session_turns=2)
+            model.respond(msg)  # turn 1 (fresh -> cid-1)
+            model.respond(msg)  # turn 2 (reuses cid-1)
+            model.respond(msg)  # turn 3 (hits max_session_turns=2 -> resets to fresh -> cid-2)
+            self.assertNotIn('--conversation', run.call_args_list[0].args[0])
+            self.assertIn('--conversation', run.call_args_list[1].args[0])
+            self.assertNotIn('--conversation', run.call_args_list[2].args[0])
+            self.assertEqual(model.conversation_id, 'cid-2')
 
 
 if __name__ == '__main__':

@@ -1,5 +1,10 @@
 """Unit tests for the complete RSI outer loop (benchmark_suite.py + self_iterate.py)."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import json
 import subprocess
 import tempfile
@@ -15,7 +20,7 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.methods_base = Path(__file__).with_name("methods.json")
+        self.methods_base = Path(__file__).resolve().parent.parent / "methods.json"
 
     def test_verify_causal_pair_rejects_inverted_timeline_and_no_overlap(self):
         # Inverted timeline (like #20856 created 12 days BEFORE #21949) must be rejected

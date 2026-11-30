@@ -1,5 +1,10 @@
 """Unit tests for auto-detected PR/diff stability analysis (pr_input.py + main.py)."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import json
 import subprocess
 import tempfile

@@ -1,5 +1,10 @@
 """Unit tests for the outer-loop RSI self-iteration driver (self_iterate.py)."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import json
 import tempfile
 import unittest
@@ -13,7 +18,7 @@ class SelfIterateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.methods_base = Path(__file__).with_name("methods.json")
+        self.methods_base = Path(__file__).resolve().parent.parent / "methods.json"
 
     def test_score_computes_hits_misses_false_positives_and_cache_rate(self):
         report = self.root / "report.json"

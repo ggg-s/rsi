@@ -70,11 +70,12 @@ def _run_suite_in_isolated_worktree(
     methods_store: Path,
     provider: str,
     model: str,
-    workers: int,
-    verify_mock: bool,
-    remote_mock: str | None,
-    remote_workspace_host: str,
-    remote_workspace_container: str,
+    reasoning_effort: str | None = None,
+    workers: int = 4,
+    verify_mock: bool = False,
+    remote_mock: str | None = None,
+    remote_workspace_host: str = "/root/gq_workspace",
+    remote_workspace_container: str = "/workspace",
 ) -> dict:
     """Evaluate a candidate methods_store (+ optional worktree code patch) without touching live repo."""
     if patch_path is None:
@@ -83,6 +84,7 @@ def _run_suite_in_isolated_worktree(
             out_dir=out_dir,
             provider=provider,
             model=model,
+            reasoning_effort=reasoning_effort,
             workers=workers,
             methods_store=methods_store,
             verify_mock=verify_mock,
@@ -113,6 +115,8 @@ def _run_suite_in_isolated_worktree(
                 "--model", model,
                 "--workers", str(workers),
             ]
+            if reasoning_effort and provider in ("antigravity", "codex"):
+                cmd.extend(["--reasoning-effort", reasoning_effort])
             if verify_mock:
                 cmd.append("--verify-mock")
             if remote_mock:
@@ -157,6 +161,7 @@ def run_goal_driven_outer_loop(
     log_path: Path = HERE / "iteration_log.jsonl",
     provider: str = "antigravity",
     model: str = "gemini-4-neon-medium",
+    reasoning_effort: str | None = None,
     workers: int = 4,
     verify_mock: bool = False,
     remote_mock: str | None = None,
@@ -199,6 +204,7 @@ def run_goal_driven_outer_loop(
                 out_dir=out_d,
                 provider=provider,
                 model=model,
+                reasoning_effort=reasoning_effort,
                 workers=workers,
                 methods_store=store,
                 verify_mock=verify_mock,
@@ -215,6 +221,7 @@ def run_goal_driven_outer_loop(
                 methods_store=store,
                 provider=provider,
                 model=model,
+                reasoning_effort=reasoning_effort,
                 workers=workers,
                 verify_mock=verify_mock,
                 remote_mock=remote_mock,
@@ -380,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log", type=Path, default=HERE / "iteration_log.jsonl")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", default="gemini-4-neon-medium")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--verify-mock", action="store_true", help="Enable auto_repro dynamic mock verification per PR")
     parser.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock (e.g. server182:gq-vllm-backup)")
@@ -400,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         log_path=args.log,
         provider=args.provider,
         model=args.model,
+        reasoning_effort=args.reasoning_effort,
         workers=args.workers,
         verify_mock=args.verify_mock,
         remote_mock=args.remote_mock,

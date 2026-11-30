@@ -1,5 +1,10 @@
 """Check transmitted evidence remains traceable after packing overlapping reads."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import io
 import json
 import unittest

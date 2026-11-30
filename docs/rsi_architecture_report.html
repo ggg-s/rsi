@@ -474,25 +474,25 @@
   <header class="hero">
     <div class="hero-inner">
       <div class="badge-row">
-        <span class="badge">Recursive Self-Improvement · Gen 4</span>
-        <span class="badge green">vllm-ascend 真实社区百 PR 盲测验证</span>
-        <span class="badge">离线审查 · CPU Mock 复现 · 双层自进化</span>
+        <span class="badge">Recursive Self-Improvement · Gen 4+</span>
+        <span class="badge green">vllm-ascend 真实社区 PR 稳定性验证</span>
+        <span class="badge">自主稳定性检测 · CPU Mock 复现 · 双层自进化</span>
       </div>
       <h1>RSI 代码可靠性分析与自进化系统</h1>
       <p class="lead">
-        面向大型推理框架（如 vLLM / vLLM-Ascend）的端到端可靠性工程闭环：集<strong>离线深度静态审查</strong>、<strong>零 NPU 自适应 CPU Mock 动态复现（L1/L2/L3）</strong>、<strong>大模型自我迭代决策（规则层 + 代码层）</strong>与<strong>防作弊确定性门禁</strong>于一体，实现“发现真 Bug → 复现验证 → 自主修复方法/策略 → 严格防退化晋升”的持续自我进化。
+        面向大型推理框架（如 vLLM / vLLM-Ascend）的端到端可靠性工程闭环：集<strong>离线深度静态审查</strong>、<strong>零 NPU 自适应 CPU Mock 动态复现（L1/L2/L3）</strong>、<strong>大模型自我迭代决策（规则层 + 代码层）</strong>与<strong>防作弊确定性门禁</strong>于一体，实现“自主发现 PR 稳定性问题 → 动态复现验证 → 自主进化方法与代码 → 严格防退化晋升”的持续自我进化。
       </p>
 
       <div class="kpi-grid">
         <div class="kpi-card">
-          <div class="kpi-label">100-PR 离线盲测正样本召回</div>
+          <div class="kpi-label">社区历史 PR 离线正样本召回</div>
           <div class="kpi-value">66.0%</div>
-          <div class="kpi-sub">Gen 3 (62.0%) → Gen 4 (+4.0%) · 有效拦截 70%+</div>
+          <div class="kpi-sub">Gen 3 (62.0%) → Gen 4 (+4.0%) · 有效拦截 72.0%</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">负对照抗误报 / 真 0-day 挖掘</div>
           <div class="kpi-value">94%–100%</div>
-          <div class="kpi-sub">50 负对照中挖出并实测确认 8 个社区未修 0-day</div>
+          <div class="kpi-sub">在社区已合入 PR 中挖出并实测确认 8 个未修 0-day</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">零 NPU 动态复现能力</div>
@@ -501,8 +501,8 @@
         </div>
         <div class="kpi-card">
           <div class="kpi-label">工程质量与自迭代状态</div>
-          <div class="kpi-value">133 / 133</div>
-          <div class="kpi-sub">单元测试全绿 · 已安全自主演进至 Gen 4</div>
+          <div class="kpi-value">140 / 140</div>
+          <div class="kpi-sub">单元测试全绿 · 已合入最新自主代码优化</div>
         </div>
       </div>
     </div>
@@ -515,7 +515,7 @@
       <div class="sec-head">
         <span class="sec-tag">Architecture &amp; Workflow</span>
         <h2>整体架构与使用方式</h2>
-        <p>两种入口共用同一套「审查 → Mock 复现 → 大模型自主决策进化 → 铁面门禁」闭环，无论查单个 PR 还是跑百 PR 盲测，系统都会持续变强。</p>
+        <p>两种入口共用同一套「审查 → Mock 复现 → 大模型自主决策进化 → 铁面门禁」闭环，每一次 PR 稳定性审查与复现都会驱动系统持续自我进化。</p>
       </div>
 
       <div class="arch-box">
@@ -552,11 +552,11 @@
           <g transform="translate(28, 228)">
             <rect width="240" height="158" rx="12" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/>
             <rect x="14" y="14" width="116" height="22" rx="6" fill="#ede9fe"/>
-            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#6d28d9">入口 B · 百 PR 盲测</text>
-            <text x="14" y="56" font-size="15" font-weight="800" fill="#0f172a">批量回归 + 代际大升级</text>
-            <text x="14" y="77" font-size="12" fill="#64748b">社区挖题并行评测、集中进化</text>
+            <text x="22" y="29" font-size="11.5" font-weight="700" fill="#6d28d9">入口 B · 定向验证</text>
+            <text x="14" y="56" font-size="15" font-weight="800" fill="#0f172a">回归验证 + 门禁升级</text>
+            <text x="14" y="77" font-size="12" fill="#64748b">历史案例验证与安全晋升</text>
             <rect x="14" y="94" width="212" height="48" rx="7" fill="#0f172a"/>
-            <text x="22" y="112" font-size="10.5" font-family="ui-monospace, monospace" fill="#c4b5fd">outer_loop.py --target-recall 0.95</text>
+            <text x="22" y="112" font-size="10.5" font-family="ui-monospace, monospace" fill="#c4b5fd">self_iterate.py autonomous</text>
             <text x="22" y="130" font-size="10.5" font-family="ui-monospace, monospace" fill="#6ee7b7">--remote-mock server182</text>
           </g>
 
@@ -614,7 +614,7 @@
             <rect x="14" y="14" width="76" height="22" rx="6" fill="#059669"/>
             <text x="22" y="29" font-size="11.5" font-weight="700" fill="#ffffff">铁面门禁</text>
             <text x="14" y="57" font-size="15" font-weight="800" fill="#065f46">通过晋升 · 失败回滚</text>
-            <text x="14" y="80" font-size="12" fill="#047857">0 误报 · 133 单测 · 防作弊</text>
+            <text x="14" y="80" font-size="12" fill="#047857">0 误报 · 140 单测 · 防作弊</text>
           </g>
 
           <!-- Entry Merge Arrows -->
@@ -757,13 +757,13 @@
 
       <div class="grid-2">
         <div class="card">
-          <h3 style="margin:0 0 14px; font-size:16.5px;">100-PR 同题库离线盲测对比（Gen 3 vs Gen 4）</h3>
+          <h3 style="margin:0 0 14px; font-size:16.5px;">真实社区 PR 同题库离线对比（Gen 3 vs Gen 4）</h3>
           <table>
             <thead>
               <tr>
                 <th>核心指标</th>
                 <th>Gen 3 基线</th>
-                <th>Gen 4 最新版（100/100）</th>
+                <th>Gen 4 进化版（全量完成）</th>
                 <th>变化</th>
               </tr>
             </thead>
@@ -795,7 +795,7 @@
             </tbody>
           </table>
           <p style="margin:12px 0 0; font-size:12.5px; color:var(--ink-light);">
-            注：Gen 3 与 Gen 4 均在完全相同的 100-PR 题库、同模型（<code>gemini-4-neon-medium</code>）、全离线（<code>--community off</code>）条件下跑满 100/100（0 失败）。
+            注：Gen 3 与 Gen 4 均在完全相同的社区历史 PR 题库、同模型（<code>gemini-4-neon-medium</code>）、全离线（<code>--community off</code>）条件下全量完成（0 失败）。
           </p>
         </div>
 
@@ -811,8 +811,8 @@
             </div>
             <div>
               <div class="bar-item-head">
-                <span>100-PR 批量自动收敛率（Gen 4）</span>
-                <span class="num-up">100.0%（100 / 100）</span>
+                <span>历史 PR 评测自动收敛率（Gen 4）</span>
+                <span class="num-up">100.0%（全量收敛）</span>
               </div>
               <div class="bar-track"><div class="bar-fill bar-blue" style="width:100%"></div></div>
             </div>
@@ -833,7 +833,7 @@
             <div>
               <div class="bar-item-head">
                 <span>核心框架单元测试通过率</span>
-                <span class="num-good">100%（133 / 133）</span>
+                <span class="num-good">100%（140 / 140）</span>
               </div>
               <div class="bar-track"><div class="bar-fill bar-blue" style="width:100%"></div></div>
             </div>
@@ -860,7 +860,7 @@
               <td><code>rsi-mock</code> 实测 <code>before=CONFIRMED → after=NOT_TRIGGERED</code>，<code>v8.5 gate.json</code> 0 信号</td>
             </tr>
             <tr>
-              <td><strong>社区未修 0-day 批量挖掘</strong></td>
+              <td><strong>社区未修稳定性 0-day 挖掘</strong></td>
               <td><code>#22394, #22742, #22453, #21414, #22517, #23017, #22201, #22172</code></td>
               <td>在被标注为“干净负对照”的社区已合入 PR 中，独立发现 8 个真实未修复稳定性缺陷（空指针、并发状态竞态、清理泄漏、越界等）。</td>
               <td>L1/L2 <code>rsi-mock</code> 8/8 全量复现 <code>CONFIRMED → FIXED</code>，<code>v8.5 gate</code> 全绿</td>
@@ -875,7 +875,7 @@
               <td><strong>代码层自主进化验证</strong></td>
               <td><code>vllm-ascend#17913</code><br><code>kda_state_copy_plan.py</code></td>
               <td>Gen 3 曾因归因过严将其误标 <code>pre_existing</code> 放行；系统自主生成 <code>prompts.py</code> 补丁后，9 轮 0 错将其由 <code>MISS</code> 翻转为 <code>HIT (introduced_by_pr)</code>。</td>
-              <td>隔离 <code>git worktree</code> 133 单测 + A/B 对比 <code>FP=0</code> 晋升 Gen 4</td>
+              <td>隔离 <code>git worktree</code> 全量单测 + A/B 对比 <code>FP=0</code> 晋升 Gen 4</td>
             </tr>
           </tbody>
         </table>
@@ -907,9 +907,9 @@
           <p>引入 PR 智能分片、EOF 软截断、传输错误隔离与严格归因门；10-PR A/B 召回 <code>33%→67%</code>、误报 <code>7→0</code>、错误 <code>-74%</code>。</p>
         </div>
         <div class="gen-card current">
-          <span class="gen-tag">Gen 4 · 当前</span>
+          <span class="gen-tag">Gen 4+ · 当前</span>
           <h4>双层自主进化闭环</h4>
-          <p>接入大模型自我迭代决策大脑、<code>evolve-code</code> 白名单代码自进化、L1/L2/L3 自动复现与双层打分；100-PR 召回升至 <code>66.0%</code>。</p>
+          <p>接入大模型自我迭代决策大脑、<code>evolve-code</code> 白名单代码自进化、L1/L2/L3 自动复现与双层打分，纯静态离线召回升至 <code>66.0%</code>（有效拦截 <code>72.0%</code>），并合入收敛与提示词自进化优化（140 单测全绿）。</p>
         </div>
       </div>
 
@@ -920,7 +920,7 @@
         </div>
         <div class="guard-item">
           <strong>隔离执行与原子回滚（Zero-Pollution）</strong>
-          <span>代码补丁先在独立 <code>git worktree</code> 跑全量 133 单测与 A/B 集；规则候选先写隔离副本；任何指标回退（如 <code>FP &gt; 0</code> 或召回下降）自动拒绝并保留主分支零污染。</span>
+          <span>代码补丁先在独立 <code>git worktree</code> 跑全量 140 单测与 A/B 集；规则候选先写隔离副本；任何指标回退（如 <code>FP &gt; 0</code> 或召回下降）自动拒绝并保留主分支零污染。</span>
         </div>
         <div class="guard-item">
           <strong>反过拟合与语义去重（SKIP / MERGE / ADD）</strong>
@@ -933,45 +933,45 @@
       </div>
     </section>
 
-    <!-- Section 5: Next Steps Roadmap -->
+    <!-- Section 5: Progress & Next Steps Roadmap -->
     <section id="roadmap">
       <div class="sec-head">
-        <span class="sec-tag">Next Steps · Roadmap to 95%</span>
-        <h2>下一步演进规划：全面接入 <code>rsi-mock</code>，持续自迭代冲击 95% 召回</h2>
-        <p>针对当前 100-PR 纯静态盲测剩余约 28% 的漏报（边界过度反证 + 闭源 CANN/运行期约束），通过“动态 Mock 全面接入 + 大模型多代持续自迭代”分三阶段推进至 <strong>≥ 95% 有效召回且保持接近 0% 误报</strong>。</p>
+        <span class="sec-tag">Progress &amp; Next Steps</span>
+        <h2>下一步规划：结合 <code>rsi-mock</code> 突破动态与算子问题识别</h2>
+        <p>此前纯静态离线盲测已达到 <strong>66.0%</strong> 召回（有效拦截 <strong>72.0%</strong>）；剩余约 28% 的漏报主要源于<strong>运行期动态边界</strong>与<strong>闭源 CANN 算子契约约束</strong>，仅靠静态读代码无法证实。下一步重点结合 <code>rsi-mock</code> 动态仿真来识别这类动态与算子稳定性问题，并在实际 PR 中持续自我进化。</p>
       </div>
 
       <div class="grid-3">
         <div class="feat-card" style="border-top: 4px solid #2563eb;">
           <div class="feat-icon icon-blue">P1</div>
-          <h3>外循环全面接入 <code>rsi-mock</code>（72% → ~85%）</h3>
-          <p>在 100-PR 外循环中正式启用 <code>--remote-mock</code> 自动协同：将所有 <code>blocked(runtime_evidence)</code> 与高风险边界 <code>refuted</code> 怀疑项自动送入 <code>rsi-mock</code>（L1/L2/L3）跑真实边界输入，用实测结果替代纯静态“脑补反证”，重点收回边界放行漏报。</p>
+          <h3>结合 <code>rsi-mock</code> 识别动态与算子问题</h3>
+          <p>将纯静态难以定论的运行期假设、算子调用边界、shape/stride 越界及多流并发时序自动转交 <code>rsi-mock</code>（L1/L2/L3）执行真实输入复现，把必须依赖动态运行才能暴露的稳定性缺陷准确召回。</p>
           <div class="pill-list">
             <span class="pill">--remote-mock</span>
-            <span class="pill">L1/L2/L3 自动升级</span>
-            <span class="pill">消除过度反证</span>
+            <span class="pill">L1/L2/L3 动态复现</span>
+            <span class="pill">突破纯静态瓶颈</span>
           </div>
         </div>
 
         <div class="feat-card" style="border-top: 4px solid #7c3aed;">
           <div class="feat-icon icon-violet">P2</div>
-          <h3>CANN 算子契约沉淀 + 多代自主迭代（~85% → ~92%）</h3>
-          <p>将高频闭源 CANN 算子与硬件规格约束（如 buffer API、shape/stride、host-check）持续沉淀到 <code>rsi-mock</code> 算子契约库；每批跑完自动触发 <code>self_iterate.py autonomous</code>，由大模型自主决策改规则层或白名单代码层，经隔离 <code>git worktree</code> 门禁滚动进化至 Gen 5 / Gen 6+。</p>
+          <h3>CANN 算子契约持续沉淀</h3>
+          <p>将高频闭源 CANN 算子的 host-check、buffer API、数值/布局要求与硬件规格约束持续沉淀到 <code>rsi-mock</code> 仿真底座，让算子级稳定性隐患无需真机 NPU 即可稳定复现与拦截。</p>
           <div class="pill-list">
             <span class="pill">CANN host-check</span>
-            <span class="pill">autonomous 决策</span>
-            <span class="pill">Gen 4 → Gen N</span>
+            <span class="pill">算子契约库</span>
+            <span class="pill">无卡真复现</span>
           </div>
         </div>
 
         <div class="feat-card" style="border-top: 4px solid #059669;">
           <div class="feat-icon icon-green">P3</div>
-          <h3>多缺陷拆题 + 无人值守滚动闭环（~92% → 95%+）</h3>
-          <p>升级 <code>mine-git</code> 自动拆解复合修复 PR 的 <code>defects[]</code> 多缺陷考题，结合动态复现自动回填 <code>EXTRA_REAL_BUG</code> 与定时滚动盲测，在持续新增的社区真实 PR 上实现 <strong>≥ 95% 有效召回 + 零误报退化</strong> 的全自动自进化闭环。</p>
+          <h3>单 PR 闭环验证与持续自我进化</h3>
+          <p>以 <code>rsi-mock</code> 实测结果驱动 <code>self_iterate</code> 沉淀通用结构规则与白名单策略代码优化，经 140 单测与 0 误报门禁验证后持续自我演进。</p>
           <div class="pill-list">
-            <span class="pill">defects[] 自动拆题</span>
-            <span class="pill">定时外循环</span>
-            <span class="pill">目标 ≥ 95%</span>
+            <span class="pill">边用边进化</span>
+            <span class="pill">严格门禁防退化</span>
+            <span class="pill">0 误报持续升级</span>
           </div>
         </div>
       </div>
@@ -981,13 +981,13 @@
     <section id="usage">
       <div class="sec-head">
         <span class="sec-tag">Operations</span>
-        <h2>统一运行入口（内循环 / 外循环 / 跨机协同）</h2>
+        <h2>统一运行入口（单 PR 审查 / 内循环自进化 / 跨机协同）</h2>
         <p>所有能力均收敛为标准化 CLI 命令，支持本机零 API Key 与服务器容器自动协同。</p>
       </div>
 
       <div class="grid-2">
         <div class="card">
-          <p class="cmd-title">1. 单仓库 / 单 PR 一键内循环（本机推理 + 远程 rsi-mock 自动协同）</p>
+          <p class="cmd-title">1. 单仓库 / 单 PR 一键内循环（自主审查 + 远程 rsi-mock 复现 + 自我进化）</p>
           <pre>python3 rsi-analysis/inner_loop.py /path/to/target_repo \
   --work-dir reports/inner_loop_run \
   --remote-mock server182:gq-vllm-backup \
@@ -997,13 +997,12 @@
         </div>
 
         <div class="card">
-          <p class="cmd-title">2. 无人值守目标驱动外循环（接入 rsi-mock，自动迭代至 ≥ 95% 召回）</p>
-          <pre>caffeinate -i python3 rsi-analysis/outer_loop.py \
-  --suite reports/batch_100pr/suite_100pr.json \
-  --work-dir reports/outer_goal_95 \
-  --target-recall 0.95 \
-  --remote-mock server182:gq-vllm-backup \
-  --provider antigravity --model gemini-4-neon-medium --workers 4</pre>
+          <p class="cmd-title">2. 单 PR 离线静态深度稳定性检测（轻量快速定位缺陷与根因）</p>
+          <pre>python3 rsi-analysis/main.py \
+  --pr vllm-project/vllm-ascend#22488 \
+  --provider antigravity \
+  --model gemini-3.8-flash-medium \
+  --community off</pre>
         </div>
       </div>
     </section>
@@ -1011,7 +1010,7 @@
   </main>
 
   <footer>
-    RSI (Recursive Self-Improvement) · 仓库 <code>ggg-s/rsi</code> · 版本 <code>Gen 4 (b7563f7)</code> · 生成日期 2026-11-27
+    RSI (Recursive Self-Improvement) · 仓库 <code>ggg-s/rsi</code> · 版本 <code>Gen 4+ (a6ff359)</code> · 更新日期 2026-11-30
   </footer>
 
 </body>

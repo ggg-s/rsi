@@ -1,5 +1,10 @@
 """Exercise investigation decisions with scripted JSON and local Git fixtures only."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import io
 import json
 import tempfile
@@ -127,7 +132,7 @@ class InvestigationTests(unittest.TestCase):
                 + "        request.advance()\n" * 40
                 + "        if request.ready:\n            worker.submit(request.blocks)\n"
             )
-            methods = json.loads(Path(__file__).with_name("methods.json").read_text())
+            methods = json.loads((Path(__file__).resolve().parent.parent / "methods.json").read_text())
             seen = []
             outer = self
 
@@ -188,7 +193,7 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(len(plan["stages"]), 6)
 
     def test_survey_followup_preserves_valid_reviews_but_accepts_explicit_retractions(self):
-        methods = json.loads(Path(__file__).with_name("methods.json").read_text())
+        methods = json.loads((Path(__file__).resolve().parent.parent / "methods.json").read_text())
         for mode in ("invalid_citation", "retracted", "duplicate", "read_error", "budget"):
             with self.subTest(mode=mode):
                 attempts = []

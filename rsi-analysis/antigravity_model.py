@@ -11,7 +11,7 @@ from model_context import compact_messages
 
 
 class AntigravityModel:
-    def __init__(self, model=None, timeout=180, reasoning_effort=None):
+    def __init__(self, model=None, timeout=180, reasoning_effort=None, max_session_turns=16):
         gemini_bin = os.path.expanduser("~/.gemini/bin/agy")
         self.executable = (
             shutil.which("agy")
@@ -28,12 +28,25 @@ class AntigravityModel:
         if reasoning_effort not in (None, "low", "medium", "high", "xhigh", "max", "ultra"):
             raise ValueError("Use a supported Antigravity reasoning effort")
         self.reasoning_effort = reasoning_effort
+        self.max_session_turns = max_session_turns
         self.last_usage = {}
         self.usage_totals = {}
         self.last_context_stats = {}
         self.conversation_id = None
+        self._session_turns = 0
         self._sent_source_lines = set()
+        self._sent_obs_sigs = set()
+        self._sent_read_refs = set()
+        self._sent_state_obs = {}
         self._session_dir = None
+
+    def _reset_session_state(self):
+        self.conversation_id = None
+        self._session_turns = 0
+        self._sent_source_lines.clear()
+        self._sent_obs_sigs.clear()
+        self._sent_read_refs.clear()
+        self._sent_state_obs.clear()
 
     def _get_session_dir(self):
         if self._session_dir is None:
@@ -51,14 +64,30 @@ class AntigravityModel:
         except Exception:
             pass
 
-    def _extract_source_lines(self, packed_messages):
+    _DELTA_READ_FIELDS = ("recent_source", "shared_evidence", "work_reads", "evidence_updates")
+
+    @staticmethod
+    def _obs_sig(item):
+        return json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def _read_ref_key(field, entry):
+        if isinstance(entry, dict) and entry.get("read_id") is not None:
+            return (field, entry.get("read_id"), entry.get("start"), entry.get("end"))
+        return None
+
+    def _extract_payload(self, packed_messages):
         if not packed_messages:
-            return []
+            return None
         try:
             payload = json.loads(packed_messages[-1]["content"])
         except (ValueError, TypeError):
-            return []
-        if not isinstance(payload, dict) or "source_text" not in payload:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _extract_source_lines(self, packed_messages):
+        payload = self._extract_payload(packed_messages)
+        if not payload or "source_text" not in payload:
             return []
         lines = []
         for entry in payload.get("source_text", []):
@@ -68,12 +97,30 @@ class AntigravityModel:
                 lines.append((repo, path, line))
         return lines
 
+    def _record_sent_payload(self, packed_messages):
+        self._sent_source_lines.update(self._extract_source_lines(packed_messages))
+        payload = self._extract_payload(packed_messages)
+        if not payload:
+            return
+        for batch in payload.get("work_observations", []) or []:
+            if isinstance(batch, list):
+                for item in batch:
+                    self._sent_obs_sigs.add(self._obs_sig(item))
+            else:
+                self._sent_obs_sigs.add(self._obs_sig(batch))
+        for field in self._DELTA_READ_FIELDS:
+            for entry in payload.get(field, []) or []:
+                key = self._read_ref_key(field, entry)
+                if key is not None:
+                    self._sent_read_refs.add(key)
+        for kind, id_key in (("coverage", "phase"), ("issues", "id")):
+            for row in payload.get(kind, []) or []:
+                if isinstance(row, dict) and row.get(id_key) and isinstance(row.get("observation"), str):
+                    self._sent_state_obs[(kind, row[id_key])] = row["observation"]
+
     def _build_prompt(self, packed_messages, *, use_session):
         if use_session and packed_messages:
-            try:
-                payload = json.loads(packed_messages[-1]["content"])
-            except (ValueError, TypeError):
-                payload = None
+            payload = self._extract_payload(packed_messages)
             if isinstance(payload, dict) and "work_item" in payload:
                 delta_source = []
                 for entry in payload.get("source_text", []):
@@ -85,6 +132,46 @@ class AntigravityModel:
                         delta_source.append({"repo": repo, "path": path, "lines": new_lines})
                 delta_payload = dict(payload)
                 delta_payload["source_text"] = delta_source
+
+                # Deduplicate work_observations already sent earlier in this server-side conversation.
+                if "work_observations" in delta_payload and isinstance(delta_payload["work_observations"], list):
+                    delta_obs = []
+                    for batch in delta_payload["work_observations"]:
+                        if isinstance(batch, list):
+                            new_items = [item for item in batch if self._obs_sig(item) not in self._sent_obs_sigs]
+                            if new_items:
+                                delta_obs.append(new_items)
+                        elif self._obs_sig(batch) not in self._sent_obs_sigs:
+                            delta_obs.append(batch)
+                    delta_payload["work_observations"] = delta_obs
+
+                # Deduplicate read descriptors already sent earlier in this server-side conversation.
+                for field in self._DELTA_READ_FIELDS:
+                    if field in delta_payload and isinstance(delta_payload[field], list):
+                        filtered = []
+                        for entry in delta_payload[field]:
+                            key = self._read_ref_key(field, entry)
+                            if key is None or key not in self._sent_read_refs:
+                                filtered.append(entry)
+                        delta_payload[field] = filtered
+
+                # Avoid repeating unchanged verbose observations in coverage/issues state summaries.
+                for kind, id_key in (("coverage", "phase"), ("issues", "id")):
+                    if kind in delta_payload and isinstance(delta_payload[kind], list):
+                        compact_rows = []
+                        for row in delta_payload[kind]:
+                            if (
+                                isinstance(row, dict)
+                                and row.get(id_key)
+                                and isinstance(row.get("observation"), str)
+                                and len(row["observation"]) > 120
+                                and self._sent_state_obs.get((kind, row[id_key])) == row["observation"]
+                            ):
+                                compact_rows.append({**row, "observation": "(unchanged; see prior turn)"})
+                            else:
+                                compact_rows.append(row)
+                        delta_payload[kind] = compact_rows
+
                 if isinstance(delta_payload.get("source_delivery"), dict):
                     delta_payload["source_delivery"] = {
                         **delta_payload["source_delivery"],
@@ -93,18 +180,18 @@ class AntigravityModel:
                     }
                 return (
                     "Continue the external RSI controller session. Previously sent system rules, context, "
-                    "and source_text lines remain in conversation history; only new source lines and the "
-                    "latest controller turn are below. Do not invoke Antigravity tools. Return the next "
-                    "controller action as one raw JSON object starting with '{' and ending with '}'. "
+                    "source_text lines, read descriptors, and observations remain in conversation history; "
+                    "only new deltas and the latest controller turn are below. Do not invoke Antigravity tools. "
+                    "Return the next controller action as one raw JSON object starting with '{' and ending with '}'. "
                     "Do not include prose, explanations, or markdown code fences.\n\n"
-                    + json.dumps(delta_payload, ensure_ascii=False)
+                    + json.dumps(delta_payload, ensure_ascii=False, separators=(",", ":"))
                 )
         return (
             "Act as the language model for the external RSI controller. "
             "Use only the transcript below. Do not invoke Antigravity tools. "
             "Return the next controller action as one raw JSON object starting with '{' and ending with '}'. "
             "Do not include prose, explanations, or markdown code fences.\n\n"
-            + json.dumps(packed_messages, ensure_ascii=False)
+            + json.dumps(packed_messages, ensure_ascii=False, separators=(",", ":"))
         )
 
     def _run_cli(self, prompt, *, conversation_id=None):
@@ -135,6 +222,12 @@ class AntigravityModel:
     def respond(self, messages):
         messages, self.last_context_stats = compact_messages(messages)
         self.last_usage = {}
+        if (
+            self.conversation_id is not None
+            and self.max_session_turns
+            and self._session_turns >= self.max_session_turns
+        ):
+            self._reset_session_state()
         use_session = self.conversation_id is not None and bool(messages)
         prompt = self._build_prompt(messages, use_session=use_session)
         result = self._run_cli(prompt, conversation_id=self.conversation_id if use_session else None)
@@ -142,8 +235,7 @@ class AntigravityModel:
         # If a resumed session fails (e.g., expired on server), transparently fall back to a fresh session once,
         # unless the failure is a 429 quota/rate-limit error (retrying immediately would only burn another hit).
         if use_session and result.returncode != 0 and not self._is_rate_limit_error(result):
-            self.conversation_id = None
-            self._sent_source_lines.clear()
+            self._reset_session_state()
             prompt = self._build_prompt(messages, use_session=False)
             result = self._run_cli(prompt, conversation_id=None)
 
@@ -218,8 +310,12 @@ class AntigravityModel:
             raise ValueError("Antigravity did not return a model message")
 
         if returned_cid:
+            if returned_cid != self.conversation_id:
+                self._session_turns = 1
+            else:
+                self._session_turns += 1
             self.conversation_id = returned_cid
-            self._sent_source_lines.update(self._extract_source_lines(messages))
+            self._record_sent_payload(messages)
 
         return replies[-1]
 

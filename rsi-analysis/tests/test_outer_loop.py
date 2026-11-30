@@ -9,12 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import outer_loop
 from self_iterate import run_autonomous_evolution
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent
 
 
 def _init_mini_rsi_repo(root: Path, initial_policy: str = "v1") -> tuple[Path, Path]:

@@ -528,6 +528,7 @@ def run_suite_batch(
     out_dir: Path,
     provider: str = "antigravity",
     model: str = "gemini-4-neon-medium",
+    reasoning_effort: str | None = None,
     workers: int = 4,
     max_turns: int = 0,
     methods_store: Path | None = None,
@@ -612,6 +613,8 @@ def run_suite_batch(
             "--model", model,
             "--checkpoint", str(ckpt_path),
         ])
+        if reasoning_effort and provider in ("antigravity", "codex"):
+            cmd.extend(["--reasoning-effort", reasoning_effort])
         if ckpt_path.exists():
             cmd.append("--resume")
         if max_turns and max_turns > 0:
@@ -711,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--out-dir", type=Path, required=True)
     p_run.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     p_run.add_argument("--model", default="gemini-4-neon-medium")
+    p_run.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
     p_run.add_argument("--workers", type=int, default=4)
     p_run.add_argument("--max-turns", type=int, default=0, help="Optional per-PR turn cap (default: 0, disabled for self-convergence)")
     p_run.add_argument("--methods-store", type=Path, help="Optional isolated learned_methods.json for A/B candidate runs")
@@ -757,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             provider=args.provider,
             model=args.model,
+            reasoning_effort=args.reasoning_effort,
             workers=args.workers,
             max_turns=args.max_turns,
             methods_store=args.methods_store,

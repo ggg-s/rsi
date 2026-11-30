@@ -1,5 +1,10 @@
 """Unit tests for the Mode-A rsi-analysis <-> rsi-mock bridge."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import csv
 import json
 import subprocess
@@ -108,7 +113,7 @@ class MockBridgeTests(unittest.TestCase):
             self.assertTrue((case_dir / "source_finding.json").is_file())
 
         # If rsi-mock's real lint.py exists in the workspace, validate our output against it!
-        real_lint = Path(__file__).resolve().parent.parent / "rsi-mock" / "mock-hardening" / "e2e" / "lint.py"
+        real_lint = Path(__file__).resolve().parent.parent.parent / "rsi-mock" / "mock-hardening" / "e2e" / "lint.py"
         if real_lint.is_file():
             proc = subprocess.run(
                 [sys.executable, str(real_lint), "--manifest", str(manifest), "--root", str(e2e_root)],
@@ -138,7 +143,7 @@ class MockBridgeTests(unittest.TestCase):
     def test_local_method_learning_enforces_domain_agnostic_abstraction(self):
         from method_library import MethodLibrary
 
-        base = Path(__file__).with_name("methods.json")
+        base = Path(__file__).resolve().parent.parent / "methods.json"
         store = self.root / "learned_methods.json"
         lib = MethodLibrary(base, store)
 

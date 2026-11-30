@@ -1,5 +1,10 @@
 """Regression checks for source-backed, concurrent methodology learning."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import io
 import json
 import tempfile
@@ -59,7 +64,7 @@ class LearningTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix="rsi-learning-test-")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve()
-        self.library = MethodLibrary(Path(__file__).with_name("methods.json"), self.root / "learned.json")
+        self.library = MethodLibrary(Path(__file__).resolve().parent.parent / "methods.json", self.root / "learned.json")
         self.community = Community([REPOSITORY], budget=20)
         self.transport = patch.object(self.community.opener, "open", side_effect=github_response)
         self.transport.start()
@@ -263,7 +268,7 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(report["community_lookup"]["requests"], 3)
         self.assertEqual(report["coverage"][3]["methods"][0]["community_references"][0]["id"], "retain_pending_write")
         self.assertEqual(report["method_updates"][0]["refinement_id"], "retain_pending_write")
-        restarted = MethodLibrary(Path(__file__).with_name("methods.json"), self.library.store)
+        restarted = MethodLibrary(Path(__file__).resolve().parent.parent / "methods.json", self.library.store)
         self.assertEqual(restarted.get("kv_transfer")["methods"][1]["refinements"][0]["id"], "retain_pending_write")
 
 

@@ -1,5 +1,10 @@
 """Generic source fixtures exercise model choices, correction and call-chain evidence."""
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import json
 import tempfile
 import unittest
@@ -39,7 +44,7 @@ class SurveyDecisionTests(unittest.TestCase):
         self.repo = opened.__enter__()
         self.addCleanup(opened.__exit__, None, None, None)
         self.sources = Sources(self.repo)
-        self.methods = json.loads(Path(__file__).with_name("methods.json").read_text())
+        self.methods = json.loads((Path(__file__).resolve().parent.parent / "methods.json").read_text())
         self.snapshots = {"target": {"label": "generic-engine", "lifecycle_hints": {}}}
 
     def mapped(self, *, evidence=None):
