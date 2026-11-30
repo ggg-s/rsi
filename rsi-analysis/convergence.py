@@ -82,7 +82,7 @@ class WorkRotation:
                     self.last_kind = kind
                     return {"kind": kind, "id": identifier,
                             "instruction": "Advance this work item with a decisive source inspection or an evidence-backed update. Choose queries and locations yourself. Register independent mechanisms under separate IDs."}
-        return {"kind": "coverage_review", "instruction": "Recheck all phases for overlooked handoffs and exceptional branches, and register new concrete issues before finishing."}
+        return {"kind": "coverage_review", "instruction": "Recheck all phases for overlooked handoffs, modified branches, and independent defect mechanisms; register any new concrete issues, or submit finish with coverage_review and without calls once all items are decided."}
 
 
 _FENCED_JSON_RE = re.compile(r"```(?:[a-zA-Z0-9_-]*)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
@@ -435,13 +435,25 @@ def focus_evidence(sources, focus, selected, work_history, shared):
 def correction_record(sources, raw, error):
     """Keep the rejected record, exact valid anchors, and expected schema fragment for self-repair."""
     result = {"record": raw, "error": str(error)}
-    if isinstance(raw, dict) and raw.get("status") == "supported" and "call_chain" in str(error):
+    error_text = str(error)
+    if isinstance(raw, dict) and raw.get("status") == "supported" and "call_chain" in error_text:
         result["expected_edge_shape"] = {
             "evidence": {"read_id": "target:R1", "start": 10, "end": 20},
             "anchor": "<exact whole executable behavior line inside that evidence window>",
             "identity": "<object/field/resource transferred>",
             "observation": "<concrete behavior at this edge>",
         }
+    if "reopen_reason" in error_text:
+        result["expected_reopen_fields"] = {
+            "reopen_reason": "<concrete reason the prior decision is incomplete>",
+            "countercheck": {
+                "outcome": "does_not_refute",
+                "reason": "<why prior counterevidence does not settle the original scope>",
+                "evidence": [{"read_id": "target:R1", "start": 10, "end": 20}],
+            },
+        }
+    elif "evidence" in error_text:
+        result["expected_evidence_shape"] = [{"read_id": "target:R1", "start": 10, "end": 20}]
     candidates = []
     if isinstance(raw, dict) and raw.get("status") == "refuted":
         for ref in raw.get("evidence", []) if isinstance(raw.get("evidence"), list) else []:
@@ -518,6 +530,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     work_history = []
     evidence_history, observations, item_feedback = {}, {}, {}
     repair_focus, repair_streak = None, 0
+    item_repair_counts = Counter()
     assessment_focus = None
     seen_observations = {}
     scope_reviews = []
@@ -670,6 +683,19 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         if max_stagnant_rounds is not None and stagnant_rounds >= max_stagnant_rounds:
             return result("interrupted", reason="marginal_gain_stagnation")
         if repeated_rounds >= 6:
+            all_issues_decided = all(row["status"] != "open" for row in issues.values())
+            all_phases_accounted = all(
+                phase in coverage and coverage[phase]["status"] != "open"
+                for phase in LIFECYCLE_PHASES
+            )
+            has_pending_errors = any(pending.get("update_errors") for pending in item_feedback.values())
+            if all_issues_decided and all_phases_accounted and not has_pending_errors:
+                review = [
+                    {"phase": phase, "observation": coverage[phase]["observation"]}
+                    for phase in LIFECYCLE_PHASES
+                ]
+                persist()
+                return result("converged", review=review)
             return result("interrupted", reason="no_new_state_or_tool_requests")
         if assessment_focus is not None:
             pending_rows = coverage if assessment_focus["kind"] == "phase" else issues
@@ -915,7 +941,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             repeated_rounds += 1
         stagnant_rounds = 0 if state_changed else stagnant_rounds + 1
         if repeated_rounds >= 2:
-            feedback["progress_hint"] = "Reconcile the known evidence for this item or inspect a genuinely new edge. Read aliases and repeated empty searches are not progress; do not invent an external blocker."
+            if open_work_count == 0 and not has_validation_error:
+                feedback["progress_hint"] = (
+                    "All lifecycle phases and issues are already accounted for. If no genuinely new unread path "
+                    "or concrete issue remains, submit finish with coverage_review and without calls to converge cleanly."
+                )
+            else:
+                feedback["progress_hint"] = "Reconcile the known evidence for this item or inspect a genuinely new edge. Read aliases and repeated empty searches are not progress; do not invent an external blocker."
         elif stagnant_rounds >= 8 and (max_stagnant_rounds is None or stagnant_rounds >= max(4, max_stagnant_rounds // 2)):
             feedback["convergence_self_check"] = (
                 f"{stagnant_rounds} consecutive calls elapsed without a new issue, status transition, or new cited evidence. "
@@ -923,15 +955,23 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "reached its ceiling for an open issue, mark it blocked(kind='runtime_evidence') with a concrete dynamic "
                 "verification next_action, mark accounted phases checked, and submit finish."
             )
-        if not (feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors")):
+        if not has_validation_error:
             history.append([{"role": "assistant", "content": reply},
                             {"role": "user", "content": json.dumps(feedback, ensure_ascii=True)}])
         item_feedback[memory_key] = {key: value for key, value in feedback.items() if key != "results"}
-        if (feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors")) and repair_streak < 2:
+        if has_validation_error and repair_streak < 2 and item_repair_counts[memory_key] < 6:
             repair_focus = {key: value for key, value in focus.items() if key != "mode"}
             repair_streak += 1
-        elif feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"):
+            item_repair_counts[memory_key] += 1
+        elif has_validation_error:
             # An assessment must not extend a failed item's repair allowance.
             assessment_focus = None
+            if item_repair_counts[memory_key] >= 6:
+                item_feedback[memory_key]["repair_hint"] = (
+                    "Repeated validation failures on this item. Fix the exact field cited in update_errors "
+                    "or submit a valid open record with a concrete next_read instead of retrying the same rejected shape."
+                )
+        elif work_entry["updated"]:
+            item_repair_counts[memory_key] = 0
         feedback = {}
         persist()
