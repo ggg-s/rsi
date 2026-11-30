@@ -109,7 +109,7 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertEqual(len(diag["flow_issues"]), 1)
         self.assertEqual(len(diag["method_issues"]), 1)
         layers = {item["layer"] for item in diag["action_items"]}
-        self.assertEqual(layers, {"protocol", "flow", "method"})
+        self.assertEqual(layers, {"protocol", "flow", "method", "mock_probe"})
 
     def test_ab_suite_gate_and_isolated_worktree_patch_validation(self):
         # Create a mini git repo to test isolated git worktree patch verification

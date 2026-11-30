@@ -220,6 +220,11 @@ def inject_confirmed_probes_into_report(
         category = res.get("category") or "active_mock_probe"
         detail = str(res.get("detail") or "Runtime contract/stability violation confirmed by rsi-mock")
         entry = str(res.get("entry") or (res.get("files") or ["unknown"])[0])
+        entry_path = entry.split(":", 1)[0] if ":" in entry else entry
+        evidence_paths = [entry_path] if entry_path and entry_path != "unknown" else []
+        for fpath in res.get("files") or []:
+            if fpath and fpath not in evidence_paths:
+                evidence_paths.append(fpath)
         issues.append({
             "id": iid,
             "phase": res.get("phase") or "prefill",
@@ -231,7 +236,7 @@ def inject_confirmed_probes_into_report(
             "runtime_verdict": "CONFIRMED",
             "verified_real_bug": True,
             "probe_category": category,
-            "evidence": [],
+            "evidence": [{"path": p} for p in evidence_paths],
         })
         confirmed_ids.append(iid)
 

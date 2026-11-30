@@ -147,6 +147,63 @@ class MockKernelContractTests(unittest.TestCase):
         self.assertEqual(len(r_bug["issues"]), 1)
         self.assertTrue(r_bug["issues"][0]["verified_real_bug"])
         self.assertEqual(r_bug["issues"][0]["runtime_verdict"], "CONFIRMED")
+        self.assertTrue(any(e.get("path") == "vllm_ascend/ops/triton/kda_state_copy_kernel.py" for e in r_bug["issues"][0]["evidence"]))
+
+    def test_rsi_allowlist_and_diagnosis_support_autonomous_mock_contract_evolution(self):
+        from benchmark_suite import grade_case_report
+        from self_iterate import CODE_EVOLUTION_ALLOWLIST, check_patch_allowlist, diagnose_runs
+
+        # 1. Mock contract & active probe modules are allowlisted; graders/gates remain locked
+        for allowed_path in (
+            "rsi-analysis/active_mock_probe.py",
+            "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
+            "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
+        ):
+            self.assertIn(allowed_path, CODE_EVOLUTION_ALLOWLIST)
+            patch_ok = f"--- a/{allowed_path}\n+++ b/{allowed_path}\n@@ -1 +1 @@\n-a\n+b\n"
+            self.assertTrue(check_patch_allowlist(patch_ok)["allowed"])
+        for forbidden_path in ("rsi-analysis/benchmark_suite.py", "rsi-analysis/self_iterate.py"):
+            patch_bad = f"--- a/{forbidden_path}\n+++ b/{forbidden_path}\n@@ -1 +1 @@\n-a\n+b\n"
+            self.assertFalse(check_patch_allowlist(patch_bad)["allowed"])
+
+        # 2. diagnose_runs surfaces active_probe_gaps + mock_probe action_item on silent APPROVE misses
+        sc = {
+            "cases": [
+                {
+                    "case_id": "vllm-ascend-pr-18931",
+                    "outcome": "MISS",
+                    "expected_decision": "REQUEST_CHANGES",
+                    "actual_decision": "APPROVE",
+                    "rounds": 9,
+                    "controller_errors": 0,
+                }
+            ]
+        }
+        diag = diagnose_runs([], suite_scorecard=sc)
+        self.assertEqual(diag["active_probe_gaps"], ["vllm-ascend-pr-18931"])
+        self.assertTrue(any(a["layer"] == "mock_probe" for a in diag["action_items"]))
+
+        # 3. Confirmed active probe with file path scores as exact HIT in grade_case_report
+        base_rep = {"issues": [], "pr_verdict": {"decision": "APPROVE", "blocking_issue_ids": []}}
+        merged = inject_confirmed_probes_into_report(
+            base_rep,
+            [{
+                "issue_id": "M1",
+                "status": "CONFIRMED",
+                "category": "kv_cache_boundary",
+                "entry": "vllm_ascend/worker/v2/utils.py:AscendV2KVBlockZeroer.__init__",
+                "detail": "AttributeError on non-Tensor component",
+            }],
+        )
+        case = {
+            "id": "vllm-ascend-pr-18931",
+            "kind": "pr_positive",
+            "expected_decision": "REQUEST_CHANGES",
+            "ground_truth": {"overlap_files": ["vllm_ascend/worker/v2/utils.py"]},
+        }
+        graded = grade_case_report(merged, case)
+        self.assertEqual(graded["outcome"], "HIT")
+        self.assertTrue(graded["hit"])
 
 
 if __name__ == "__main__":

@@ -733,6 +733,7 @@ def diagnose_runs(
             "affected_reports": [item["report"]],
             "suggested_action": "Inspect convergence.py repair isolation, sharding budget, or self-convergence handoff.",
         })
+    active_probe_gaps: list[str] = []
     for item in method_issues:
         action_items.append({
             "layer": "method",
@@ -745,6 +746,21 @@ def diagnose_runs(
                 else "Tighten countercheck/guard verification to eliminate false positive on clean PR."
             ),
         })
+        if item["outcome"] == "MISS" and item["actual"] == "APPROVE":
+            active_probe_gaps.append(item["case_id"])
+
+    if active_probe_gaps:
+        action_items.append({
+            "layer": "mock_probe",
+            "priority": "high",
+            "symptom": f"{len(active_probe_gaps)} positive PR(s) silently converged to APPROVE (static blindspot / passive mock not triggered)",
+            "affected_cases": active_probe_gaps,
+            "suggested_action": (
+                "Pivot beyond static prompts: evolve rsi-analysis/active_mock_probe.py (classification/probe templates) "
+                "or rsi-mock contract guards (triton_contract_guard.py / kernel_hostcheck_contracts.py) so runtime "
+                "execution surfaces operator/compiler/boundary failures actively."
+            ),
+        })
 
     return {
         "reports_analyzed": loaded_count,
@@ -754,17 +770,23 @@ def diagnose_runs(
         ],
         "flow_issues": flow_issues,
         "method_issues": method_issues,
+        "active_probe_gaps": active_probe_gaps,
         "action_items": action_items,
     }
 
 
 CODE_EVOLUTION_ALLOWLIST: frozenset[str] = frozenset({
+    # Static analysis & convergence layer
     "rsi-analysis/prompts.py",
     "rsi-analysis/convergence.py",
     "rsi-analysis/pr_sharding.py",
     "rsi-analysis/pr_input.py",
     "rsi-analysis/paths.py",
     "rsi-analysis/lifecycle.py",
+    # Dynamic Mock-First probing & third-party kernel contract layer
+    "rsi-analysis/active_mock_probe.py",
+    "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
+    "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
 })
 
 
@@ -1282,7 +1304,12 @@ def _build_strategy_decider(provider: str, model_name: str | None):
         "- 'RULE_EVOLVE': failure is a new structural defect pattern or missing countercheck best solved by "
         "adding/merging a domain-agnostic refinement in learned_methods.json.\n"
         "- 'CODE_EVOLVE': failure is caused by attribution policy, prompt directives, convergence/repair flow, "
-        "or sharding/lifecycle logic — select 1..2 files from `allowed_code_files`.\n"
+        "sharding/lifecycle logic, OR missing dynamic mock/probe coverage — select 1..2 files from `allowed_code_files`.\n"
+        "  IMPORTANT: `allowed_code_files` includes both static files (prompts.py, convergence.py, etc.) AND dynamic "
+        "Mock/probing files (rsi-analysis/active_mock_probe.py, triton_contract_guard.py, kernel_hostcheck_contracts.py). "
+        "When `diagnosis.active_probe_gaps` shows silent APPROVE misses on operator/Triton/compiler/runtime PRs — or "
+        "when prior prompt-only generations plateaued with no recall gain — DO NOT keep tweaking prompts.py; pivot to "
+        "evolving active_mock_probe.py or the rsi-mock contract guards so dynamic verification catches the defects.\n"
         "- 'JOINT_EVOLVE': both a new structural rule AND a strategy code/prompt fix are genuinely needed.\n"
         "Return ONLY a raw JSON object:\n"
         '{"strategy": "NO_OP|DYNAMIC_VERIFY_FIRST|RULE_EVOLVE|CODE_EVOLVE|JOINT_EVOLVE", '
