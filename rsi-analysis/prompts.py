@@ -62,6 +62,17 @@ PR_DIFF_DIRECTIVE = (
     "unchanged sibling sharing a modified contract across changed_paths has been verified against "
     "its real callers and downstream consumers. Register each independent defect mechanism under "
     "its own issue ID.\n"
+    "8. Pre-APPROVE adversarial falsification pass: before converging to APPROVE, actively try to "
+    "break every PR-introduced invariant, assumption, and contract rather than accepting the "
+    "author's happy path at face value. Specifically challenge: (a) boundary and arithmetic "
+    "assumptions (zero, empty, single-element, unaligned/non-divisible, or max-capacity inputs; "
+    "off-by-one slices, shapes, strides, and type/device mismatches), (b) state and resource "
+    "lifecycle edge cases (stale or leaked state across repeated calls, partial-failure/early-"
+    "return/fallback cleanup asymmetry, initialization/reset ordering, and concurrency/aliasing "
+    "hazards), and (c) cross-path parity (symmetric producer/consumer, save/restore, or "
+    "sibling execution/fallback/async/compiled paths that must obey the same updated invariant). "
+    "Every concrete counterexample surfaced must still pass the caller-reachability and guard "
+    "countercheck in item 6 before being marked blocking, preserving zero false positives.\n"
 )
 
 TARGETED_SCENARIO_DIRECTIVE = (
