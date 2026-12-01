@@ -116,9 +116,17 @@ class MockKernelContractTests(unittest.TestCase):
         cats = {t["category"] for t in targets}
         self.assertIn("triton_kernel", cats)
         self.assertIn("torch_compile", cats)
-        # Prompt builder works cleanly
+        # Prompt builder works cleanly and includes defensive module-isolation guidance
         prompt = build_active_probe_prompt({"diff_excerpt": "+def f(): pass"}, targets[0])
         self.assertIn("run_e2e", prompt)
+        self.assertIn("importlib.util.spec_from_file_location", prompt)
+
+        # Specificity ranking: dual-matched (path + diff) category ranks ahead of diff-only match
+        ranked = classify_probe_targets(
+            ["vllm_ascend/device/hardware_profile.py", "vllm_ascend/platform.py"],
+            "+def validate_tp(tensor_parallel, hardware_profile):\n+    # torch.compile note\n+    return True\n",
+        )
+        self.assertEqual(ranked[0]["category"], "hardware_config")
 
         # Injection: NOT_TRIGGERED preserves APPROVE (zero FP)
         base_report = {

@@ -170,19 +170,28 @@ def classify_probe_targets(
     modified_funcs = sorted(set(_DEF_RE.findall(diff_text)))[:16]
     modified_classes = sorted(set(_CLASS_RE.findall(diff_text)))[:12]
 
-    targets: list[dict[str, Any]] = []
+    scored_targets: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
     for category, path_cues, diff_cues in _CATEGORY_RULES:
         matched_files = [p for p in prod_py if any(cue in p.lower() for cue in path_cues)]
         matched_cues = [cue for cue in diff_cues if cue.lower() in lower_diff]
         if matched_files or matched_cues:
-            targets.append({
-                "category": category,
-                "files": matched_files or prod_py[:4],
-                "matched_cues": matched_cues,
-                "modified_functions": modified_funcs,
-                "modified_classes": modified_classes,
-            })
-    return targets
+            score = (
+                1 if (matched_files and matched_cues) else 0,
+                len(matched_files),
+                len(matched_cues),
+            )
+            scored_targets.append((
+                score,
+                {
+                    "category": category,
+                    "files": matched_files or prod_py[:4],
+                    "matched_cues": matched_cues,
+                    "modified_functions": modified_funcs,
+                    "modified_classes": modified_classes,
+                },
+            ))
+    scored_targets.sort(key=lambda item: item[0], reverse=True)
+    return [target for _, target in scored_targets]
 
 
 def _git_diff_info(repo_path: Path, base_sha: str, head_sha: str) -> tuple[list[str], str]:
@@ -270,12 +279,16 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
         "Requirements:\n"
         "1. Define `run_e2e(phase: str) -> dict` returning:\n"
         "   `{'status': 'CONFIRMED' | 'NOT_TRIGGERED', 'detail': str, 'entry': str, 'category': str}`.\n"
-        "2. Return `CONFIRMED` ONLY when the real modified PR code raises an unhandled exception or "
+        "2. Load target modules defensively: NEVER let a bare top-level `from <pkg>... import ...` crash on "
+        "unrelated transitive imports (such as `triton`, C extensions, or sibling modules). Wrap package "
+        "imports in `try/except Exception` and fall back to `importlib.util.spec_from_file_location` on "
+        "the exact target `.py` file (stubbing only unrelated missing modules in `sys.modules` if needed).\n"
+        "3. Return `CONFIRMED` ONLY when the real modified PR code raises an unhandled exception or "
         "violates a concrete contract (TritonContractError, KernelContractError, ConstraintViolationError, "
         "AttributeError, TypeError, ValueError, RuntimeError, KeyError, IndexError, AssertionError) "
         "on a valid/reachable input.\n"
-        "3. Return `NOT_TRIGGERED` if the modified code handles all adversarial inputs cleanly.\n"
-        "4. Return JSON: `{\"case_script\": \"...\", \"rationale\": \"...\"}`.\n\n"
+        "4. Return `NOT_TRIGGERED` if the modified code handles all adversarial inputs cleanly.\n"
+        "5. Return JSON: `{\"case_script\": \"...\", \"rationale\": \"...\"}`.\n\n"
         f"Diff excerpt:\n```diff\n{plan.get('diff_excerpt', '')[:6000]}\n```\n"
     )
 
