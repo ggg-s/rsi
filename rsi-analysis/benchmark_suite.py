@@ -533,6 +533,7 @@ def run_suite_batch(
     max_turns: int = 0,
     methods_store: Path | None = None,
     verify_mock: bool = False,
+    active_mock_probe: bool = False,
     remote_mock: str | None = None,
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
@@ -655,6 +656,9 @@ def run_suite_batch(
                             remote_workspace_container=remote_workspace_container,
                             provider=provider,
                             model_name=model,
+                            active_mock_probe=active_mock_probe,
+                            base_sha=case.get("base_sha"),
+                            head_sha=case.get("head_sha"),
                         )
                         vpath = Path(repro_res["verified_report"])
                         if vpath.is_file():
@@ -719,6 +723,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-turns", type=int, default=0, help="Optional per-PR turn cap (default: 0, disabled for self-convergence)")
     p_run.add_argument("--methods-store", type=Path, help="Optional isolated learned_methods.json for A/B candidate runs")
     p_run.add_argument("--verify-mock", action="store_true", help="Run auto_repro dynamic verification after each PR report")
+    p_run.add_argument("--active-mock-probe", action="store_true", help="Enable Mock-First active probing on high-risk PR diffs even when static review emitted APPROVE")
     p_run.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock execution (e.g. server182:gq-vllm-backup)")
     p_run.add_argument("--remote-workspace-host", default="/root/gq_workspace")
     p_run.add_argument("--remote-workspace-container", default="/workspace")
@@ -766,6 +771,7 @@ def main(argv: list[str] | None = None) -> int:
             max_turns=args.max_turns,
             methods_store=args.methods_store,
             verify_mock=args.verify_mock,
+            active_mock_probe=args.active_mock_probe,
             remote_mock=args.remote_mock,
             remote_workspace_host=args.remote_workspace_host,
             remote_workspace_container=args.remote_workspace_container,

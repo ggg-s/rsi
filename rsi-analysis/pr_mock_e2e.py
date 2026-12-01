@@ -74,6 +74,9 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
         class _CompatSymbol:
             def __init__(self, *a, **k): pass
             def __call__(self, *a, **k): return None
+            def __getitem__(self, item): return self
+            @classmethod
+            def __class_getitem__(cls, item): return cls
         _CompatSymbol.__name__ = attr_name
         return _CompatSymbol
 

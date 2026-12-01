@@ -156,9 +156,10 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
             "and fallback launch paths to expose signature mismatches or missing clamp/mask guards."
         ),
         "torch_compile": (
-            "Wrap the modified forward/op call in torch.compile(fn, dynamic=True, backend='eager') on CPU "
-            "and run with varying dynamic token/batch sizes (e.g., T=1, T=7, T=16) to expose "
-            "ConstraintViolationError or symbolic-shape slicing failures."
+            "Wrap the modified forward/op call in torch.compile(fn, dynamic=True, backend='eager') using "
+            "CPU tensors (device='cpu', NEVER device='npu' inside Dynamo) and run with varying dynamic "
+            "token/batch sizes (e.g., T=1, T=7, T=16) to expose ConstraintViolationError or symbolic-shape "
+            "slicing failures without triggering 'PyTorch is not linked with support for npu devices'."
         ),
         "kv_cache_boundary": (
             "Exercise the modified KV cache / block utility with heterogeneous/edge inputs: "

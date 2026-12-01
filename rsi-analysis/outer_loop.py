@@ -73,6 +73,7 @@ def _run_suite_in_isolated_worktree(
     reasoning_effort: str | None = None,
     workers: int = 4,
     verify_mock: bool = False,
+    active_mock_probe: bool = False,
     remote_mock: str | None = None,
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
@@ -88,6 +89,7 @@ def _run_suite_in_isolated_worktree(
             workers=workers,
             methods_store=methods_store,
             verify_mock=verify_mock,
+            active_mock_probe=active_mock_probe,
             remote_mock=remote_mock,
             remote_workspace_host=remote_workspace_host,
             remote_workspace_container=remote_workspace_container,
@@ -119,6 +121,8 @@ def _run_suite_in_isolated_worktree(
                 cmd.extend(["--reasoning-effort", reasoning_effort])
             if verify_mock:
                 cmd.append("--verify-mock")
+            if active_mock_probe:
+                cmd.append("--active-mock-probe")
             if remote_mock:
                 cmd.extend([
                     "--remote-mock", remote_mock,
@@ -164,6 +168,7 @@ def run_goal_driven_outer_loop(
     reasoning_effort: str | None = None,
     workers: int = 4,
     verify_mock: bool = False,
+    active_mock_probe: bool = False,
     remote_mock: str | None = None,
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
@@ -208,6 +213,7 @@ def run_goal_driven_outer_loop(
                 workers=workers,
                 methods_store=store,
                 verify_mock=verify_mock,
+                active_mock_probe=active_mock_probe,
                 remote_mock=remote_mock,
                 remote_workspace_host=remote_workspace_host,
                 remote_workspace_container=remote_workspace_container,
@@ -224,6 +230,7 @@ def run_goal_driven_outer_loop(
                 reasoning_effort=reasoning_effort,
                 workers=workers,
                 verify_mock=verify_mock,
+                active_mock_probe=active_mock_probe,
                 remote_mock=remote_mock,
                 remote_workspace_host=remote_workspace_host,
                 remote_workspace_container=remote_workspace_container,
@@ -390,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--verify-mock", action="store_true", help="Enable auto_repro dynamic mock verification per PR")
+    parser.add_argument("--active-mock-probe", action="store_true", help="Enable Mock-First active probing on high-risk PR diffs even when static review emitted APPROVE")
     parser.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock (e.g. server182:gq-vllm-backup)")
     parser.add_argument("--remote-workspace-host", default="/root/gq_workspace")
     parser.add_argument("--remote-workspace-container", default="/workspace")
@@ -411,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         reasoning_effort=args.reasoning_effort,
         workers=args.workers,
         verify_mock=args.verify_mock,
+        active_mock_probe=args.active_mock_probe,
         remote_mock=args.remote_mock,
         remote_workspace_host=args.remote_workspace_host,
         remote_workspace_container=args.remote_workspace_container,

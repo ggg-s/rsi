@@ -506,7 +506,20 @@ def _execute_remote_rsimock(
     return summary
 
 
-def _classify_verdict(exec_res: dict) -> tuple[str, str]:
+_HARNESS_NOISE_PATTERNS = (
+    "pytorch is not linked with support for npu devices",
+    "_vllmmissingsubmodulefinder",
+    "has non-string __file__",
+    "type object '__file__'",
+)
+
+
+def _is_harness_noise(detail: str) -> bool:
+    low = str(detail or "").lower()
+    return any(pat in low for pat in _HARNESS_NOISE_PATTERNS)
+
+
+def _classify_verdict(exec_res: dict, *, require_closed_loop: bool = False) -> tuple[str, str]:
     """Map raw before/after execution results into objective manifest verdicts."""
     before = exec_res.get("before_fix") or {}
     after = exec_res.get("after_fix")
@@ -514,11 +527,18 @@ def _classify_verdict(exec_res: dict) -> tuple[str, str]:
     b_detail = str(before.get("detail") or "")
 
     if b_status == "CONFIRMED":
+        if require_closed_loop and _is_harness_noise(b_detail):
+            return "INCONCLUSIVE", f"harness/env artifact ignored: {b_detail}"
         if after is not None:
             a_status = str(after.get("status") or "").upper()
             a_detail = str(after.get("detail") or "")
             if a_status == "NOT_TRIGGERED":
                 return "CONFIRMED", f"before=CONFIRMED ({b_detail}); after_fix=NOT_TRIGGERED ({a_detail})"
+            if require_closed_loop or (b_detail and b_detail == a_detail):
+                return (
+                    "INCONCLUSIVE",
+                    f"before=CONFIRMED but after_fix did not clear error (after={a_status}: {a_detail})",
+                )
             return "CONFIRMED", f"before=CONFIRMED ({b_detail}); fix_patch did not clear bug (after={a_status}: {a_detail})"
         return "CONFIRMED", f"before=CONFIRMED ({b_detail})"
     if b_status == "NOT_TRIGGERED":
@@ -916,7 +936,7 @@ def verify_report(
                 before_res = None
                 after_res = None
             else:
-                verdict, detail_note = _classify_verdict(exec_res)
+                verdict, detail_note = _classify_verdict(exec_res, require_closed_loop=True)
                 note = _sanitize_tsv(detail_note, max_len=180)
                 gate_path = exec_res.get("gate_path")
                 before_res = exec_res.get("before_fix")

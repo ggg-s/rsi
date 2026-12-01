@@ -328,6 +328,34 @@ class AutoReproTests(unittest.TestCase):
             self.assertEqual(len(verified["issues"]), 1)
             self.assertTrue(verified["issues"][0]["verified_real_bug"])
 
+    def test_classify_verdict_rejects_harness_noise_and_unclosed_active_probes(self) -> None:
+        # 1. Identical error in before_fix and after_fix must be INCONCLUSIVE (not fake CONFIRMED)
+        v1, _ = auto_repro._classify_verdict(
+            {
+                "before_fix": {"status": "CONFIRMED", "detail": "AttributeError: type object '__file__' has no attribute 'endswith'"},
+                "after_fix": {"status": "CONFIRMED", "detail": "AttributeError: type object '__file__' has no attribute 'endswith'"},
+            },
+            require_closed_loop=True,
+        )
+        self.assertEqual(v1, "INCONCLUSIVE")
+
+        # 2. CPU NPU-device harness error without after_fix is also rejected as INCONCLUSIVE
+        v2, _ = auto_repro._classify_verdict(
+            {"before_fix": {"status": "CONFIRMED", "detail": "RuntimeError: PyTorch is not linked with support for npu devices"}},
+            require_closed_loop=True,
+        )
+        self.assertEqual(v2, "INCONCLUSIVE")
+
+        # 3. True closed loop (before=CONFIRMED -> after=NOT_TRIGGERED) is accepted as CONFIRMED
+        v3, _ = auto_repro._classify_verdict(
+            {
+                "before_fix": {"status": "CONFIRMED", "detail": "AttributeError: 'dict' object has no attribute 'numel'"},
+                "after_fix": {"status": "NOT_TRIGGERED", "detail": "clean"},
+            },
+            require_closed_loop=True,
+        )
+        self.assertEqual(v3, "CONFIRMED")
+
 
 if __name__ == "__main__":
     unittest.main()
