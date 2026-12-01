@@ -310,7 +310,14 @@ class AutoReproTests(unittest.TestCase):
                         "        return {'status': 'CONFIRMED', 'detail': str(e), 'entry': 'worker/v2/utils.py:check_component'}\n"
                         "    return {'status': 'NOT_TRIGGERED', 'detail': 'ok', 'entry': 'worker/v2/utils.py:check_component'}\n"
                     ),
-                    "fix_patch": "",
+                    "fix_patch": (
+                        "--- a/worker/v2/utils.py\n"
+                        "+++ b/worker/v2/utils.py\n"
+                        "@@ -1,2 +1,2 @@\n"
+                        " def check_component(c):\n"
+                        "-    return c is not None and c.numel() > 0\n"
+                        "+    return hasattr(c, 'numel') and c.numel() > 0\n"
+                    ),
                 }
 
             summary = auto_repro.verify_report(
@@ -339,12 +346,17 @@ class AutoReproTests(unittest.TestCase):
         )
         self.assertEqual(v1, "INCONCLUSIVE")
 
-        # 2. CPU NPU-device harness error without after_fix is also rejected as INCONCLUSIVE
+        # 2. Unclosed before_fix without after_fix (or NPU tensor assertion) must be INCONCLUSIVE
         v2, _ = auto_repro._classify_verdict(
-            {"before_fix": {"status": "CONFIRMED", "detail": "RuntimeError: PyTorch is not linked with support for npu devices"}},
+            {"before_fix": {"status": "CONFIRMED", "detail": "RuntimeError: state must be an NPU tensor"}},
             require_closed_loop=True,
         )
         self.assertEqual(v2, "INCONCLUSIVE")
+        v2b, _ = auto_repro._classify_verdict(
+            {"before_fix": {"status": "CONFIRMED", "detail": "TypeError: 'NoneType' object is not subscriptable"}, "after_fix": None},
+            require_closed_loop=True,
+        )
+        self.assertEqual(v2b, "INCONCLUSIVE")
 
         # 3. True closed loop (before=CONFIRMED -> after=NOT_TRIGGERED) is accepted as CONFIRMED
         v3, _ = auto_repro._classify_verdict(

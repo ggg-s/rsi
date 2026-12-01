@@ -546,6 +546,8 @@ def _execute_remote_rsimock(
 
 _HARNESS_NOISE_PATTERNS = (
     "pytorch is not linked with support for npu devices",
+    "state must be an npu tensor",
+    "libtorch_npu.so",
     "_vllmmissingsubmodulefinder",
     "has non-string __file__",
     "type object '__file__'",
@@ -578,6 +580,8 @@ def _classify_verdict(exec_res: dict, *, require_closed_loop: bool = False) -> t
                     f"before=CONFIRMED but after_fix did not clear error (after={a_status}: {a_detail})",
                 )
             return "CONFIRMED", f"before=CONFIRMED ({b_detail}); fix_patch did not clear bug (after={a_status}: {a_detail})"
+        if require_closed_loop:
+            return "INCONCLUSIVE", f"before=CONFIRMED but missing after_fix closed-loop verification ({b_detail})"
         return "CONFIRMED", f"before=CONFIRMED ({b_detail})"
     if b_status == "NOT_TRIGGERED":
         return "REFUTED", f"before=NOT_TRIGGERED ({b_detail})"
@@ -966,24 +970,40 @@ def verify_report(
 
                     # Stage 2 (Two-Stage Active Probing): If Stage 1 ran before-only and triggered
                     # a real non-noise failure, feed the exact runtime failure back to synthesize
-                    # a targeted fix_patch and verify full before/after closed loop.
+                    # a REQUIRED non-empty fix_patch and verify full before/after closed loop.
                     if not has_patch and before_st == "CONFIRMED" and not _is_harness_noise(before_detail):
-                        stage2_prompt = (
-                            "STAGE-2 CLOSED-LOOP FIX SYNTHESIS: Your Stage-1 active probe CONFIRMED a real "
-                            f"runtime failure on before_fix at {before_obj.get('entry') or entry_point}: "
-                            f"{before_detail[:1200]}. Keep the same probing logic in `case_script` and now "
-                            "provide a minimal, surgical unified diff (`fix_patch`, patch -p1) against the "
-                            "target repo that fixes this exact defect so `after_fix` returns `NOT_TRIGGERED`."
+                        stage2_issue = dict(probe_issue)
+                        stage2_issue["observation"] = (
+                            "STAGE-2 CLOSED-LOOP FIX SYNTHESIS (fix_patch is MANDATORY, NOT optional): "
+                            "Your Stage-1 active probe CONFIRMED a real runtime failure on before_fix at "
+                            f"{before_obj.get('entry') or entry_point}: {before_detail[:1200]}.\n"
+                            "You MUST return a non-empty, minimal, surgical unified diff (`fix_patch`, "
+                            "applicable via `patch -p1` from repo root with `--- a/...` and `+++ b/...`) "
+                            "that fixes this exact defect in the target repo so `after_fix` returns `NOT_TRIGGERED`."
                         )
-                        stage2_art = synth_fn(probe_issue, snippets, stage2_prompt)
-                        stage2_patch = str(stage2_art.get("fix_patch") or "").strip()
-                        if stage2_patch:
+                        stage2_err: str | None = (
+                            "STAGE-2 CLOSED-LOOP FIX SYNTHESIS: Provide a REQUIRED non-empty unified diff "
+                            f"`fix_patch` fixing: {before_detail[:800]}"
+                        )
+                        for _s2_try in range(2):
+                            stage2_art = synth_fn(stage2_issue, snippets, stage2_err)
+                            stage2_patch = str(stage2_art.get("fix_patch") or "").strip()
+                            if not stage2_patch:
+                                stage2_err = (
+                                    "Stage-2 error: `fix_patch` was empty. You MUST return a non-empty "
+                                    "unified diff (`--- a/...` / `+++ b/...`) fixing the confirmed failure."
+                                )
+                                continue
                             if stage2_art.get("case_script"):
                                 script_path.write_text(stage2_art["case_script"], encoding="utf-8")
                             patch_path.write_text(stage2_patch + "\n", encoding="utf-8")
-                            exec_res = _exec_active_probe(True)
-                            before_obj = exec_res.get("before_fix") or {}
-                            before_st = str(before_obj.get("status") or "").upper()
+                            try:
+                                exec_res = _exec_active_probe(True)
+                                before_obj = exec_res.get("before_fix") or {}
+                                before_st = str(before_obj.get("status") or "").upper()
+                                break
+                            except Exception as s2_exc:  # noqa: BLE001
+                                stage2_err = f"Stage-2 patch/execution failed: {s2_exc}"
 
                     if before_st == "ERROR" and attempt < max(1, max_attempts):
                         raise RuntimeError(
