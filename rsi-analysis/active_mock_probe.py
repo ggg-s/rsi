@@ -170,12 +170,25 @@ def classify_probe_targets(
     modified_funcs = sorted(set(_DEF_RE.findall(diff_text)))[:16]
     modified_classes = sorted(set(_CLASS_RE.findall(diff_text)))[:12]
 
-    scored_targets: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    scored_targets: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
     for category, path_cues, diff_cues in _CATEGORY_RULES:
         matched_files = [p for p in prod_py if any(cue in p.lower() for cue in path_cues)]
         matched_cues = [cue for cue in diff_cues if cue.lower() in lower_diff]
         if matched_files or matched_cues:
+            # Explicit Triton kernel files/decorators get top priority so they are never truncated
+            # behind broader categories like torch_compile or cann_op_contract.
+            triton_boost = (
+                1
+                if category == "triton_kernel"
+                and (
+                    any("triton" in p.lower() for p in matched_files)
+                    or "@triton.jit" in lower_diff
+                    or "triton.language" in lower_diff
+                )
+                else 0
+            )
             score = (
+                triton_boost,
                 1 if (matched_files and matched_cues) else 0,
                 len(matched_files),
                 len(matched_cues),
@@ -251,12 +264,20 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
             "and unaligned/boundary block sizes."
         ),
         "dist_sync": (
-            "Exercise the modified distributed/DP init path under simulated multi-rank / asymmetric rank "
-            "conditions or inspect whether an unconditional barrier is called on a subset of ranks."
+            "Exercise the modified distributed/DP init or collective path under ASYMMETRIC multi-rank "
+            "conditions: simulate at least 2 ranks (e.g., rank 0 vs rank 1 with differing local state, "
+            "early-return/error paths, or conditional branches) while recording per-rank call counts to "
+            "`dist.barrier` / `all_reduce` / `all_gather` / `broadcast`. If one rank invokes a collective "
+            "while another rank skips it, returns early, or raises before reaching it (a rank-asymmetric "
+            "deadlock), return `CONFIRMED` with the exact divergent rank call counts."
         ),
         "hardware_config": (
-            "Exercise the modified platform/hardware_profile validation across multiple hardware profiles "
-            "and valid/invalid TP/DP/EP combinations to expose inconsistent limits."
+            "Exercise the modified platform/hardware_profile/config validation across ALL supported "
+            "hardware profiles and sibling validation entrypoints (e.g., profile table vs platform "
+            "check_and_update_config) for identical valid/invalid TP/DP/EP/model combinations. "
+            "Assert cross-file policy consistency: if two profiles or sibling validators disagree on "
+            "whether the same valid/invalid parallel config is accepted or enforce inconsistent limits "
+            "even without raising an exception, return `CONFIRMED` with the exact divergent outputs."
         ),
         "cann_op_contract": (
             "Exercise the modified torch_npu / CANN op or buffer wrapper with MOCK_KERNEL_HOSTCHECK=1 "
@@ -288,7 +309,9 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
         "AttributeError, TypeError, ValueError, RuntimeError, KeyError, IndexError, AssertionError) "
         "on a valid/reachable input.\n"
         "4. Return `NOT_TRIGGERED` if the modified code handles all adversarial inputs cleanly.\n"
-        "5. Return JSON: `{\"case_script\": \"...\", \"rationale\": \"...\"}`.\n\n"
+        "5. In Stage 1 (initial discovery), `fix_patch` is OPTIONAL (set `fix_patch` to `\"\"` if you "
+        "want to execute `before_fix` first to observe the exact runtime failure before synthesizing a fix).\n"
+        "6. Return JSON: `{\"case_script\": \"...\", \"fix_patch\": \"...\", \"rationale\": \"...\"}`.\n\n"
         f"Diff excerpt:\n```diff\n{plan.get('diff_excerpt', '')[:6000]}\n```\n"
     )
 

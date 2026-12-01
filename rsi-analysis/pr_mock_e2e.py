@@ -342,11 +342,12 @@ def run_closed_loop(
     pr_id: str,
     pr_repo: Path,
     case_script: Path,
-    fix_patch: Path,
-    gate_out: Path,
+    fix_patch: Path | None,
+    gate_out: Path | None,
     mock_runtime_pkgs: Path,
     mock_hardening_root: Path,
     vllm_src: Path,
+    before_only: bool = False,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"pr_e2e_{pr_id}_") as tmp:
         tmp_dir = Path(tmp)
@@ -363,6 +364,17 @@ def run_closed_loop(
             vllm_src=vllm_src,
             result_file=tmp_dir / "before.json",
         )
+
+        if before_only or fix_patch is None:
+            return {
+                "pr_id": pr_id,
+                "before_only": True,
+                "closed_loop_passed": False,
+                "before_fix": before,
+                "after_fix": None,
+                "gate": None,
+                "gate_path": None,
+            }
 
         # Phase 2: Apply fix.patch cleanly to the isolated full PR repo
         p_res = subprocess.run(
@@ -399,6 +411,7 @@ def run_closed_loop(
     )
     return {
         "pr_id": pr_id,
+        "before_only": False,
         "closed_loop_passed": closed_loop_ok,
         "before_fix": before,
         "after_fix": after,
@@ -412,8 +425,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pr-id", required=True)
     parser.add_argument("--pr-repo", type=Path, required=True)
     parser.add_argument("--case-script", type=Path, required=True)
-    parser.add_argument("--fix-patch", type=Path, required=True)
-    parser.add_argument("--gate-out", type=Path, required=True)
+    parser.add_argument("--fix-patch", type=Path, default=None)
+    parser.add_argument("--gate-out", type=Path, default=None)
+    parser.add_argument("--before-only", action="store_true", help="Run only before_fix phase without requiring fix_patch")
     parser.add_argument("--mock-runtime-pkgs", type=Path, default=Path("/workspace/rsi-mock/mock-runtime/mock_packages"))
     parser.add_argument("--mock-hardening-root", type=Path, default=Path("/workspace/rsi-mock/mock-hardening"))
     parser.add_argument("--vllm-src", type=Path, default=Path("/vllm-workspace/vllm"))
@@ -428,8 +442,11 @@ def main(argv: list[str] | None = None) -> int:
         mock_runtime_pkgs=args.mock_runtime_pkgs,
         mock_hardening_root=args.mock_hardening_root,
         vllm_src=args.vllm_src,
+        before_only=args.before_only or args.fix_patch is None,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if summary.get("before_only"):
+        return 0
     return 0 if summary["closed_loop_passed"] else 1
 
 

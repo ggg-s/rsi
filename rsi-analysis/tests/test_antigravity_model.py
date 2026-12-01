@@ -206,6 +206,31 @@ class AntigravityModelTests(unittest.TestCase):
             self.assertNotIn('--conversation', run.call_args_list[2].args[0])
             self.assertEqual(model.conversation_id, 'cid-2')
 
+    @patch('antigravity_model.shutil.which', return_value='/bin/agy')
+    def test_transient_oauth_eof_retried_but_429_not_retried(self, _):
+        import subprocess
+        eof_err = subprocess.CompletedProcess(
+            ['/bin/agy'], 1, '', 'error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF'
+        )
+        ok_res = self.result({'event': 'result', 'result': {'conversation_id': 'cid-ok', 'response': '{"ok": true}'}})
+        with patch('antigravity_model.subprocess.run', side_effect=[eof_err, ok_res]) as run, \
+             patch('antigravity_model.time.sleep') as sleep_mock:
+            model = AntigravityModel('gemini-4-neon-medium')
+            out = model.respond([{'role': 'user', 'content': 'hi'}])
+            self.assertEqual(out, '{"ok": true}')
+            self.assertEqual(run.call_count, 2)
+            sleep_mock.assert_called_once()
+
+        # 429 RESOURCE_EXHAUSTED must NEVER be retried immediately
+        rl_err = subprocess.CompletedProcess(['/bin/agy'], 1, '', 'RESOURCE_EXHAUSTED error_code":429')
+        with patch('antigravity_model.subprocess.run', side_effect=[rl_err]) as run, \
+             patch('antigravity_model.time.sleep') as sleep_mock:
+            model = AntigravityModel('gemini-4-neon-medium')
+            with self.assertRaises(ModelServiceError):
+                model.respond([{'role': 'user', 'content': 'hi'}])
+            self.assertEqual(run.call_count, 1)
+            sleep_mock.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

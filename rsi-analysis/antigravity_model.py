@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 
 from convergence import ModelServiceError
@@ -219,6 +220,37 @@ class AntigravityModel:
         ])
         return "RESOURCE_EXHAUSTED" in haystack or "error_code\":429" in haystack or "code 429" in haystack
 
+    @classmethod
+    def _is_transient_network_error(cls, result, failures=()):
+        if result.returncode == 0 or cls._is_rate_limit_error(result, failures):
+            return False
+        haystack = "\n".join([
+            *(str(f) for f in failures),
+            result.stderr or "",
+            result.stdout or "",
+        ]).lower()
+        return any(
+            marker in haystack
+            for marker in (
+                "eligibility check failed",
+                ": eof",
+                "unexpected eof",
+                "connection reset by peer",
+                "tls handshake timeout",
+                "i/o timeout",
+                "broken pipe",
+            )
+        )
+
+    def _run_cli_with_transient_retry(self, prompt, conversation_id=None, max_retries=3, backoff_base=2.0):
+        result = None
+        for attempt in range(1, max(1, max_retries) + 1):
+            result = self._run_cli(prompt, conversation_id=conversation_id)
+            if result.returncode == 0 or not self._is_transient_network_error(result) or attempt >= max_retries:
+                return result
+            time.sleep(backoff_base * attempt)
+        return result
+
     def respond(self, messages):
         messages, self.last_context_stats = compact_messages(messages)
         self.last_usage = {}
@@ -230,14 +262,14 @@ class AntigravityModel:
             self._reset_session_state()
         use_session = self.conversation_id is not None and bool(messages)
         prompt = self._build_prompt(messages, use_session=use_session)
-        result = self._run_cli(prompt, conversation_id=self.conversation_id if use_session else None)
+        result = self._run_cli_with_transient_retry(prompt, conversation_id=self.conversation_id if use_session else None)
 
         # If a resumed session fails (e.g., expired on server), transparently fall back to a fresh session once,
         # unless the failure is a 429 quota/rate-limit error (retrying immediately would only burn another hit).
         if use_session and result.returncode != 0 and not self._is_rate_limit_error(result):
             self._reset_session_state()
             prompt = self._build_prompt(messages, use_session=False)
-            result = self._run_cli(prompt, conversation_id=None)
+            result = self._run_cli_with_transient_retry(prompt, conversation_id=None)
 
         replies, failures = [], []
         returned_cid = None

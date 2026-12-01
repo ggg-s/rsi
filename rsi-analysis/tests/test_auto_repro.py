@@ -356,6 +356,77 @@ class AutoReproTests(unittest.TestCase):
         )
         self.assertEqual(v3, "CONFIRMED")
 
+    def test_two_stage_active_probe_and_ssh_retry(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        # 1. _run_ssh_with_retry retries transient rc=255 / Connection closed and succeeds
+        fail_proc = subprocess.CompletedProcess(["ssh"], 255, "", "Connection closed by 1.2.3.4 port 22")
+        ok_proc = subprocess.CompletedProcess(["ssh"], 0, "ok", "")
+        with patch("auto_repro.subprocess.run", side_effect=[fail_proc, ok_proc]) as run_mock, \
+             patch("auto_repro.time.sleep") as sleep_mock:
+            res = auto_repro._run_ssh_with_retry(["ssh", "host", "true"], max_retries=3, backoff_base=0.1)
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(run_mock.call_count, 2)
+            sleep_mock.assert_called_once()
+
+        # 2. Two-stage active probe: Stage 1 omits fix_patch, confirms failure on before_fix,
+        #    Stage 2 receives exact failure detail and emits fix_patch for full closed loop
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "target_repo"
+            (repo / "vllm_ascend" / "worker" / "v2").mkdir(parents=True)
+            (repo / "vllm_ascend" / "worker" / "v2" / "utils.py").write_text(
+                "def zero_kv(items):\n    return [x.numel() for x in items]\n",
+                encoding="utf-8",
+            )
+            report = {
+                "pr_verdict": {"decision": "APPROVE", "blocking_issue_ids": [], "summary": "ok"},
+                "issues": [],
+                "changed_paths": ["vllm_ascend/worker/v2/utils.py"],
+            }
+            report_path = root / "report.json"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+
+            synth_calls: list[str | None] = []
+            probe_script = (
+                "from vllm_ascend.worker.v2.utils import zero_kv\n"
+                "def run_e2e(phase):\n"
+                "    try:\n"
+                "        zero_kv([{'meta': 1}])\n"
+                "        return {'status': 'NOT_TRIGGERED', 'detail': 'handled', 'entry': 'zero_kv'}\n"
+                "    except AttributeError as e:\n"
+                "        return {'status': 'CONFIRMED', 'detail': f'AttributeError: {e}', 'entry': 'zero_kv'}\n"
+            )
+            fix_patch = (
+                "--- a/vllm_ascend/worker/v2/utils.py\n"
+                "+++ b/vllm_ascend/worker/v2/utils.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def zero_kv(items):\n"
+                "-    return [x.numel() for x in items]\n"
+                "+    return [x.numel() for x in items if hasattr(x, 'numel')]\n"
+            )
+
+            def two_stage_synth(issue, snippets, prev_err):
+                synth_calls.append(prev_err)
+                if prev_err and "STAGE-2 CLOSED-LOOP FIX SYNTHESIS" in prev_err:
+                    return {"case_script": probe_script, "fix_patch": fix_patch, "entry": "zero_kv"}
+                # Stage 1 intentionally omits fix_patch!
+                return {"case_script": probe_script, "fix_patch": "", "entry": "zero_kv"}
+
+            summary = auto_repro.verify_report(
+                report_path=report_path,
+                target_repo=repo,
+                out_dir=root / "repro_out",
+                executor="local",
+                synthesizer=two_stage_synth,
+                active_mock_probe=True,
+                max_active_probes=1,
+            )
+            self.assertEqual(len(synth_calls), 2)
+            self.assertIn("STAGE-2 CLOSED-LOOP FIX SYNTHESIS", synth_calls[1] or "")
+            self.assertEqual(summary["confirmed_ids"], ["M1"])
+
 
 if __name__ == "__main__":
     unittest.main()

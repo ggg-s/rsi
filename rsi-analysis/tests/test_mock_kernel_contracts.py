@@ -128,6 +128,19 @@ class MockKernelContractTests(unittest.TestCase):
         )
         self.assertEqual(ranked[0]["category"], "hardware_config")
 
+        # Triton boost: ops/triton/ files rank #1 ahead of torch_compile / cann_op_contract
+        triton_ranked = classify_probe_targets(
+            ["vllm_ascend/ops/kda_state_copy_plan.py", "vllm_ascend/ops/triton/kda_state_copy_kernel.py"],
+            "+@triton.jit\n+def kda_kernel(x_ptr):\n+    pass\n+torch.compile(fn)\n+torch.ops.vllm.foo()\n",
+        )
+        self.assertEqual(triton_ranked[0]["category"], "triton_kernel")
+
+        # Specialized guidance for dist_sync (asymmetric multi-rank) and hardware_config (cross-profile)
+        dist_prompt = build_active_probe_prompt({"diff_excerpt": "+dist.barrier()"}, {"category": "dist_sync", "files": ["a.py"]})
+        self.assertIn("ASYMMETRIC", dist_prompt)
+        hw_prompt = build_active_probe_prompt({"diff_excerpt": "+tensor_parallel"}, {"category": "hardware_config", "files": ["b.py"]})
+        self.assertIn("cross-file policy consistency", hw_prompt)
+
         # Injection: NOT_TRIGGERED preserves APPROVE (zero FP)
         base_report = {
             "issues": [],

@@ -33,6 +33,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 from pathlib import Path
 from typing import Callable
@@ -392,6 +393,43 @@ def _extract_json_object(raw: str) -> dict:
     return json.loads(raw[start : end + 1])
 
 
+_TRANSIENT_SSH_MARKERS = (
+    "connection closed",
+    "connection reset",
+    "broken pipe",
+    "kex_exchange_identification",
+    "connection timed out",
+    "operation timed out",
+    "temporarily unavailable",
+)
+
+
+def _is_transient_ssh_failure(proc: subprocess.CompletedProcess) -> bool:
+    if proc.returncode == 0:
+        return False
+    low = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+    return proc.returncode == 255 or any(m in low for m in _TRANSIENT_SSH_MARKERS)
+
+
+def _run_ssh_with_retry(
+    cmd: list[str],
+    *,
+    timeout: int = 60,
+    max_retries: int = 3,
+    backoff_base: float = 1.5,
+) -> subprocess.CompletedProcess:
+    """Run an ssh/scp/rsync command with short backoff on transient connection drops."""
+    last_proc: subprocess.CompletedProcess | None = None
+    for attempt in range(1, max(1, max_retries) + 1):
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        last_proc = proc
+        if proc.returncode == 0 or not _is_transient_ssh_failure(proc) or attempt >= max_retries:
+            return proc
+        time.sleep(backoff_base * attempt)
+    assert last_proc is not None
+    return last_proc
+
+
 def _sync_repo_to_remote(
     *,
     ssh_host: str,
@@ -400,22 +438,19 @@ def _sync_repo_to_remote(
     timeout: int = 300,
 ) -> None:
     """Incrementally sync target_repo to the remote host workspace (excluding .git and caches)."""
-    subprocess.run(
+    mk = _run_ssh_with_retry(
         ["ssh", ssh_host, f"mkdir -p {shlex.quote(remote_host_repo_dir)}"],
-        check=True,
-        capture_output=True,
-        text=True,
         timeout=60,
     )
-    proc = subprocess.run(
+    if mk.returncode != 0:
+        raise RuntimeError(f"Failed to mkdir remote repo dir on {ssh_host}: {mk.stderr[-600:]}")
+    proc = _run_ssh_with_retry(
         [
             "rsync", "-az", "--delete",
             "--exclude=.git", "--exclude=__pycache__", "--exclude=*.pyc", "--exclude=.venv",
             f"{str(target_repo).rstrip('/')}/",
             f"{ssh_host}:{remote_host_repo_dir.rstrip('/')}/",
         ],
-        capture_output=True,
-        text=True,
         timeout=timeout,
     )
     if proc.returncode != 0:
@@ -446,42 +481,43 @@ def _execute_remote_rsimock(
     exec_gate = f"{exec_case_dir}/gate.json"
     host_gate = f"{host_case_dir}/gate.json"
 
-    subprocess.run(
+    mk = _run_ssh_with_retry(
         ["ssh", ssh_host, f"mkdir -p {shlex.quote(host_case_dir)}"],
-        check=True,
-        capture_output=True,
-        text=True,
         timeout=60,
     )
+    if mk.returncode != 0:
+        raise RuntimeError(f"Failed to mkdir remote case dir on {ssh_host}: {mk.stderr[-600:]}")
     files_to_send = [str(case_script)]
     has_patch = fix_patch is not None and fix_patch.is_file() and bool(fix_patch.read_text(encoding="utf-8").strip())
     if has_patch:
         files_to_send.append(str(fix_patch))
-    scp_put = subprocess.run(
+    scp_put = _run_ssh_with_retry(
         ["scp", "-q", *files_to_send, f"{ssh_host}:{host_case_dir}/"],
-        capture_output=True,
-        text=True,
         timeout=60,
     )
     if scp_put.returncode != 0:
         raise RuntimeError(f"Failed to scp probe artifacts to {ssh_host}: {scp_put.stderr[-600:]}")
 
-    if not has_patch:
-        raise RuntimeError("remote_rsimock executor requires a non-empty fix_patch for before/after closed loop")
-
-    inner_cmd = (
-        f"python3 {shlex.quote(exec_root + '/rsi/rsi-analysis/pr_mock_e2e.py')} "
-        f"--pr-id {shlex.quote(case_id)} "
-        f"--pr-repo {shlex.quote(exec_repo_dir)} "
-        f"--case-script {shlex.quote(exec_script)} "
-        f"--fix-patch {shlex.quote(exec_patch)} "
-        f"--gate-out {shlex.quote(exec_gate)}"
-    )
+    if has_patch:
+        inner_cmd = (
+            f"python3 {shlex.quote(exec_root + '/rsi/rsi-analysis/pr_mock_e2e.py')} "
+            f"--pr-id {shlex.quote(case_id)} "
+            f"--pr-repo {shlex.quote(exec_repo_dir)} "
+            f"--case-script {shlex.quote(exec_script)} "
+            f"--fix-patch {shlex.quote(exec_patch)} "
+            f"--gate-out {shlex.quote(exec_gate)}"
+        )
+    else:
+        inner_cmd = (
+            f"python3 {shlex.quote(exec_root + '/rsi/rsi-analysis/pr_mock_e2e.py')} "
+            f"--pr-id {shlex.quote(case_id)} "
+            f"--pr-repo {shlex.quote(exec_repo_dir)} "
+            f"--case-script {shlex.quote(exec_script)} "
+            f"--before-only"
+        )
     remote_cmd = f"docker exec {shlex.quote(container)} bash -lc {shlex.quote(inner_cmd)}" if container else inner_cmd
-    proc = subprocess.run(
+    proc = _run_ssh_with_retry(
         ["ssh", ssh_host, remote_cmd],
-        capture_output=True,
-        text=True,
         timeout=timeout,
     )
     if proc.returncode != 0 and "{" not in proc.stdout:
@@ -491,12 +527,14 @@ def _execute_remote_rsimock(
         )
     summary = _extract_json_object(proc.stdout)
 
+    if not has_patch:
+        summary["gate_path"] = None
+        return summary
+
     # Pull back v8.5 gate.json so local self_iterate.evaluate_gate can audit it directly
     local_gate_out.parent.mkdir(parents=True, exist_ok=True)
-    scp_get = subprocess.run(
+    scp_get = _run_ssh_with_retry(
         ["scp", "-q", f"{ssh_host}:{host_gate}", str(local_gate_out)],
-        capture_output=True,
-        text=True,
         timeout=60,
     )
     if scp_get.returncode == 0 and local_gate_out.is_file():
@@ -561,7 +599,7 @@ def verify_report(
     model_name: str | None = None,
     max_attempts: int = 2,
     active_mock_probe: bool = False,
-    max_active_probes: int = 2,
+    max_active_probes: int = 3,
     base_sha: str | None = None,
     head_sha: str | None = None,
     mock_runtime_pkgs: Path | None = None,
@@ -855,6 +893,58 @@ def verify_report(
             script_path = case_dir / "case_script.py"
             patch_path = case_dir / "fix.patch"
 
+            def _exec_active_probe(use_patch: bool) -> dict:
+                nonlocal remote_repo_synced
+                if resolved_executor == "remote_rsimock":
+                    if not remote_mock:
+                        raise RuntimeError("remote_rsimock executor requires --remote-mock")
+                    if not remote_repo_synced:
+                        ssh_host, _ = parse_remote_mock(remote_mock)
+                        _sync_repo_to_remote(
+                            ssh_host=ssh_host,
+                            target_repo=exec_repo,
+                            remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
+                        )
+                        remote_repo_synced = True
+                    return _execute_remote_rsimock(
+                        remote_mock=remote_mock,
+                        target_label=target_label,
+                        case_id=case_id,
+                        case_script=script_path,
+                        fix_patch=patch_path if use_patch else None,
+                        local_gate_out=case_dir / "gate.json",
+                        remote_workspace_host=remote_workspace_host,
+                        remote_workspace_container=remote_workspace_container,
+                    )
+                if resolved_executor == "rsimock":
+                    gate_out = case_dir / "gate.json"
+                    default_pkgs = (
+                        Path("/workspace/rsi-mock/mock-runtime/mock_packages")
+                        if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
+                        else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
+                    )
+                    default_hard = (
+                        Path("/workspace/rsi-mock/mock-hardening")
+                        if Path("/workspace/rsi-mock/mock-hardening").is_dir()
+                        else HERE.parent / "rsi-mock/mock-hardening"
+                    )
+                    return run_rsimock_closed_loop(
+                        pr_id=case_id,
+                        pr_repo=exec_repo,
+                        case_script=script_path,
+                        fix_patch=patch_path if use_patch else None,
+                        gate_out=gate_out if use_patch else None,
+                        mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
+                        mock_hardening_root=mock_hardening_root or default_hard,
+                        vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
+                        before_only=not use_patch,
+                    )
+                return _execute_local_closed_loop(
+                    target_repo=exec_repo,
+                    case_script=script_path,
+                    fix_patch=patch_path if use_patch else None,
+                )
+
             for attempt in range(1, max(1, max_attempts) + 1):
                 try:
                     artifact = synth_fn(probe_issue, snippets, last_err)
@@ -868,58 +958,33 @@ def verify_report(
                     if artifact.get("entry"):
                         entry_point = str(artifact["entry"])
 
-                    if resolved_executor == "remote_rsimock":
-                        if not remote_mock:
-                            raise RuntimeError("remote_rsimock executor requires --remote-mock")
-                        if not remote_repo_synced:
-                            ssh_host, _ = parse_remote_mock(remote_mock)
-                            _sync_repo_to_remote(
-                                ssh_host=ssh_host,
-                                target_repo=exec_repo,
-                                remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
-                            )
-                            remote_repo_synced = True
-                        exec_res = _execute_remote_rsimock(
-                            remote_mock=remote_mock,
-                            target_label=target_label,
-                            case_id=case_id,
-                            case_script=script_path,
-                            fix_patch=patch_path if has_patch else None,
-                            local_gate_out=case_dir / "gate.json",
-                            remote_workspace_host=remote_workspace_host,
-                            remote_workspace_container=remote_workspace_container,
+                    # Stage 1: Execute probe (before-only when fix_patch is omitted)
+                    exec_res = _exec_active_probe(has_patch)
+                    before_obj = exec_res.get("before_fix") or {}
+                    before_st = str(before_obj.get("status") or "").upper()
+                    before_detail = str(before_obj.get("detail") or "")
+
+                    # Stage 2 (Two-Stage Active Probing): If Stage 1 ran before-only and triggered
+                    # a real non-noise failure, feed the exact runtime failure back to synthesize
+                    # a targeted fix_patch and verify full before/after closed loop.
+                    if not has_patch and before_st == "CONFIRMED" and not _is_harness_noise(before_detail):
+                        stage2_prompt = (
+                            "STAGE-2 CLOSED-LOOP FIX SYNTHESIS: Your Stage-1 active probe CONFIRMED a real "
+                            f"runtime failure on before_fix at {before_obj.get('entry') or entry_point}: "
+                            f"{before_detail[:1200]}. Keep the same probing logic in `case_script` and now "
+                            "provide a minimal, surgical unified diff (`fix_patch`, patch -p1) against the "
+                            "target repo that fixes this exact defect so `after_fix` returns `NOT_TRIGGERED`."
                         )
-                    elif resolved_executor == "rsimock":
-                        if not has_patch:
-                            raise RuntimeError("rsimock executor requires a non-empty fix_patch")
-                        gate_out = case_dir / "gate.json"
-                        default_pkgs = (
-                            Path("/workspace/rsi-mock/mock-runtime/mock_packages")
-                            if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
-                            else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
-                        )
-                        default_hard = (
-                            Path("/workspace/rsi-mock/mock-hardening")
-                            if Path("/workspace/rsi-mock/mock-hardening").is_dir()
-                            else HERE.parent / "rsi-mock/mock-hardening"
-                        )
-                        exec_res = run_rsimock_closed_loop(
-                            pr_id=case_id,
-                            pr_repo=exec_repo,
-                            case_script=script_path,
-                            fix_patch=patch_path,
-                            gate_out=gate_out,
-                            mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
-                            mock_hardening_root=mock_hardening_root or default_hard,
-                            vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
-                        )
-                    else:
-                        exec_res = _execute_local_closed_loop(
-                            target_repo=exec_repo,
-                            case_script=script_path,
-                            fix_patch=patch_path if has_patch else None,
-                        )
-                    before_st = str((exec_res.get("before_fix") or {}).get("status") or "").upper()
+                        stage2_art = synth_fn(probe_issue, snippets, stage2_prompt)
+                        stage2_patch = str(stage2_art.get("fix_patch") or "").strip()
+                        if stage2_patch:
+                            if stage2_art.get("case_script"):
+                                script_path.write_text(stage2_art["case_script"], encoding="utf-8")
+                            patch_path.write_text(stage2_patch + "\n", encoding="utf-8")
+                            exec_res = _exec_active_probe(True)
+                            before_obj = exec_res.get("before_fix") or {}
+                            before_st = str(before_obj.get("status") or "").upper()
+
                     if before_st == "ERROR" and attempt < max(1, max_attempts):
                         raise RuntimeError(
                             f"Active probe returned status=ERROR: {(exec_res.get('before_fix') or {}).get('detail', '')}"
@@ -1031,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="Synthesizer model name")
     parser.add_argument("--max-attempts", type=int, default=2, help="Max probe synthesis/repair attempts per issue")
     parser.add_argument("--active-mock-probe", action="store_true", help="Run Mock-First active probing on high-risk PR diffs even when static review emitted APPROVE")
-    parser.add_argument("--max-active-probes", type=int, default=2, help="Max active probe categories to execute per PR")
+    parser.add_argument("--max-active-probes", type=int, default=3, help="Max active probe categories to execute per PR")
     parser.add_argument("--base-sha", help="Optional git base SHA for active probe diff extraction")
     parser.add_argument("--head-sha", help="Optional git head SHA for active probe diff extraction")
     parser.add_argument("--mock-runtime-pkgs", type=Path)
