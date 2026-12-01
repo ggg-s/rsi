@@ -105,7 +105,9 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
     import builtins as _builtins
     def _attach_vllm_getattr(_mod):
         _mname = getattr(_mod, "__name__", "")
-        if not _mname.startswith("vllm.") or hasattr(_mod, "__getattr__"):
+        # Only attach fallback __getattr__ to leaf vllm.* modules (never packages with __path__,
+        # otherwise Python resolves `from pkg import submod` via __getattr__ before loading submod.py).
+        if not _mname.startswith("vllm.") or hasattr(_mod, "__getattr__") or hasattr(_mod, "__path__"):
             return
         def _mod_getattr(attr, _m=_mname):
             if attr.startswith("__") and attr.endswith("__"):
@@ -121,9 +123,7 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
 
     _orig_builtin_import = _builtins.__import__
     def _compat_builtin_import(name, globals=None, locals=None, fromlist=(), level=0):
-        _is_vllm = name == "vllm" or name.startswith("vllm.") or (
-            level > 0 and isinstance(globals, dict) and str(globals.get("__name__", "")).startswith("vllm")
-        )
+        _is_vllm = level == 0 and (name == "vllm" or name.startswith("vllm."))
         if _is_vllm and fromlist:
             try:
                 _pre = _orig_builtin_import(name, globals, locals, (), level)
