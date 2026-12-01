@@ -98,10 +98,27 @@ def validate_npu_op_inputs(op_name: str, *args: Any, **kwargs: Any) -> None:
 
     if op_name in ("npu_rms_norm", "npu_add_rms_norm"):
         x = args[0] if args else kwargs.get("x")
-        gamma = args[1] if len(args) > 1 else kwargs.get("gamma") or kwargs.get("weight")
+        if op_name == "npu_add_rms_norm":
+            residual = args[1] if len(args) > 1 else kwargs.get("residual")
+            gamma = args[2] if len(args) > 2 else kwargs.get("gamma") or kwargs.get("weight")
+            if _is_tensor(x) and _is_tensor(residual):
+                if tuple(residual.shape) != tuple(x.shape):
+                    raise KernelContractError(
+                        op_name,
+                        f"residual shape {tuple(residual.shape)} does not match x.shape={tuple(x.shape)}",
+                    )
+                if residual.dtype != x.dtype:
+                    raise KernelContractError(
+                        op_name,
+                        f"residual dtype {residual.dtype} does not match x.dtype={x.dtype}",
+                    )
+        else:
+            gamma = args[1] if len(args) > 1 else kwargs.get("gamma") or kwargs.get("weight")
         if _is_tensor(x) and _is_tensor(gamma):
             if x.dim() < 1:
                 raise KernelContractError(op_name, f"input x must be >=1D, got shape={tuple(x.shape)}")
+            if hasattr(x, "is_floating_point") and not x.is_floating_point():
+                raise KernelContractError(op_name, f"input x must be floating point, got dtype={x.dtype}")
             if gamma.dim() != 1 or int(gamma.shape[0]) != int(x.shape[-1]):
                 raise KernelContractError(
                     op_name,
@@ -111,6 +128,8 @@ def validate_npu_op_inputs(op_name: str, *args: Any, **kwargs: Any) -> None:
     elif op_name == "npu_format_cast":
         x = args[0] if args else kwargs.get("tensor")
         acl_format = args[1] if len(args) > 1 else kwargs.get("acl_format")
+        if acl_format is not None and (isinstance(acl_format, bool) or not isinstance(acl_format, int)):
+            raise KernelContractError(op_name, f"acl_format must be int, got {type(acl_format).__name__}")
         # ACL_FORMAT_FRACTAL_NZ = 29 requires at least 2D tensor; non-2D/degenerate dims fail on CANN
         if _is_tensor(x) and acl_format == 29:
             if x.dim() < 2:
@@ -127,6 +146,10 @@ def validate_npu_op_inputs(op_name: str, *args: Any, **kwargs: Any) -> None:
     elif op_name in ("npu_quant_matmul", "npu_grouped_matmul"):
         x = args[0] if args else kwargs.get("x") or kwargs.get("x1")
         w = args[1] if len(args) > 1 else kwargs.get("weight") or kwargs.get("x2")
+        if _is_tensor(x) and x.dim() < 2:
+            raise KernelContractError(op_name, f"input x must be >=2D, got shape={tuple(x.shape)}")
+        if _is_tensor(w) and w.dim() < 2:
+            raise KernelContractError(op_name, f"weight w must be >=2D, got shape={tuple(w.shape)}")
         if _is_tensor(x) and _is_tensor(w) and x.dim() >= 2 and w.dim() >= 2:
             k_x = int(x.shape[-1])
             k_w = int(w.shape[-2])
@@ -135,13 +158,33 @@ def validate_npu_op_inputs(op_name: str, *args: Any, **kwargs: Any) -> None:
                     op_name,
                     f"inner dimension mismatch: x.shape={tuple(x.shape)} vs w.shape={tuple(w.shape)}",
                 )
+        scale = kwargs.get("scale")
+        if _is_tensor(x) and _is_tensor(scale) and x.numel() > 0 and scale.numel() == 0:
+            raise KernelContractError(op_name, f"empty scale tensor with non-empty x.shape={tuple(x.shape)}")
+        group_list = kwargs.get("group_list")
+        if _is_tensor(group_list):
+            if group_list.dim() != 1:
+                raise KernelContractError(
+                    op_name,
+                    f"group_list must be 1D, got shape={tuple(group_list.shape)}",
+                )
+            if hasattr(group_list, "is_floating_point") and group_list.is_floating_point():
+                raise KernelContractError(
+                    op_name,
+                    f"group_list must be integer dtype, got {group_list.dtype}",
+                )
 
     elif op_name == "npu_moe_token_permute":
         tokens = args[0] if args else kwargs.get("tokens")
         indices = args[1] if len(args) > 1 else kwargs.get("indices")
+        num_out_tokens = kwargs.get("num_out_tokens")
+        if num_out_tokens is not None and isinstance(num_out_tokens, int) and num_out_tokens < 0:
+            raise KernelContractError(op_name, f"num_out_tokens must be >= 0, got {num_out_tokens}")
         if _is_tensor(tokens) and _is_tensor(indices):
             if tokens.dim() != 2:
                 raise KernelContractError(op_name, f"tokens must be 2D [T, H], got shape={tuple(tokens.shape)}")
+            if hasattr(indices, "is_floating_point") and indices.is_floating_point():
+                raise KernelContractError(op_name, f"indices must be integer dtype, got {indices.dtype}")
             if int(indices.shape[0]) != int(tokens.shape[0]):
                 raise KernelContractError(
                     op_name,
@@ -151,11 +194,117 @@ def validate_npu_op_inputs(op_name: str, *args: Any, **kwargs: Any) -> None:
     elif op_name == "npu_moe_token_unpermute":
         permuted = args[0] if args else kwargs.get("permuted_tokens")
         sorted_idx = args[1] if len(args) > 1 else kwargs.get("sorted_indices")
+        probs = args[2] if len(args) > 2 else kwargs.get("probs")
+        if _is_tensor(permuted) and permuted.dim() != 2:
+            raise KernelContractError(
+                op_name,
+                f"permuted_tokens must be 2D [T, H], got shape={tuple(permuted.shape)}",
+            )
+        if _is_tensor(sorted_idx) and hasattr(sorted_idx, "is_floating_point") and sorted_idx.is_floating_point():
+            raise KernelContractError(op_name, f"sorted_indices must be integer dtype, got {sorted_idx.dtype}")
+        if _is_tensor(probs) and probs.dim() not in (1, 2):
+            raise KernelContractError(op_name, f"probs must be 1D or 2D, got shape={tuple(probs.shape)}")
         if _is_tensor(permuted) and _is_tensor(sorted_idx):
             if permuted.numel() > 0 and sorted_idx.numel() == 0:
                 raise KernelContractError(
                     op_name,
                     f"empty sorted_indices with non-empty permuted_tokens shape={tuple(permuted.shape)}",
+                )
+
+    elif op_name == "npu_swiglu":
+        x = args[0] if args else kwargs.get("x")
+        dim = args[1] if len(args) > 1 else kwargs.get("dim", -1)
+        if _is_tensor(x) and isinstance(dim, int):
+            if dim < -x.dim() or dim >= x.dim():
+                raise KernelContractError(
+                    op_name,
+                    f"dim={dim} out of bounds for tensor shape={tuple(x.shape)}",
+                )
+            if int(x.shape[dim]) % 2 != 0:
+                raise KernelContractError(
+                    op_name,
+                    f"size along dim={dim} must be even for swiglu split, got shape={tuple(x.shape)}",
+                )
+
+    elif op_name in ("npu_rotary_mul", "npu_apply_rotary_pos_emb"):
+        x = args[0] if args else kwargs.get("x") or kwargs.get("query")
+        cos = kwargs.get("cos") if "cos" in kwargs else (args[1] if op_name == "npu_rotary_mul" and len(args) > 1 else (args[2] if len(args) > 2 else None))
+        sin = kwargs.get("sin") if "sin" in kwargs else (args[2] if op_name == "npu_rotary_mul" and len(args) > 2 else (args[3] if len(args) > 3 else None))
+        if _is_tensor(x) and x.dim() < 2:
+            raise KernelContractError(op_name, f"input must be >=2D, got shape={tuple(x.shape)}")
+        if _is_tensor(cos) and _is_tensor(sin) and tuple(cos.shape) != tuple(sin.shape):
+            raise KernelContractError(
+                op_name,
+                f"cos shape {tuple(cos.shape)} does not match sin shape {tuple(sin.shape)}",
+            )
+
+    elif op_name in (
+        "npu_fused_infer_attention_score",
+        "npu_prompt_flash_attention",
+        "npu_incre_flash_attention",
+        "npu_flash_attention",
+    ):
+        q = args[0] if args else kwargs.get("query")
+        k = args[1] if len(args) > 1 else kwargs.get("key")
+        v = args[2] if len(args) > 2 else kwargs.get("value")
+        if _is_tensor(q) and q.dim() < 3:
+            raise KernelContractError(op_name, f"query must be >=3D, got shape={tuple(q.shape)}")
+        if _is_tensor(k) and _is_tensor(v):
+            if k.dim() != v.dim():
+                raise KernelContractError(
+                    op_name,
+                    f"key dim {k.dim()} != value dim {v.dim()}",
+                )
+            if k.dtype != v.dtype:
+                raise KernelContractError(
+                    op_name,
+                    f"key dtype {k.dtype} != value dtype {v.dtype}",
+                )
+        if _is_tensor(q) and _is_tensor(k) and q.dtype != k.dtype:
+            if hasattr(q, "is_floating_point") and hasattr(k, "is_floating_point"):
+                if q.is_floating_point() and k.is_floating_point():
+                    raise KernelContractError(
+                        op_name,
+                        f"query dtype {q.dtype} != key dtype {k.dtype}",
+                    )
+        num_heads = kwargs.get("num_heads")
+        num_kv_heads = kwargs.get("num_key_value_heads")
+        if isinstance(num_heads, int) and isinstance(num_kv_heads, int) and num_heads > 0 and num_kv_heads > 0:
+            if num_heads % num_kv_heads != 0:
+                raise KernelContractError(
+                    op_name,
+                    f"num_heads={num_heads} must be divisible by num_key_value_heads={num_kv_heads}",
+                )
+
+    elif op_name in ("npu_moe_gating_top_k_softmax", "npu_moe_gating_top_k"):
+        x = args[0] if args else kwargs.get("x")
+        k = kwargs.get("k")
+        if _is_tensor(x) and x.dim() < 2:
+            raise KernelContractError(op_name, f"gating logits must be >=2D, got shape={tuple(x.shape)}")
+        if _is_tensor(x) and isinstance(k, int) and (k <= 0 or k > int(x.shape[-1])):
+            raise KernelContractError(
+                op_name,
+                f"top-k={k} out of bounds for last dim {int(x.shape[-1])}",
+            )
+
+    elif op_name == "npu_reshape_and_cache":
+        key = args[0] if args else kwargs.get("key")
+        slot_mapping = args[4] if len(args) > 4 else kwargs.get("slot_mapping")
+        if _is_tensor(slot_mapping):
+            if slot_mapping.dim() != 1:
+                raise KernelContractError(
+                    op_name,
+                    f"slot_mapping must be 1D, got shape={tuple(slot_mapping.shape)}",
+                )
+            if hasattr(slot_mapping, "is_floating_point") and slot_mapping.is_floating_point():
+                raise KernelContractError(
+                    op_name,
+                    f"slot_mapping must be integer dtype, got {slot_mapping.dtype}",
+                )
+            if _is_tensor(key) and int(slot_mapping.shape[0]) != int(key.shape[0]):
+                raise KernelContractError(
+                    op_name,
+                    f"slot_mapping len {int(slot_mapping.shape[0])} != key leading dim {int(key.shape[0])}",
                 )
 
 

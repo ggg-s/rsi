@@ -43,32 +43,107 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     (
         "triton_kernel",
         ("triton", "kernel"),
-        ("@triton.jit", "triton.language", "tl.load", "tl.store", "tl.constexpr", "register_warmup"),
+        (
+            "@triton.jit",
+            "triton.language",
+            "tl.load",
+            "tl.store",
+            "tl.constexpr",
+            "tl.program_id",
+            "tl.arange",
+            "triton.autotune",
+            "register_warmup",
+        ),
     ),
     (
         "torch_compile",
-        ("embedding", "compile", "graph", "ops/"),
-        ("torch.compile", "support_torch_compile", "mark_dynamic", "dynamo", "torch._dynamo"),
+        ("embedding", "compile", "compilation", "graph", "ops/"),
+        (
+            "torch.compile",
+            "support_torch_compile",
+            "mark_dynamic",
+            "dynamo",
+            "torch._dynamo",
+            "torch.library",
+            "custom_op",
+            "register_fake",
+            "aclgraph",
+            "cudagraph",
+            "piecewise",
+        ),
     ),
     (
         "kv_cache_boundary",
-        ("kv_cache", "kv_pool", "pool_worker", "block_table", "worker/v2/utils"),
-        ("kv_cache", "zero_", "block_table", "prefix_retention", "slot_mapping"),
+        ("kv_cache", "kv_pool", "pool_worker", "block_table", "worker/v2/utils", "scheduler"),
+        (
+            "kv_cache",
+            "zero_",
+            "block_table",
+            "prefix_retention",
+            "slot_mapping",
+            "num_blocks",
+            "seq_lens",
+            "query_start_loc",
+            "attn_metadata",
+        ),
     ),
     (
         "dist_sync",
-        ("distributed", "connector", "memcache", "mooncake", "comm"),
-        ("dist.barrier", "torch.distributed.barrier", "all_gather", "all_reduce", "dp_group"),
+        ("distributed", "connector", "memcache", "mooncake", "comm", "parallel"),
+        (
+            "dist.barrier",
+            "torch.distributed.barrier",
+            "all_gather",
+            "all_reduce",
+            "all_to_all",
+            "dp_group",
+            "ep_group",
+            "tp_group",
+            "process_group",
+        ),
     ),
     (
         "hardware_config",
-        ("hardware_profile", "platform.py", "device/"),
-        ("tensor_parallel", "hardware_profile", "soc_version", "check_and_update_config"),
+        ("hardware_profile", "platform.py", "device/", "config"),
+        (
+            "tensor_parallel",
+            "data_parallel",
+            "expert_parallel",
+            "hardware_profile",
+            "soc_version",
+            "check_and_update_config",
+            "compilation_config",
+            "max_model_len",
+        ),
     ),
     (
         "cann_op_contract",
-        ("fused_moe", "mega_moe", "attention", "ops/"),
-        ("torch_npu.npu_", "_C_ascend", "npu_format_cast", "FRACTAL_NZ", "acl_format"),
+        ("fused_moe", "mega_moe", "attention", "ops/", "quant", "linear", "layernorm", "rotary"),
+        (
+            "torch_npu.npu_",
+            "_C_ascend",
+            "npu_format_cast",
+            "FRACTAL_NZ",
+            "acl_format",
+            "torch.ops.",
+        ),
+    ),
+    (
+        "tensor_shape_boundary",
+        ("model_runner", "worker/", "attention", "quant", "rotary", "sampler", "spec_decode", "layers/"),
+        (
+            ".view(",
+            ".reshape(",
+            ".transpose(",
+            ".permute(",
+            ".narrow(",
+            ".index_select(",
+            ".scatter_",
+            "torch.cat(",
+            "stride(",
+            "contiguous()",
+            "dtype=",
+        ),
     ),
 )
 
@@ -176,7 +251,13 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
         ),
         "cann_op_contract": (
             "Exercise the modified torch_npu / CANN op or buffer wrapper with MOCK_KERNEL_HOSTCHECK=1 "
-            "using rectangular BF16/FP16 shapes, non-16-aligned dims, and repeated acquire/share/release calls."
+            "using rectangular BF16/FP16 shapes, non-16-aligned dims, mismatched dtypes/strides, "
+            "and repeated acquire/share/release calls."
+        ),
+        "tensor_shape_boundary": (
+            "Exercise the modified tensor/runtime code with non-contiguous views, varying batch/token sizes "
+            "(e.g., 0, 1, odd, non-power-of-two), boundary indices, and mixed dtypes/layouts to expose "
+            "shape, stride, alignment, or out-of-bounds failures."
         ),
     }.get(cat, "Exercise the modified functions with adversarial boundary inputs under rsi-mock.")
 
@@ -191,7 +272,8 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
         "   `{'status': 'CONFIRMED' | 'NOT_TRIGGERED', 'detail': str, 'entry': str, 'category': str}`.\n"
         "2. Return `CONFIRMED` ONLY when the real modified PR code raises an unhandled exception or "
         "violates a concrete contract (TritonContractError, KernelContractError, ConstraintViolationError, "
-        "AttributeError, TypeError, IndexError, AssertionError) on a valid/reachable input.\n"
+        "AttributeError, TypeError, ValueError, RuntimeError, KeyError, IndexError, AssertionError) "
+        "on a valid/reachable input.\n"
         "3. Return `NOT_TRIGGERED` if the modified code handles all adversarial inputs cleanly.\n"
         "4. Return JSON: `{\"case_script\": \"...\", \"rationale\": \"...\"}`.\n\n"
         f"Diff excerpt:\n```diff\n{plan.get('diff_excerpt', '')[:6000]}\n```\n"
