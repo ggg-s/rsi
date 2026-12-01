@@ -91,6 +91,31 @@ class _AcceleratorNamespace:
         except Exception:
             pass
 
+    def current_stream(self, device_index: Any = None) -> Any:
+        """返回当前 stream（PyTorch 2.6+/2.10 Dynamo ``SymbolicStreamState`` 初始化必调）。"""
+        try:
+            import torch
+
+            stream_cls = getattr(torch, "Stream", None)
+            if stream_cls is not None:
+                return stream_cls(device="cpu")
+            npu = getattr(torch, "npu", None)
+            if npu is not None and hasattr(npu, "current_stream"):
+                return npu.current_stream()
+        except Exception:
+            pass
+        return None
+
+    def set_stream(self, stream: Any) -> None:
+        try:
+            import torch
+
+            npu = getattr(torch, "npu", None)
+            if npu is not None and hasattr(npu, "set_stream"):
+                npu.set_stream(stream)
+        except Exception:
+            pass
+
     def empty_cache(self) -> None:
         """清缓存转 ``torch.npu.empty_cache``。
 
@@ -176,12 +201,14 @@ def _patch_broken_methods(accel) -> None:
     #   `torch/accelerator/memory.py:29` 走 `_C._accelerator_isAllocatorInitialized`），
     #   只做 `hasattr` 判断会漏（2026-09-20 容器内实测）。
     no_arg = ("current_device_index", "current_device", "device_count",
-              "is_available", "synchronize", "memory_stats",
+              "is_available", "synchronize", "current_stream", "memory_stats",
               "memory_reserved", "reset_peak_memory_stats", "empty_cache")
     for name in no_arg:
         fn = getattr(accel, name, None)
         if fn is None or _probe_raises(fn):
             setattr(accel, name, getattr(shim, name, fn))
+            if name == "current_stream":
+                accel.set_stream = shim.set_stream
     set_device_index = getattr(accel, "set_device_index", None)
     if set_device_index is None:
         accel.set_device_index = shim.set_device_index

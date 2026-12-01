@@ -101,12 +101,45 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
             pass
 
     sys.meta_path.append(_VllmMissingSubmoduleFinder())
-    try:
-        import vllm.v1.kv_cache_interface as _kv_iface
-        if not hasattr(_kv_iface, "__getattr__"):
-            _kv_iface.__getattr__ = lambda attr: _make_compat_symbol("vllm.v1.kv_cache_interface", attr)
-    except Exception:
-        pass
+
+    import builtins as _builtins
+    def _attach_vllm_getattr(_mod):
+        _mname = getattr(_mod, "__name__", "")
+        if not _mname.startswith("vllm.") or hasattr(_mod, "__getattr__"):
+            return
+        def _mod_getattr(attr, _m=_mname):
+            if attr.startswith("__") and attr.endswith("__"):
+                raise AttributeError(attr)
+            return _make_compat_symbol(_m, attr)
+        try:
+            _mod.__getattr__ = _mod_getattr
+        except Exception:
+            pass
+
+    for _loaded in list(sys.modules.values()):
+        _attach_vllm_getattr(_loaded)
+
+    _orig_builtin_import = _builtins.__import__
+    def _compat_builtin_import(name, globals=None, locals=None, fromlist=(), level=0):
+        _is_vllm = name == "vllm" or name.startswith("vllm.") or (
+            level > 0 and isinstance(globals, dict) and str(globals.get("__name__", "")).startswith("vllm")
+        )
+        if _is_vllm and fromlist:
+            try:
+                _pre = _orig_builtin_import(name, globals, locals, (), level)
+                _attach_vllm_getattr(_pre)
+                if name in sys.modules:
+                    _attach_vllm_getattr(sys.modules[name])
+            except Exception:
+                pass
+        mod = _orig_builtin_import(name, globals, locals, fromlist, level)
+        if _is_vllm:
+            _attach_vllm_getattr(mod)
+            _loaded_target = sys.modules.get(name)
+            if _loaded_target is not None:
+                _attach_vllm_getattr(_loaded_target)
+        return mod
+    _builtins.__import__ = _compat_builtin_import
 
 spi_live = {{k: (type(spi.get(k)).__module__ if spi.get(k) is not None else None)
              for k in ("comm_ledger", "engine_probe", "kv_contract", "offload_hook", "runtime_pool")}}
