@@ -226,6 +226,57 @@ class MockKernelContractTests(unittest.TestCase):
         self.assertEqual(graded["outcome"], "HIT")
         self.assertTrue(graded["hit"])
 
+    def test_standard_mock_fixtures_and_mandatory_checklists(self):
+        from active_mock_probe import CATEGORY_CHECKLISTS
+        from mock_torch_npu.test_fixtures import (
+            MockGroupCoordinator,
+            make_mock_vllm_config,
+            mock_forward_context,
+            mock_parallel_env,
+            run_asymmetric_rank_check,
+        )
+
+        # 1. All 7 probe categories have non-empty deterministic checklists and fixture references
+        for cat in (
+            "triton_kernel",
+            "torch_compile",
+            "kv_cache_boundary",
+            "dist_sync",
+            "hardware_config",
+            "cann_op_contract",
+            "tensor_shape_boundary",
+        ):
+            self.assertGreaterEqual(len(CATEGORY_CHECKLISTS.get(cat, ())), 3)
+            prompt = build_active_probe_prompt({"diff_excerpt": "+x = 1"}, {"category": cat, "files": ["a.py"]})
+            self.assertIn("Mandatory Adversarial Checklist", prompt)
+            self.assertIn("mock_torch_npu.test_fixtures", prompt)
+
+        # 2. run_asymmetric_rank_check distinguishes symmetric vs deadlocking rank paths
+        sym = run_asymmetric_rank_check([lambda g: g.barrier(), lambda g: g.barrier()])
+        self.assertFalse(sym["diverged"])
+        asym = run_asymmetric_rank_check([
+            lambda g: g.barrier(),
+            lambda g: (_ for _ in ()).throw(RuntimeError("init failed before barrier")),
+        ])
+        self.assertTrue(asym["diverged"])
+        self.assertEqual(asym["per_rank"][0]["calls"]["barrier"], 1)
+        self.assertEqual(asym["per_rank"][1]["calls"]["barrier"], 0)
+
+        # 3. make_mock_vllm_config supports flat and nested multimodal text_config
+        flat = make_mock_vllm_config(tp_size=8, model_type="m_v4", nested_text_config=False)
+        nested = make_mock_vllm_config(tp_size=9, model_type="m_v4", nested_text_config=True)
+        self.assertEqual(flat.model_config.hf_config.model_type, "m_v4")
+        self.assertEqual(nested.model_config.hf_config.text_config.model_type, "m_v4")
+        self.assertEqual(nested.parallel_config.tensor_parallel_size, 9)
+
+        # 4. mock_parallel_env and mock_forward_context work cleanly as context managers
+        with mock_parallel_env(tp_size=2, dp_size=2, pcp_size=2) as groups, mock_forward_context(
+            num_tokens=7, pcp_size=2
+        ) as ctx:
+            self.assertIsInstance(groups["tp"], MockGroupCoordinator)
+            self.assertEqual(groups["pcp"].world_size, 2)
+            self.assertEqual(ctx.pcp_metadata.num_actual_tokens_pcp_padded, 7)
+
 
 if __name__ == "__main__":
     unittest.main()

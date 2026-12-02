@@ -242,6 +242,45 @@ def build_active_probe_plan(
     }
 
 
+CATEGORY_CHECKLISTS: dict[str, tuple[str, ...]] = {
+    "triton_kernel": (
+        "Check 1 (signature/constexpr): Invoke both primary and fallback kernel launch paths under MOCK_TRITON_CONTRACT_GUARD=1 to verify exact arg count, pointer types, and tl.constexpr parity.",
+        "Check 2 (empty/boundary): Run with 0-element tensors, T=1, odd sizes, and negative/out-of-bounds slot indices.",
+        "Check 3 (non-contiguous): Pass transposed/sliced non-contiguous tensors to verify stride handling.",
+    ),
+    "torch_compile": (
+        "Check 1 (dynamic shapes): Compile with torch.compile(fn, dynamic=True, backend='eager') on CPU tensors and execute sequentially with T=1, T=7, T=16, T=3.",
+        "Check 2 (symbolic slicing): Exercise mark_dynamic / slice / scatter / gather paths where symbolic dims enter indexing or collective bounds.",
+        "Check 3 (parallel context): Use `mock_parallel_env` + `mock_forward_context` from `mock_torch_npu.test_fixtures` so distributed/forward metadata never fails with missing attributes.",
+    ),
+    "kv_cache_boundary": (
+        "Check 1 (heterogeneous non-Tensor): Pass tuples/lists mixing torch.Tensor with None, int, and dict metadata.",
+        "Check 2 (empty/degenerate): Pass 0-element tensors (e.g. shape (4, 1, 1, 0)) alongside non-empty tensors across multiple layer groups.",
+        "Check 3 (block alignment): Test unaligned/mismatched block_sizes and multi-group heterogeneous layouts.",
+    ),
+    "dist_sync": (
+        "Check 1 (symmetric baseline): Verify symmetric multi-rank execution completes with matching collective call counts.",
+        "Check 2 (MANDATORY asymmetric init/error failure): Simulate rank 0 succeeding while rank 1 fails/returns non-zero/raises an exception BEFORE reaching `dist.barrier`/collectives (use `run_asymmetric_rank_check` from `mock_torch_npu.test_fixtures`); report CONFIRMED if collective counts diverge.",
+        "Check 3 (asymmetric branch/tokens): Simulate rank 0 with non-empty tokens/work and rank 1 with empty/skipped branch to expose conditional collective deadlocks.",
+    ),
+    "hardware_config": (
+        "Check 1 (all profiles x boundary limits): Sweep all supported hardware profiles at boundary limits (limit, limit+1) for TP/DP/EP/model configs.",
+        "Check 2 (MANDATORY flat vs nested text_config): Test BOTH flat `hf_config` AND nested multimodal `hf_config.text_config` / `hf_text_config` wrappers (use `make_mock_vllm_config(..., nested_text_config=True)` from `mock_torch_npu.test_fixtures`).",
+        "Check 3 (cross-entrypoint parity): Compare sibling validators/profile tables on identical configs and report CONFIRMED on any silent accept/reject disagreement.",
+    ),
+    "cann_op_contract": (
+        "Check 1 (shape/alignment): Run under MOCK_KERNEL_HOSTCHECK=1 with rectangular BF16/FP16 shapes and non-16-aligned dimensions.",
+        "Check 2 (dtype/stride): Test mismatched residual/key/value dtypes and non-contiguous strides.",
+        "Check 3 (buffer lifecycle): Exercise repeated acquire/share/release handle sequences for size or use-after-release violations.",
+    ),
+    "tensor_shape_boundary": (
+        "Check 1 (non-contiguous views): Pass sliced/transposed/permuted non-contiguous views.",
+        "Check 2 (edge cardinalities): Test batch/token counts 0, 1, odd, and non-power-of-two.",
+        "Check 3 (mixed layouts/dtypes): Test boundary indices and mixed floating/integer dtypes across sibling groups.",
+    ),
+}
+
+
 def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> str:
     """Construct a focused prompt instructing an LLM synthesizer to emit an adversarial rsi-mock probe."""
     cat = target["category"]
@@ -291,12 +330,25 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
         ),
     }.get(cat, "Exercise the modified functions with adversarial boundary inputs under rsi-mock.")
 
+    checklist = CATEGORY_CHECKLISTS.get(cat, ())
+    checklist_block = (
+        "Mandatory Adversarial Checklist (execute ALL items and record each outcome before returning NOT_TRIGGERED):\n"
+        + "\n".join(f"- {item}" for item in checklist)
+        + "\n\n"
+        if checklist
+        else ""
+    )
+
     return (
         f"You are writing a Mock-First active probe (`case_script.py`) for category `{cat}`.\n"
         f"Target files: {target['files']}\n"
         f"Modified functions: {target.get('modified_functions', [])}\n"
         f"Modified classes: {target.get('modified_classes', [])}\n"
         f"Guidance: {category_guidance}\n\n"
+        f"{checklist_block}"
+        "Standard rsi-mock Fixtures Available (prefer importing these instead of hand-rolling fragile mocks):\n"
+        "  `from mock_torch_npu.test_fixtures import MockGroupCoordinator, mock_parallel_env, "
+        "mock_forward_context, make_mock_vllm_config, run_asymmetric_rank_check`\n\n"
         "Requirements:\n"
         "1. Define `run_e2e(phase: str) -> dict` returning:\n"
         "   `{'status': 'CONFIRMED' | 'NOT_TRIGGERED', 'detail': str, 'entry': str, 'category': str}`.\n"
