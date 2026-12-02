@@ -9,8 +9,10 @@ FAKE=/mock_910b/_cann_fake/lib64
 SRC=/mock_910b/mooncake_src_v0311
 cd $SRC || { echo "SRC_MISS"; exit 1; }
 
-echo "==== [V0311-REBUILD] cmake build (增量) start $(date) ===="
-cmake --build build -j"$(nproc)" > /mock_910b/_mc_build/rebuild_v0311_build.log 2>&1
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_jobs.sh"
+JOBS="$(detect_build_jobs "${MC_JOBS:-}")"
+echo "==== [V0311-REBUILD] cmake build (增量, -j${JOBS}) start $(date) ===="
+cmake --build build -j"${JOBS}" > /mock_910b/_mc_build/rebuild_v0311_build.log 2>&1
 RC1=$?
 echo "cmake rebuild rc=$RC1 $(date)"
 tail -8 /mock_910b/_mc_build/rebuild_v0311_build.log

@@ -229,7 +229,10 @@ hardening/
 - 自测需要 mock 仓：`MOCK_PACKAGES=<mock仓>/mock_packages` 或 `MOCK_RUNTIME_ROOT=<mock仓>`；
   缺省会找同级 `../mock-runtime/mock_packages`、`../repoA_mock_runtime/mock_packages`。
 - 需要真源码归档的用例用 `MOCK_REAL_SRC_ROOT` 指定；缺位时**显式 skip**，不是伪造 PASS。
-- 基线：`python3 -m pytest tests/ -q` → **1062 passed, 52 skipped**（0 failed，2026-11-24 实测）。
+- 基线（干净源码导出环境，未 editable 安装真实 `vllm_ascend`）：
+  - 推荐按文件进程隔离运行（避免 stage3 C1 Python DEF `_C_ascend` 与 stage5 `.so` `TORCH_LIBRARY(_C_ascend)` 同进程冲突）：
+    `python3 -m pytest tests/ --forked -q`（或 `pytest -n auto --dist loadfile tests/ -q`）
+  - 实测基线：**1062 passed, 52 skipped**（0 failed，2026-11-24；若环境已 editable 安装真实 `vllm_ascend`，`test_perf_step_probe.py` 会显式 skip）。
 - 门规则与发布门（CI 同款，无 torch/vllm 依赖）：
   `python3 -m pytest tests/test_audit_gate.py tests/test_audit_matrix.py tests/test_check_audit_runs.py -q`
   → **87 passed**；`python3 scripts/check_audit_runs.py` → 退出码 0。

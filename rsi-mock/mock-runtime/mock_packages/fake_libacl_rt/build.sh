@@ -6,20 +6,12 @@ cd "$(dirname "$0")"
 gcc -shared -fPIC -O2 -Wall -Wextra -o libacl_rt.so fake_acl_rt.c
 echo "built: $(pwd)/libacl_rt.so"
 
-echo "--- 导出符号（期望 4 个）---"
-nm -D --defined-only libacl_rt.so | grep -E "aclrtMalloc|aclrtFree|aclrtMallocAlign32|aclrtGetMemInfo"
-
-n=0
-for sym in aclrtMalloc aclrtFree aclrtMallocAlign32 aclrtGetMemInfo; do
+echo "--- 导出符号自检（4 个必需符号子集）---"
+REQUIRED_SYMS=(aclrtMalloc aclrtFree aclrtMallocAlign32 aclrtGetMemInfo)
+for sym in "${REQUIRED_SYMS[@]}"; do
     if ! nm -D --defined-only libacl_rt.so | grep -qE "[Tt] ${sym}$"; then
-        echo "FAIL: 缺符号 ${sym}" >&2
+        echo "FAIL: 缺必需符号 ${sym}" >&2
         exit 1
     fi
-    n=$((n + 1))
 done
-echo "--- 符号计数: $n ---"
-if [ "$n" -ne 4 ]; then
-    echo "FAIL: 期望 4 个符号，实际 $n" >&2
-    exit 1
-fi
-echo "OK: 4 符号齐备"
+echo "OK: ${#REQUIRED_SYMS[@]} 个必需符号齐备"

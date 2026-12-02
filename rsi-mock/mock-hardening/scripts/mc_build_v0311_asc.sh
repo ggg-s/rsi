@@ -73,8 +73,10 @@ echo "=== [V0311] cmake configure rc=$rc1 $(date) ==="
 tail -25 /mock_910b/_mc_build/cmake_v0311_configure.log
 if [ $rc1 -ne 0 ]; then echo "CTRL_MC_V0311_CFG=$rc1"; exit $rc1; fi
 
-echo "=== [V0311] cmake build start $(date) ==="
-cmake --build build -j"$(nproc)" > /mock_910b/_mc_build/cmake_v0311_build.log 2>&1
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_jobs.sh"
+JOBS="$(detect_build_jobs "${MC_JOBS:-}")"
+echo "=== [V0311] cmake build (-j${JOBS}) start $(date) ==="
+cmake --build build -j"${JOBS}" > /mock_910b/_mc_build/cmake_v0311_build.log 2>&1
 rc2=$?
 echo "=== [V0311] cmake build rc=$rc2 $(date) ==="
 tail -30 /mock_910b/_mc_build/cmake_v0311_build.log

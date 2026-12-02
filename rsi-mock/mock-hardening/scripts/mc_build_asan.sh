@@ -50,10 +50,9 @@ ASAN_LINK="-fsanitize=address"
 
 # ★★并行度（2026-11-05 实测踩坑）：**不要用 `$(nproc)`**。
 #   实测容器里 `nproc` 返回值不稳定（同一容器两次调用分别得 1 和 192），
-#   第一次构建就因此以 `-j1` 单线程跑了 15 分钟。改为显式读 `/proc/cpuinfo`
-#   的 CPU 数（容器 cpuset 0-191 全开、cpu.cfs_quota=-1 无限制）。
-JOBS="${ASAN_JOBS:-$(grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 8)}"
-[ "${JOBS}" -ge 1 ] 2>/dev/null || JOBS=8
+#   第一次构建就因此以 `-j1` 单线程跑了 15 分钟。统一通过 _jobs.sh 显式读 `/proc/cpuinfo`。
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_jobs.sh"
+JOBS="$(detect_build_jobs "${ASAN_JOBS:-}")"
 echo "[ASAN] 并行度 JOBS=${JOBS}（显式读取 /proc/cpuinfo，不用不可靠的 nproc）"
 
 mkdir -p "${BUILD}"

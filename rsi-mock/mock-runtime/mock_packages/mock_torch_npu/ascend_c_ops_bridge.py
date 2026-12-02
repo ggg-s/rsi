@@ -109,6 +109,20 @@ def install(*_args: Any, **_kwargs: Any) -> bool:
         _error = f"产物缺失（{_C_SO} / {_SHIM_SO}）—— 需先跑 vllm_ascend_C_meta/build.sh"
         return False
 
+    # ★防 SIGABRT 守卫：若 _C_ascend 命名空间已被 Python DEF（如 C1 ops.py 先行注册），
+    #   dlopen 含 TORCH_LIBRARY(_C_ascend) 的 .so 会触发 C++ TORCH_CHECK → std::terminate。
+    #   预先检查 schema 表，已存在时安全返回 False 并给出明确原因，绝不让进程 abort。
+    try:
+        _existing_schemas = torch._C._jit_get_all_schemas()  # type: ignore[attr-defined]
+        if any(s.name.startswith("_C_ascend::") for s in _existing_schemas):
+            _error = (
+                "_C_ascend 命名空间已被注册（疑似 C1 ops.py 先行 DEF），"
+                "跳过 load_library 以避免 TORCH_LIBRARY 冲突 SIGABRT"
+            )
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+
     # ★顺序敏感：① shim（先占 c10_npu:: 符号，挡住真库初始化）
     #             ② 假 acl（aclGetRecentErrMsg 等，产物 NEEDED 无 libascendcl）
     #             ③ 假 opapi 目录进 LD_LIBRARY_PATH（EXEC_NPU_CMD 的 dlopen 用）

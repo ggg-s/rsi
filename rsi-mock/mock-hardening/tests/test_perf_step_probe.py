@@ -3,8 +3,17 @@
 验证：默认关（零行为）；MOCK_STEP_PROBE=1 时装守卫三段 + KV 传输；
 stats()/flush() 输出正确；仅打点不改变守卫结果语义。
 """
+import importlib.util
 import textwrap
 import tempfile
+
+import pytest
+
+_REAL_VLLM_ASCEND = importlib.util.find_spec("vllm_ascend")
+pytestmark = pytest.mark.skipif(
+    _REAL_VLLM_ASCEND is not None and "mock" not in str(_REAL_VLLM_ASCEND.origin or ""),
+    reason="该用例验证无真实 vllm_ascend 时的 mock 兜底引导链，本环境已安装真实 vllm_ascend",
+)
 
 
 def _run_probe_py(code: str, env_extra: dict | None = None) -> tuple[int, str]:

@@ -6,9 +6,19 @@ cd "$(dirname "$0")"
 gcc -shared -fPIC -O2 -Wall -Wextra -o libhccl.so fake_hccl.c
 echo "built: $(pwd)/libhccl.so"
 
-echo "--- 导出符号（期望 6 个）---"
-nm -D --defined-only libhccl.so | grep -E "HcclGetErrorString|HcclGetRootInfo|HcclCommInitRootInfo|HcclAllReduce|HcclBroadcast|HcclCommDestroy"
-
-n=$(nm -D --defined-only libhccl.so | grep -cE "HcclGetErrorString|HcclGetRootInfo|HcclCommInitRootInfo|HcclAllReduce|HcclBroadcast|HcclCommDestroy")
-if [ "$n" -ne 6 ]; then echo "FAIL: 期望 6 个符号，实际 $n" >&2; exit 1; fi
-echo "OK: 6 符号齐备"
+echo "--- 导出符号自检（6 个必需符号子集）---"
+REQUIRED_SYMS=(
+    HcclGetErrorString
+    HcclGetRootInfo
+    HcclCommInitRootInfo
+    HcclAllReduce
+    HcclBroadcast
+    HcclCommDestroy
+)
+for sym in "${REQUIRED_SYMS[@]}"; do
+    if ! nm -D --defined-only libhccl.so | grep -qE "[Tt] ${sym}$"; then
+        echo "FAIL: 缺必需符号 ${sym}" >&2
+        exit 1
+    fi
+done
+echo "OK: ${#REQUIRED_SYMS[@]} 个必需符号齐备"
