@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 from enum import IntEnum
+from typing import Any
 
 _handle_gen = itertools.count(1)
 _LOCK = threading.Lock()
@@ -590,6 +592,47 @@ def default_stream(device=None) -> FakeStream:
 _DEFAULT_STREAM = FakeStream()
 
 
+def resolve_soc_profile() -> dict[str, Any]:
+    """根据 ``MOCK_SOC_VERSION`` 解析目标芯片档位（默认 910B/A2，支持一键切 910C/A3）。
+
+    支持取值（大小写不敏感）：
+    - 未设置 / ``910b`` / ``a2`` / ``Ascend910B*``：910B 档（soc_version=220, 默认 8 卡）
+    - ``910c`` / ``a3`` / ``Ascend910_93*`` / ``Ascend910C*``：910C 档（soc_version=250, 默认 16 卡）
+    """
+    raw = os.environ.get("MOCK_SOC_VERSION", "").strip()
+    low = raw.lower()
+    if low in ("910c", "a3") or low.startswith(("ascend910_93", "ascend910c", "910_93")):
+        soc_name = raw if raw.startswith("Ascend") else "Ascend910_9391"
+        return {
+            "family": "910C",
+            "soc_name": soc_name,
+            "device_name": soc_name,
+            "soc_version": 250,
+            "default_device_count": 16,
+            "num_aicore": 24,
+            "num_vectorcore": 48,
+        }
+    if raw.startswith("Ascend"):
+        return {
+            "family": "910B",
+            "soc_name": raw,
+            "device_name": raw,
+            "soc_version": 220,
+            "default_device_count": 8,
+            "num_aicore": 24,
+            "num_vectorcore": 48,
+        }
+    return {
+        "family": "910B",
+        "soc_name": "Ascend910B4",
+        "device_name": "Mock-910B",
+        "soc_version": 220,
+        "default_device_count": 8,
+        "num_aicore": 24,
+        "num_vectorcore": 48,
+    }
+
+
 class DeviceProperties:
     """设备属性（值与 B4 水位一致，由 memory_watermark 覆盖 total_memory）。"""
 
@@ -599,14 +642,17 @@ class DeviceProperties:
     major = 8
     minor = 0
 
+    def __init__(self) -> None:
+        self.name = resolve_soc_profile()["device_name"]
+
 
 def get_device_name(dev=None) -> str:
-    return "Mock-910B"
+    return resolve_soc_profile()["device_name"]
 
 
 def get_soc_version() -> int:
-    """★必须返回 **int** 220（源码 ``utils.py:851`` 做数值比较）。"""
-    return 220
+    """★必须返回 **int**（910B=220, 910C/A3=250；源码 ``utils.py:851`` 做数值比较）。"""
+    return int(resolve_soc_profile()["soc_version"])
 
 
 def npu_synchronize() -> None:

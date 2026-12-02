@@ -50,7 +50,9 @@ def device_count() -> int:
                 return n
         except ValueError:
             pass
-    return 8
+    from .npu_runtime import resolve_soc_profile
+
+    return int(resolve_soc_profile()["default_device_count"])
 
 
 def device_count_per_node() -> int:

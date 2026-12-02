@@ -404,7 +404,21 @@ ACL_API int aclrtHostUnregister(void *ptr) {
 
 ACL_API int aclrtGetSocName(const char **name) {
     mock_record("aclrtGetSocName", 0);
-    if (name) { *name = "Ascend910B4"; }
+    if (name) {
+        const char *env_soc = getenv("MOCK_SOC_VERSION");
+        if (env_soc && env_soc[0] != '\0') {
+            if (strcmp(env_soc, "910c") == 0 || strcmp(env_soc, "910C") == 0 ||
+                strcmp(env_soc, "a3") == 0 || strcmp(env_soc, "A3") == 0) {
+                *name = "Ascend910_9391";
+            } else if (strncmp(env_soc, "Ascend", 6) == 0) {
+                *name = env_soc;
+            } else {
+                *name = "Ascend910B4";
+            }
+        } else {
+            *name = "Ascend910B4";
+        }
+    }
     return 0;
 }
 

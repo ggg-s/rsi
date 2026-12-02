@@ -277,6 +277,33 @@ class MockKernelContractTests(unittest.TestCase):
             self.assertEqual(groups["pcp"].world_size, 2)
             self.assertEqual(ctx.pcp_metadata.num_actual_tokens_pcp_padded, 7)
 
+    def test_mock_soc_version_switching_910b_and_910c(self):
+        import os
+        from unittest.mock import patch
+        from mock_torch_npu import npu_namespace, npu_runtime
+
+        # Default (unset) -> 910B (backward compatible)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MOCK_SOC_VERSION", None)
+            os.environ.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+            os.environ.pop("MOCK_NPU_COUNT", None)
+            self.assertEqual(npu_runtime.get_device_name(), "Mock-910B")
+            self.assertEqual(npu_runtime.get_soc_version(), 220)
+            self.assertEqual(npu_namespace.device_count(), 8)
+
+        # 910C / A3 via shorthand or explicit Ascend910_93*
+        with patch.dict(os.environ, {"MOCK_SOC_VERSION": "910c"}, clear=False):
+            os.environ.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+            os.environ.pop("MOCK_NPU_COUNT", None)
+            self.assertEqual(npu_runtime.get_device_name(), "Ascend910_9391")
+            self.assertEqual(npu_runtime.DeviceProperties().name, "Ascend910_9391")
+            self.assertEqual(npu_runtime.get_soc_version(), 250)
+            self.assertEqual(npu_namespace.device_count(), 16)
+
+        with patch.dict(os.environ, {"MOCK_SOC_VERSION": "Ascend910_9382"}, clear=False):
+            self.assertEqual(npu_runtime.get_device_name(), "Ascend910_9382")
+            self.assertEqual(npu_runtime.get_soc_version(), 250)
+
 
 if __name__ == "__main__":
     unittest.main()

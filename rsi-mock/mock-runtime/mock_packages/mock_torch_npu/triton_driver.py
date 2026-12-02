@@ -84,9 +84,13 @@ def install() -> None:
 
     # ★只在**真实现确实不可用**时才替换（真 NPU 环境不碰）
     if not _real_usable(utils):
+        from .npu_runtime import resolve_soc_profile
+
         utils.get_device_properties = _get_device_properties
-        utils.get_aicore_num = lambda device=None: NUM_AICORE
-        utils.get_aivector_core_num = lambda device=None: NUM_VECTORCORE
+        utils.get_aicore_num = lambda device=None: int(resolve_soc_profile()["num_aicore"])
+        utils.get_aivector_core_num = lambda device=None: int(resolve_soc_profile()["num_vectorcore"])
+        if hasattr(utils, "get_arch"):
+            utils.get_arch = lambda device=None: str(resolve_soc_profile()["soc_name"])
 
     _installed = True
 
