@@ -549,6 +549,8 @@ _HARNESS_NOISE_PATTERNS = (
     "pytorch is not linked with support for npu devices",
     "state must be an npu tensor",
     "libtorch_npu.so",
+    "returned null without setting an exception",
+    "rtgetsocversion failed",
     "_vllmmissingsubmodulefinder",
     "has non-string __file__",
     "type object '__file__'",

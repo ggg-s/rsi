@@ -357,6 +357,14 @@ class AutoReproTests(unittest.TestCase):
             require_closed_loop=True,
         )
         self.assertEqual(v2b, "INCONCLUSIVE")
+        v2c, _ = auto_repro._classify_verdict(
+            {
+                "before_fix": {"status": "CONFIRMED", "detail": "SystemError: <built-in function get_arch> returned NULL without setting an exception"},
+                "after_fix": {"status": "NOT_TRIGGERED", "detail": "ok"},
+            },
+            require_closed_loop=True,
+        )
+        self.assertEqual(v2c, "INCONCLUSIVE")
 
         # 3. True closed loop (before=CONFIRMED -> after=NOT_TRIGGERED) is accepted as CONFIRMED
         v3, _ = auto_repro._classify_verdict(
