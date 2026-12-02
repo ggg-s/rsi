@@ -155,6 +155,24 @@ with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
     env.setdefault("MOCK_TRITON_CONTRACT_GUARD", "1")
     env.setdefault("MOCK_KERNEL_HOSTCHECK", "1")
+    # Expose fake_libtorch_npu / fake_libacl_rt / fake_libhccl / vllm_ascend_C_meta to the dynamic linker
+    so_dirs = [
+        str(p)
+        for p in (
+            mock_runtime_pkgs / "fake_libtorch_npu",
+            mock_runtime_pkgs / "fake_libacl_rt",
+            mock_runtime_pkgs / "fake_libascend_hal",
+            mock_runtime_pkgs / "fake_libascendcl",
+            mock_runtime_pkgs / "fake_libopapi",
+            mock_runtime_pkgs / "fake_cann_toolkit" / "build",
+            mock_runtime_pkgs / "mock_hcom" / "fake_libhccl",
+            mock_runtime_pkgs / "vllm_ascend_C_meta",
+        )
+        if p.is_dir()
+    ]
+    if so_dirs:
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = ":".join(so_dirs + ([existing_ld] if existing_ld else []))
     proc = subprocess.run(
         [sys.executable, "-S", "-c", bootstrap_code],
         env=env,
@@ -420,6 +438,13 @@ def run_closed_loop(
     }
 
 
+def _default_rsi_mock_dir(subpath: str, legacy_fallback: str) -> Path:
+    sibling = Path(__file__).resolve().parent.parent / "rsi-mock" / subpath
+    if sibling.is_dir():
+        return sibling
+    return Path(legacy_fallback)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Full-PR-environment closed-loop E2E Mock verifier")
     parser.add_argument("--pr-id", required=True)
@@ -428,8 +453,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fix-patch", type=Path, default=None)
     parser.add_argument("--gate-out", type=Path, default=None)
     parser.add_argument("--before-only", action="store_true", help="Run only before_fix phase without requiring fix_patch")
-    parser.add_argument("--mock-runtime-pkgs", type=Path, default=Path("/workspace/rsi-mock/mock-runtime/mock_packages"))
-    parser.add_argument("--mock-hardening-root", type=Path, default=Path("/workspace/rsi-mock/mock-hardening"))
+    parser.add_argument(
+        "--mock-runtime-pkgs",
+        type=Path,
+        default=_default_rsi_mock_dir("mock-runtime/mock_packages", "/workspace/rsi-mock/mock-runtime/mock_packages"),
+    )
+    parser.add_argument(
+        "--mock-hardening-root",
+        type=Path,
+        default=_default_rsi_mock_dir("mock-hardening", "/workspace/rsi-mock/mock-hardening"),
+    )
     parser.add_argument("--vllm-src", type=Path, default=Path("/vllm-workspace/vllm"))
     args = parser.parse_args(argv)
 

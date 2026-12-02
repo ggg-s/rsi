@@ -218,8 +218,10 @@ def make_mock_vllm_config(
     inner_attrs: dict[str, Any] = {
         "model_type": model_type,
         "hidden_size": 128,
+        "num_hidden_layers": 2,
         "num_attention_heads": 8,
         "num_key_value_heads": 2,
+        "head_dim": 16,
         "vocab_size": 1024,
     }
     if extra_hf_attrs:
@@ -237,19 +239,42 @@ def make_mock_vllm_config(
         hf_cfg = SimpleNamespace(**inner_attrs)
         hf_text_cfg = hf_cfg
 
+    num_kv_heads = int(getattr(hf_text_cfg, "num_key_value_heads", 2))
+    num_attn_heads = int(getattr(hf_text_cfg, "num_attention_heads", 8))
+    hidden_size = int(getattr(hf_text_cfg, "hidden_size", 128))
+    head_dim = int(getattr(hf_text_cfg, "head_dim", max(1, hidden_size // max(1, num_attn_heads))))
+    num_layers = int(getattr(hf_text_cfg, "num_hidden_layers", 2))
+
     model_cfg = SimpleNamespace(
         model=f"mock/{model_type}",
         hf_config=hf_cfg,
         hf_text_config=hf_text_cfg,
         max_model_len=4096,
         dtype="bfloat16",
+        enforce_eager=False,
+        use_mla=False,
+        is_hybrid=False,
+        get_total_num_kv_heads=lambda: num_kv_heads,
+        get_num_kv_heads=lambda _pc=None: max(1, num_kv_heads // max(1, tp_size)),
+        get_total_num_heads=lambda: num_attn_heads,
+        get_num_attention_heads=lambda _pc=None: max(1, num_attn_heads // max(1, tp_size)),
+        get_head_size=lambda: head_dim,
+        get_hidden_size=lambda: hidden_size,
+        get_num_layers=lambda _pc=None: num_layers,
+        get_num_layers_by_block_type=lambda _pc=None, _bt=None: num_layers,
     )
     parallel_cfg = SimpleNamespace(
         tensor_parallel_size=tp_size,
         data_parallel_size=dp_size,
+        data_parallel_size_local=dp_size,
+        data_parallel_rank=0,
+        data_parallel_rank_local=0,
         pipeline_parallel_size=pp_size,
         prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=dcp_size,
+        world_size=max(1, tp_size * pp_size),
+        rank=0,
+        assigned_physical_gpu_ids=list(range(max(1, tp_size))),
         enable_expert_parallel=False,
     )
     compilation_cfg = SimpleNamespace(
@@ -262,6 +287,12 @@ def make_mock_vllm_config(
         block_size=16,
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
+        kv_cache_dtype="auto",
+        num_gpu_blocks_override=None,
+        num_gpu_blocks=64,
+        num_cpu_blocks=16,
+        enable_prefix_caching=True,
+        prefix_caching_hash_algo="builtin",
     )
     return SimpleNamespace(
         model_config=model_cfg,
