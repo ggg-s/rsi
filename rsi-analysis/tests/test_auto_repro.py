@@ -439,6 +439,18 @@ class AutoReproTests(unittest.TestCase):
             self.assertIn("STAGE-2 CLOSED-LOOP FIX SYNTHESIS", synth_calls[1] or "")
             self.assertEqual(summary["confirmed_ids"], ["M1"])
 
+        # 3. _extract_diff_hunk_windows captures deep hunk line numbers (e.g. line 1200)
+        sample_diff = (
+            "--- a/vllm_ascend/platform.py\n"
+            "+++ b/vllm_ascend/platform.py\n"
+            "@@ -1198,5 +1200,6 @@ def _get_variant():\n"
+            "+    return 'v4'\n"
+        )
+        windows = auto_repro._extract_diff_hunk_windows(sample_diff, "vllm_ascend/platform.py", 1500, pad=20)
+        self.assertEqual(windows, [(1180, 1226)])
+        # Unmatched file falls back to top 160 lines
+        self.assertEqual(auto_repro._extract_diff_hunk_windows(sample_diff, "other.py", 500), [(1, 160)])
+
 
 if __name__ == "__main__":
     unittest.main()

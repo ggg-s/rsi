@@ -29,6 +29,7 @@ import csv
 import datetime as dt
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -554,6 +555,75 @@ _HARNESS_NOISE_PATTERNS = (
 )
 
 
+_HUNK_RANGE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _extract_diff_hunk_windows(
+    diff_text: str,
+    rel_path: str,
+    total_lines: int,
+    *,
+    pad: int = 35,
+    max_lines: int = 220,
+) -> list[tuple[int, int]]:
+    """Return merged 1-based line windows around modified diff hunks for `rel_path`."""
+    if total_lines <= 0:
+        return []
+    raw_windows: list[tuple[int, int]] = []
+    in_file = False
+    target_header = f"+++ b/{rel_path}"
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ "):
+            in_file = line.strip() == target_header
+            continue
+        if in_file:
+            m = _HUNK_RANGE_RE.match(line)
+            if m:
+                start_ln = int(m.group(1))
+                count = int(m.group(2)) if m.group(2) is not None else 1
+                lo = max(1, start_ln - pad)
+                hi = min(total_lines, start_ln + max(count, 1) + pad)
+                raw_windows.append((lo, hi))
+    if not raw_windows:
+        return [(1, min(total_lines, 160))]
+    raw_windows.sort()
+    merged: list[tuple[int, int]] = [raw_windows[0]]
+    for lo, hi in raw_windows[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    capped: list[tuple[int, int]] = []
+    budget = max_lines
+    for lo, hi in merged:
+        if budget <= 0:
+            break
+        span = hi - lo + 1
+        if span > budget:
+            hi = lo + budget - 1
+            span = budget
+        capped.append((lo, hi))
+        budget -= span
+    return capped
+
+
+def _file_diff_for_hunks(target_repo: Path, base_sha: str | None, head_sha: str | None, rel_path: str, fallback_diff: str) -> str:
+    if base_sha and head_sha:
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", str(target_repo), "diff", "-U0", f"{base_sha}..{head_sha}", "--", rel_path],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            if out.strip():
+                return out
+        except Exception:
+            pass
+    return fallback_diff
+
+
 def _is_harness_noise(detail: str) -> bool:
     low = str(detail or "").lower()
     return any(pat in low for pat in _HARNESS_NOISE_PATTERNS)
@@ -869,12 +939,19 @@ def verify_report(
                 if fpath.is_file():
                     try:
                         raw_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-                        snippets.append({
-                            "path": rel_f,
-                            "start": 1,
-                            "end": min(len(raw_lines), 160),
-                            "code": "\n".join(f"{ln}: {txt}" for ln, txt in enumerate(raw_lines[:160], 1)),
-                        })
+                        f_diff = _file_diff_for_hunks(
+                            target_repo, eff_base, eff_head, rel_f, str(plan.get("diff_excerpt") or "")
+                        )
+                        windows = _extract_diff_hunk_windows(f_diff, rel_f, len(raw_lines))
+                        for lo, hi in windows:
+                            snippets.append({
+                                "path": rel_f,
+                                "start": lo,
+                                "end": hi,
+                                "code": "\n".join(
+                                    f"{ln}: {raw_lines[ln - 1]}" for ln in range(lo, hi + 1)
+                                ),
+                            })
                     except OSError:
                         pass
 
