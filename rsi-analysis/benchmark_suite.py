@@ -14,6 +14,7 @@ Pools:
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import json
 import os
@@ -21,6 +22,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -522,6 +524,35 @@ def _is_invalid_transport_report(report: dict) -> bool:
     return calls > 0 and transport_errs >= calls
 
 
+def _strip_mock_verification_fields(report: dict) -> dict:
+    """Return a clean pure-static copy of a verified report by stripping prior mock-probe artifacts."""
+    cleaned = copy.deepcopy(report)
+    cleaned.pop("active_mock_probes", None)
+    removed_ids: set[str] = set()
+    kept_issues: list[dict] = []
+    for issue in cleaned.get("issues") or []:
+        if not isinstance(issue, dict):
+            continue
+        iid = str(issue.get("id") or "")
+        if issue.get("probe_category") or (iid.startswith("M") and issue.get("runtime_verdict") == "CONFIRMED"):
+            if iid:
+                removed_ids.add(iid)
+            continue
+        for k in ("runtime_verdict", "verified_real_bug", "repro_case_id", "repro_note", "repro_gate_path"):
+            issue.pop(k, None)
+        kept_issues.append(issue)
+    cleaned["issues"] = kept_issues
+
+    verdict = cleaned.get("pr_verdict")
+    if isinstance(verdict, dict) and removed_ids:
+        blocking = [x for x in (verdict.get("blocking_issue_ids") or []) if x not in removed_ids]
+        verdict["blocking_issue_ids"] = blocking
+        if not blocking and verdict.get("decision") == "REQUEST_CHANGES":
+            verdict["decision"] = "APPROVE"
+            verdict["summary"] = "Reverted to pure-static baseline prior to fresh mock verification."
+    return cleaned
+
+
 def run_suite_batch(
     suite_path: Path,
     *,
@@ -537,6 +568,8 @@ def run_suite_batch(
     remote_mock: str | None = None,
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
+    reuse_static_from: Path | None = None,
+    max_case_retries: int = 2,
 ) -> dict:
     """Run all cases in a benchmark suite in parallel (resumable), grading and diagnosing incrementally."""
     from self_iterate import diagnose_runs
@@ -598,84 +631,114 @@ def run_suite_batch(
             except ValueError:
                 pass
 
-        if case.get("repo_path") and case.get("base_sha") and case.get("head_sha"):
-            cmd = [
-                sys.executable, str(HERE / "main.py"),
-                case["repo_path"],
-                "--ref", case["head_sha"],
-                "--base", case["base_sha"],
-            ]
-        else:
-            cmd = [sys.executable, str(HERE / "main.py"), case["target_url"]]
+        reused_static = False
+        if reuse_static_from is not None:
+            src_rep = Path(reuse_static_from) / f"{cid}_report.json"
+            if src_rep.is_file() and src_rep.stat().st_size > 100:
+                try:
+                    base_data = json.loads(src_rep.read_text(encoding="utf-8"))
+                    if not _is_invalid_transport_report(base_data):
+                        pure_static = _strip_mock_verification_fields(base_data)
+                        rep_path.write_text(json.dumps(pure_static, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        reused_static = True
+                except (OSError, ValueError):
+                    reused_static = False
 
-        cmd.extend([
-            "--community", "off",
-            "--provider", provider,
-            "--model", model,
-            "--checkpoint", str(ckpt_path),
-        ])
-        if reasoning_effort and provider in ("antigravity", "codex"):
-            cmd.extend(["--reasoning-effort", reasoning_effort])
-        if ckpt_path.exists():
-            cmd.append("--resume")
-        if max_turns and max_turns > 0:
-            cmd.extend(["--max-turns", str(max_turns)])
-        if methods_store is not None:
-            cmd.extend(["--methods-store", str(methods_store)])
-        # Scale subprocess timeout for large sharded PRs (>6 production files) so completed shards aren't killed prematurely
-        gt_files = (case.get("ground_truth") or {}).get("prod_files") or (case.get("ground_truth") or {}).get("overlap_files") or []
-        case_timeout = 3600 if len(gt_files) > 6 or case.get("kind") == "pr_positive" else 1800
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=case_timeout)
         mock_verified_path: Path | None = None
         invalid_transport_msg: str | None = None
-        if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
-            try:
-                rep_data = json.loads(proc.stdout)
-            except ValueError:
-                rep_data = None
-            if rep_data is not None and _is_invalid_transport_report(rep_data):
-                merr = rep_data.get("model_error") or {}
-                invalid_transport_msg = (
-                    f"Aborted due to model_service_error/transport failure: "
-                    f"status={merr.get('http_status')} reason={rep_data.get('interruption_reason')} "
-                    f"msg={str(merr.get('message') or '')[:200]}"
-                )
-            elif rep_data is not None:
-                rep_path.write_text(proc.stdout, encoding="utf-8")
-                if (verify_mock or remote_mock) and case.get("repo_path"):
+        proc_returncode = 0
+        proc_stderr = ""
+
+        if not reused_static:
+            if case.get("repo_path") and case.get("base_sha") and case.get("head_sha"):
+                base_cmd = [
+                    sys.executable, str(HERE / "main.py"),
+                    case["repo_path"],
+                    "--ref", case["head_sha"],
+                    "--base", case["base_sha"],
+                ]
+            else:
+                base_cmd = [sys.executable, str(HERE / "main.py"), case["target_url"]]
+
+            base_cmd.extend([
+                "--community", "off",
+                "--provider", provider,
+                "--model", model,
+                "--checkpoint", str(ckpt_path),
+            ])
+            if reasoning_effort and provider in ("antigravity", "codex"):
+                base_cmd.extend(["--reasoning-effort", reasoning_effort])
+            if max_turns and max_turns > 0:
+                base_cmd.extend(["--max-turns", str(max_turns)])
+            if methods_store is not None:
+                base_cmd.extend(["--methods-store", str(methods_store)])
+
+            # Scale subprocess timeout for large sharded PRs (>6 production files) so completed shards aren't killed prematurely
+            gt_files = (case.get("ground_truth") or {}).get("prod_files") or (case.get("ground_truth") or {}).get("overlap_files") or []
+            case_timeout = 3600 if len(gt_files) > 6 or case.get("kind") == "pr_positive" else 1800
+
+            total_attempts = max(1, int(max_case_retries) + 1)
+            for attempt in range(1, total_attempts + 1):
+                cmd = list(base_cmd)
+                if ckpt_path.exists():
+                    cmd.append("--resume")
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=case_timeout)
+                proc_returncode = proc.returncode
+                proc_stderr = proc.stderr or ""
+                invalid_transport_msg = None
+                if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
                     try:
-                        from auto_repro import verify_report
-                        repro_res = verify_report(
-                            report_path=rep_path,
-                            target_repo=Path(case["repo_path"]),
-                            out_dir=out_dir / "repro" / cid,
-                            target_name=cid,
-                            executor="auto",
-                            remote_mock=remote_mock,
-                            remote_workspace_host=remote_workspace_host,
-                            remote_workspace_container=remote_workspace_container,
-                            provider=provider,
-                            model_name=model,
-                            active_mock_probe=active_mock_probe,
-                            base_sha=case.get("base_sha"),
-                            head_sha=case.get("head_sha"),
+                        rep_data = json.loads(proc.stdout)
+                    except ValueError:
+                        rep_data = None
+                    if rep_data is not None and _is_invalid_transport_report(rep_data):
+                        merr = rep_data.get("model_error") or {}
+                        invalid_transport_msg = (
+                            f"Aborted due to model_service_error/transport failure: "
+                            f"status={merr.get('http_status')} reason={rep_data.get('interruption_reason')} "
+                            f"msg={str(merr.get('message') or '')[:200]}"
                         )
-                        vpath = Path(repro_res["verified_report"])
-                        if vpath.is_file():
-                            rep_path.write_text(vpath.read_text(encoding="utf-8"), encoding="utf-8")
-                            mock_verified_path = vpath
-                    except Exception as exc:  # noqa: BLE001 - dynamic mock verification must never crash batch
-                        with lock:
-                            state["errors"].append({"case_id": cid, "mock_repro_warning": str(exc)[-300:]})
+                    elif rep_data is not None:
+                        rep_path.write_text(proc.stdout, encoding="utf-8")
+                        break
+                if attempt < total_attempts:
+                    time.sleep(min(20, 5 * attempt))
+
+        if proc_returncode == 0 and invalid_transport_msg is None and rep_path.is_file():
+            if (verify_mock or remote_mock) and case.get("repo_path"):
+                try:
+                    from auto_repro import verify_report
+                    repro_res = verify_report(
+                        report_path=rep_path,
+                        target_repo=Path(case["repo_path"]),
+                        out_dir=out_dir / "repro" / cid,
+                        target_name=cid,
+                        executor="auto",
+                        remote_mock=remote_mock,
+                        remote_workspace_host=remote_workspace_host,
+                        remote_workspace_container=remote_workspace_container,
+                        provider=provider,
+                        model_name=model,
+                        active_mock_probe=active_mock_probe,
+                        base_sha=case.get("base_sha"),
+                        head_sha=case.get("head_sha"),
+                    )
+                    vpath = Path(repro_res["verified_report"])
+                    if vpath.is_file():
+                        rep_path.write_text(vpath.read_text(encoding="utf-8"), encoding="utf-8")
+                        mock_verified_path = vpath
+                except Exception as exc:  # noqa: BLE001 - dynamic mock verification must never crash batch
+                    with lock:
+                        state["errors"].append({"case_id": cid, "mock_repro_warning": str(exc)[-300:]})
         with lock:
-            if proc.returncode == 0 and invalid_transport_msg is None and rep_path.is_file():
+            if proc_returncode == 0 and invalid_transport_msg is None and rep_path.is_file():
                 state["completed"] += 1
             else:
                 state["failed"] += 1
                 state["errors"].append({
                     "case_id": cid,
-                    "returncode": proc.returncode,
-                    "stderr_tail": invalid_transport_msg or (proc.stderr or "")[-300:],
+                    "returncode": proc_returncode,
+                    "stderr_tail": invalid_transport_msg or proc_stderr[-300:],
                 })
             _flush_progress()
 
@@ -727,6 +790,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock execution (e.g. server182:gq-vllm-backup)")
     p_run.add_argument("--remote-workspace-host", default="/root/gq_workspace")
     p_run.add_argument("--remote-workspace-container", default="/workspace")
+    p_run.add_argument("--reuse-static-from", type=Path, help="Optional baseline runs dir to reuse pure-static reports when only mock/probe code changed")
+    p_run.add_argument("--max-case-retries", type=int, default=2, help="Max retries per PR on transient transport/service errors")
 
     p_grade = sub.add_parser("grade", help="Grade existing blind report JSONs against a benchmark suite JSON")
     p_grade.add_argument("--suite", type=Path, required=True)
@@ -775,6 +840,8 @@ def main(argv: list[str] | None = None) -> int:
             remote_mock=args.remote_mock,
             remote_workspace_host=args.remote_workspace_host,
             remote_workspace_container=args.remote_workspace_container,
+            reuse_static_from=args.reuse_static_from,
+            max_case_retries=args.max_case_retries,
         )
         print(json.dumps({"progress": res["progress"], "recall": res["scorecard"]["recall"],
                           "false_positives": res["scorecard"]["false_positives"],

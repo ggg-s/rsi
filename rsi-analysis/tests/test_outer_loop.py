@@ -179,6 +179,61 @@ class OuterLoopAutonomousTests(unittest.TestCase):
             # Live repo must remain completely untouched when LLM chose STAGE_CANDIDATE!
             self.assertEqual(pr_file.read_text(encoding="utf-8"), "POLICY = 'v1'\n")
 
+    def test_strip_mock_verification_fields_and_mock_only_detector(self) -> None:
+        from benchmark_suite import _strip_mock_verification_fields
+        from outer_loop import _is_mock_only_candidate
+
+        rep_mock_only = {
+            "issues": [
+                {"id": "I1", "status": "refuted", "runtime_verdict": "REFUTED"},
+                {"id": "M1", "status": "supported", "probe_category": "cann_op_contract", "runtime_verdict": "CONFIRMED"},
+            ],
+            "active_mock_probes": [{"issue_id": "M1", "status": "CONFIRMED"}],
+            "pr_verdict": {"decision": "REQUEST_CHANGES", "blocking_issue_ids": ["M1"]},
+        }
+        cleaned = _strip_mock_verification_fields(rep_mock_only)
+        self.assertNotIn("active_mock_probes", cleaned)
+        self.assertEqual([i["id"] for i in cleaned["issues"]], ["I1"])
+        self.assertNotIn("runtime_verdict", cleaned["issues"][0])
+        self.assertEqual(cleaned["pr_verdict"]["decision"], "APPROVE")
+        self.assertEqual(cleaned["pr_verdict"]["blocking_issue_ids"], [])
+
+        rep_static_plus_mock = {
+            "issues": [
+                {"id": "I1", "status": "supported", "runtime_verdict": "CONFIRMED"},
+                {"id": "M1", "status": "supported", "probe_category": "torch_compile", "runtime_verdict": "CONFIRMED"},
+            ],
+            "pr_verdict": {"decision": "REQUEST_CHANGES", "blocking_issue_ids": ["I1", "M1"]},
+        }
+        cleaned2 = _strip_mock_verification_fields(rep_static_plus_mock)
+        self.assertEqual(cleaned2["pr_verdict"]["decision"], "REQUEST_CHANGES")
+        self.assertEqual(cleaned2["pr_verdict"]["blocking_issue_ids"], ["I1"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = root / "s1.json"
+            s2 = root / "s2.json"
+            s1.write_text("[]\n", encoding="utf-8")
+            s2.write_text("[]\n", encoding="utf-8")
+            mock_patch = root / "mock.patch"
+            mock_patch.write_text(
+                "--- a/rsi-analysis/active_mock_probe.py\n"
+                "+++ b/rsi-analysis/active_mock_probe.py\n"
+                "@@ -1 +1 @@\n-a\n+b\n",
+                encoding="utf-8",
+            )
+            mixed_patch = root / "mixed.patch"
+            mixed_patch.write_text(
+                "--- a/rsi-analysis/prompts.py\n"
+                "+++ b/rsi-analysis/prompts.py\n"
+                "@@ -1 +1 @@\n-a\n+b\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(_is_mock_only_candidate(mock_patch, s1, s2))
+            self.assertFalse(_is_mock_only_candidate(mixed_patch, s1, s2))
+            s2.write_text('[{"id":"R1"}]\n', encoding="utf-8")
+            self.assertFalse(_is_mock_only_candidate(mock_patch, s1, s2))
+
 
 if __name__ == "__main__":
     unittest.main()

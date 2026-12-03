@@ -24,9 +24,33 @@ from tempfile import TemporaryDirectory
 from typing import Callable
 
 from benchmark_suite import run_suite_batch
-from self_iterate import run_autonomous_evolution
+from self_iterate import check_patch_allowlist, run_autonomous_evolution
 
 HERE = Path(__file__).resolve().parent
+
+MOCK_LAYER_ONLY_FILES: frozenset[str] = frozenset({
+    "rsi-analysis/active_mock_probe.py",
+    "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
+    "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
+})
+
+
+def _is_mock_only_candidate(patch_path: Path | None, base_store: Path, cand_store: Path) -> bool:
+    """Return True when candidate only mutates mock/probe verification files and leaves static code + rules untouched."""
+    if patch_path is None or not patch_path.is_file():
+        return False
+    try:
+        if base_store.is_file() and cand_store.is_file():
+            if base_store.read_text(encoding="utf-8") != cand_store.read_text(encoding="utf-8"):
+                return False
+        elif base_store.is_file() != cand_store.is_file():
+            return False
+        patch_text = patch_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    info = check_patch_allowlist(patch_text)
+    touched = info.get("touched_files") or []
+    return bool(touched) and all(f in MOCK_LAYER_ONLY_FILES for f in touched)
 
 
 def _build_failure_cases(
@@ -77,6 +101,7 @@ def _run_suite_in_isolated_worktree(
     remote_mock: str | None = None,
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
+    reuse_static_from: Path | None = None,
 ) -> dict:
     """Evaluate a candidate methods_store (+ optional worktree code patch) without touching live repo."""
     if patch_path is None:
@@ -129,6 +154,8 @@ def _run_suite_in_isolated_worktree(
                     "--remote-workspace-host", remote_workspace_host,
                     "--remote-workspace-container", remote_workspace_container,
                 ])
+            if reuse_static_from is not None:
+                cmd.extend(["--reuse-static-from", str(reuse_static_from)])
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=21600)
             if proc.returncode != 0:
                 raise RuntimeError(f"Worktree suite run failed: {proc.stderr[-1000:]}")
@@ -188,6 +215,7 @@ def run_goal_driven_outer_loop(
     goal_achieved = False
     stop_reason = "max_generations_reached"
     current_eval: dict | None = None
+    current_baseline_runs_dir: Path | None = None
 
     expected_case_ids: list[str] = []
     if suite_runner is None:
@@ -200,7 +228,7 @@ def run_goal_driven_outer_loop(
         if not expected_case_ids or len(set(expected_case_ids)) != len(expected_case_ids):
             raise ValueError("Benchmark suite must have non-empty, unique case IDs")
 
-    def _eval(store: Path, out_d: Path, patch_p: Path | None) -> dict:
+    def _eval(store: Path, out_d: Path, patch_p: Path | None, *, reuse_static_from: Path | None = None) -> dict:
         if suite_runner is not None:
             return suite_runner(store, out_d, patch_p)
         if patch_p is None:
@@ -217,6 +245,7 @@ def run_goal_driven_outer_loop(
                 remote_mock=remote_mock,
                 remote_workspace_host=remote_workspace_host,
                 remote_workspace_container=remote_workspace_container,
+                reuse_static_from=reuse_static_from,
             )
         else:
             scorecard = _run_suite_in_isolated_worktree(
@@ -234,6 +263,7 @@ def run_goal_driven_outer_loop(
                 remote_mock=remote_mock,
                 remote_workspace_host=remote_workspace_host,
                 remote_workspace_container=remote_workspace_container,
+                reuse_static_from=reuse_static_from,
             )
             result = {"scorecard": scorecard, "diagnosis": {}}
 
@@ -251,7 +281,8 @@ def run_goal_driven_outer_loop(
 
         if current_eval is None:
             print(f"[outer_loop] gen {gen_idx}/{max_generations}: evaluating current baseline", file=sys.stderr, flush=True)
-            current_eval = _eval(methods_store, gen_dir / "baseline_runs", None)
+            current_baseline_runs_dir = gen_dir / "baseline_runs"
+            current_eval = _eval(methods_store, current_baseline_runs_dir, None)
 
         base_sc = current_eval["scorecard"]
         base_diag = current_eval.get("diagnosis") or {}
@@ -280,8 +311,22 @@ def run_goal_driven_outer_loop(
         cand_eval_holder: dict[str, dict] = {}
 
         def _candidate_evaluator(cand_store: Path, patch_p: Path | None) -> dict:
-            print(f"[outer_loop] gen {gen_idx}/{max_generations}: evaluating candidate (patch={bool(patch_p)})", file=sys.stderr, flush=True)
-            ev = _eval(cand_store, gen_dir / "candidate_runs", patch_p)
+            reuse_dir: Path | None = None
+            if (
+                (verify_mock or remote_mock)
+                and current_baseline_runs_dir is not None
+                and current_baseline_runs_dir.is_dir()
+                and _is_mock_only_candidate(patch_p, methods_store, cand_store)
+            ):
+                reuse_dir = current_baseline_runs_dir
+                print(
+                    f"[outer_loop] gen {gen_idx}/{max_generations}: evaluating mock-only candidate "
+                    f"(reusing static baseline from {reuse_dir})",
+                    file=sys.stderr, flush=True,
+                )
+            else:
+                print(f"[outer_loop] gen {gen_idx}/{max_generations}: evaluating candidate (patch={bool(patch_p)})", file=sys.stderr, flush=True)
+            ev = _eval(cand_store, gen_dir / "candidate_runs", patch_p, reuse_static_from=reuse_dir)
             cand_eval_holder["eval"] = ev
             return ev["scorecard"]
 
@@ -331,6 +376,7 @@ def run_goal_driven_outer_loop(
             # Carry candidate evaluation forward as the new baseline for the next generation!
             if "eval" in cand_eval_holder:
                 current_eval = cand_eval_holder["eval"]
+                current_baseline_runs_dir = gen_dir / "candidate_runs"
                 new_sc = current_eval["scorecard"]
                 if float(new_sc.get("recall") or 0.0) >= target_recall and int(new_sc.get("false_positives") or 0) == 0:
                     goal_achieved = True

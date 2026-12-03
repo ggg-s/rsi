@@ -841,7 +841,10 @@ def _build_code_patch_proposer(provider: str, model_name: str | None):
         "(DeepSeek, Qwen, GLM, Llama, MiniMax), or target-specific class names in the edits.\n"
         "2. Each edit's `target` MUST match an EXACT contiguous substring of the current file.\n"
         "3. Keep changes surgical and preserve all existing unit test contracts.\n"
-        "4. Return ONLY a raw JSON object:\n"
+        "4. Preserve all existing general adversarial checks, boundary probes, and contract guards; NEVER delete, "
+        "narrow, or replace broad general checks with narrow one-off checks (append or refine additively so "
+        "previously caught bugs never regress).\n"
+        "5. Return ONLY a raw JSON object:\n"
         '{"rationale": "...", "edits": [{"path": "rsi-analysis/convergence.py", "target": "...", "replacement": "..."}]}.'
     )
 
