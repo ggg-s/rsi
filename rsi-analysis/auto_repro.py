@@ -27,6 +27,7 @@ import argparse
 import copy
 import csv
 import datetime as dt
+import difflib
 import json
 import os
 import re
@@ -228,6 +229,241 @@ def _extract_issue_snippets(target_repo: Path, issue: dict, max_files: int = 4, 
     return snippets
 
 
+_UNIFIED_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+_TB_FILE_LINE_RE = re.compile(r'File "([^"]+\.py)", line (\d+)')
+_REL_FILE_LINE_RE = re.compile(r"([A-Za-z0-9_./-]+\.py):(\d+)")
+
+
+def _normalize_unified_diff(raw_patch: str) -> str:
+    """Normalize LLM-emitted unified diffs (strip fences, ensure a/b prefixes, fix hunk line counts)."""
+    text = str(raw_patch or "").strip()
+    if not text:
+        return ""
+    if text.startswith("```"):
+        lines_f = text.splitlines()
+        if lines_f and lines_f[0].startswith("```"):
+            lines_f = lines_f[1:]
+        if lines_f and lines_f[-1].strip() == "```":
+            lines_f = lines_f[:-1]
+        text = "\n".join(lines_f).strip()
+    if not text:
+        return ""
+
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.startswith("--- "):
+            path_part = ln[4:].strip()
+            if path_part != "/dev/null" and not path_part.startswith("a/"):
+                ln = f"--- a/{path_part.lstrip('./')}"
+            out.append(ln)
+            i += 1
+            continue
+        if ln.startswith("+++ "):
+            path_part = ln[4:].strip()
+            if path_part != "/dev/null" and not path_part.startswith("b/"):
+                ln = f"+++ b/{path_part.lstrip('./')}"
+            out.append(ln)
+            i += 1
+            continue
+        m = _UNIFIED_HUNK_RE.match(ln)
+        if m:
+            old_start = int(m.group(1))
+            new_start = int(m.group(3))
+            suffix = m.group(5) or ""
+            i += 1
+            body: list[str] = []
+            while i < len(lines):
+                cur = lines[i]
+                if (
+                    cur.startswith("@@ ")
+                    or cur.startswith("diff --git ")
+                    or cur.startswith("--- ")
+                    or cur.startswith("+++ ")
+                ):
+                    break
+                body.append(cur)
+                i += 1
+            while body and body[-1] == "":
+                body.pop()
+            norm_body: list[str] = []
+            old_cnt = 0
+            new_cnt = 0
+            for b_ln in body:
+                if b_ln.startswith("\\"):
+                    norm_body.append(b_ln)
+                elif b_ln.startswith("+"):
+                    new_cnt += 1
+                    norm_body.append(b_ln)
+                elif b_ln.startswith("-"):
+                    old_cnt += 1
+                    norm_body.append(b_ln)
+                elif b_ln.startswith(" "):
+                    old_cnt += 1
+                    new_cnt += 1
+                    norm_body.append(b_ln)
+                else:
+                    old_cnt += 1
+                    new_cnt += 1
+                    norm_body.append(" " + b_ln)
+            out.append(f"@@ -{old_start},{old_cnt} +{new_start},{new_cnt} @@{suffix}")
+            out.extend(norm_body)
+            continue
+        out.append(ln)
+        i += 1
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _build_patch_from_edits(target_repo: Path, fix_edits: list[dict]) -> tuple[str, str | None]:
+    """Compile exact-substring `fix_edits` into a guaranteed-clean unified diff against `target_repo`."""
+    by_path: dict[str, list[dict]] = {}
+    for idx, edit in enumerate(fix_edits):
+        if not isinstance(edit, dict):
+            return "", f"fix_edits[{idx}] must be an object with path/target/replacement"
+        rel_path = str(edit.get("path") or "").strip().lstrip("./")
+        if not rel_path:
+            return "", f"fix_edits[{idx}] is missing 'path'"
+        by_path.setdefault(rel_path, []).append(edit)
+
+    repo_root = target_repo.resolve()
+    diff_chunks: list[str] = []
+    for rel_path, edits in by_path.items():
+        fpath = (repo_root / rel_path).resolve()
+        try:
+            fpath.relative_to(repo_root)
+        except ValueError:
+            return "", f"fix_edits path escapes repo root: {rel_path}"
+        if not fpath.is_file():
+            return "", f"fix_edits file not found: {rel_path}"
+        orig_text = fpath.read_text(encoding="utf-8", errors="replace")
+        new_text = orig_text
+        for edit in edits:
+            target = edit.get("target")
+            replacement = edit.get("replacement")
+            if not isinstance(target, str) or not target:
+                return "", f"fix_edits for {rel_path} requires a non-empty string 'target'"
+            if not isinstance(replacement, str):
+                return "", f"fix_edits for {rel_path} requires a string 'replacement'"
+            if target not in new_text:
+                return "", f"fix_edits target not found verbatim in {rel_path}: {target[:160]!r}"
+            if edit.get("replace_all"):
+                new_text = new_text.replace(target, replacement)
+            else:
+                new_text = new_text.replace(target, replacement, 1)
+        if new_text == orig_text:
+            return "", f"fix_edits produced no changes in {rel_path}"
+        chunk = "".join(
+            difflib.unified_diff(
+                orig_text.splitlines(keepends=True),
+                new_text.splitlines(keepends=True),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+                n=3,
+            )
+        )
+        if chunk.strip():
+            if not chunk.endswith("\n"):
+                chunk += "\n"
+            diff_chunks.append(chunk)
+    if not diff_chunks:
+        return "", "fix_edits produced an empty diff"
+    return "".join(diff_chunks), None
+
+
+def _materialize_fix_patch(target_repo: Path, artifact: dict) -> tuple[str, str | None]:
+    """Resolve either structured `fix_edits` or raw `fix_patch` into a clean unified diff."""
+    fix_edits = artifact.get("fix_edits")
+    raw_patch = str(artifact.get("fix_patch") or "").strip()
+    if isinstance(fix_edits, list) and fix_edits:
+        built_patch, build_err = _build_patch_from_edits(target_repo, fix_edits)
+        if built_patch:
+            return built_patch, None
+        if raw_patch:
+            return _normalize_unified_diff(raw_patch), None
+        return "", build_err
+    if raw_patch:
+        return _normalize_unified_diff(raw_patch), None
+    return "", None
+
+
+def _extract_traceback_snippets(
+    repo_root: Path,
+    text: str,
+    existing_snippets: list[dict],
+    *,
+    pad: int = 30,
+    max_extra: int = 3,
+    max_chars: int = 4000,
+) -> list[dict]:
+    """Extract bounded source excerpts around repo file:line locations mentioned in runtime tracebacks."""
+    if not text:
+        return []
+    resolved_root = repo_root.resolve()
+    covered: list[tuple[str, int, int]] = []
+    for sn in existing_snippets:
+        p = str(sn.get("path") or "").strip()
+        lo = int(sn.get("start_line") or sn.get("start") or 1)
+        hi = int(sn.get("end_line") or sn.get("end") or lo)
+        if p:
+            covered.append((p, lo, hi))
+
+    candidates: list[tuple[str, int]] = []
+    for rx in (_TB_FILE_LINE_RE, _REL_FILE_LINE_RE):
+        for m in rx.finditer(text):
+            raw_p = m.group(1).replace("\\", "/")
+            try:
+                ln = int(m.group(2))
+            except ValueError:
+                continue
+            parts = [pt for pt in raw_p.split("/") if pt]
+            matched_rel: str | None = None
+            for idx in range(len(parts)):
+                rel_try = "/".join(parts[idx:])
+                cand = (resolved_root / rel_try).resolve()
+                try:
+                    cand.relative_to(resolved_root)
+                except ValueError:
+                    continue
+                if cand.is_file():
+                    matched_rel = rel_try
+                    break
+            if matched_rel is not None:
+                candidates.append((matched_rel, ln))
+
+    extra: list[dict] = []
+    used_chars = 0
+    for rel_p, ln in candidates:
+        if len(extra) >= max_extra or used_chars >= max_chars:
+            break
+        if any(cp == rel_p and clo <= ln <= chi for cp, clo, chi in covered):
+            continue
+        fpath = resolved_root / rel_p
+        try:
+            raw_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not raw_lines:
+            continue
+        lo = max(1, ln - pad)
+        hi = min(len(raw_lines), ln + pad)
+        excerpt = "\n".join(f"{idx}: {raw_lines[idx - 1]}" for idx in range(lo, hi + 1))
+        if used_chars + len(excerpt) > max_chars:
+            excerpt = excerpt[: max(0, max_chars - used_chars)]
+        if not excerpt:
+            continue
+        used_chars += len(excerpt)
+        covered.append((rel_p, lo, hi))
+        extra.append({
+            "path": rel_p,
+            "start": lo,
+            "end": hi,
+            "code": excerpt,
+        })
+    return extra
+
+
 def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict, list[dict], str | None], dict]:
     """Build an LLM-backed probe + patch synthesizer."""
     if provider == "antigravity":
@@ -249,7 +485,7 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
         "You are an automated reliability verification engineer. "
         "Given a static-analysis issue and grounded source excerpts from the target repository, "
         "produce a minimal, deterministic, self-contained Python reproduction probe (`case_script`) "
-        "and an optional minimal unified diff (`fix_patch`, applicable via `patch -p1`).\n"
+        "and an optional minimal fix (`fix_edits` or `fix_patch` applicable via `patch -p1`).\n"
         "STRICT CONTRACT:\n"
         "1. `case_script` MUST define `def run_e2e(phase: str) -> dict:`.\n"
         "2. `run_e2e(phase)` MUST execute the REAL target code imported from the repository (never fake the bug).\n"
@@ -260,8 +496,15 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
         "`status='NOT_TRIGGERED'`.\n"
         "5. Respect `verification_plan`: for L2/L3 `rsimock_*` runs, `torch`, `torch.npu`, `vllm`, and `vllm_ascend` "
         "are ALREADY booted by `rsi-mock` — import them directly without installing global sys.meta_path stub finders.\n"
-        "6. Return ONLY a raw JSON object: "
-        '{"case_script": "<python source>", "fix_patch": "<unified diff or empty string>", "entry": "<module.symbol>"}.'
+        "6. When `stage2_context` is present, you are in Stage-2 closed-loop repair: a real defect was already "
+        "CONFIRMED on `before_fix`. You MUST provide a surgical fix via `fix_edits` (preferred: list of "
+        '{"path": "<repo-relative path>", "target": "<exact verbatim substring without line numbers>", "replacement": "<fixed substring>"}' 
+        ") or a valid unified diff `fix_patch` (`--- a/...`, `+++ b/...`) so `before_fix=CONFIRMED` and "
+        "`after_fix=NOT_TRIGGERED`. Use `stage2_context.stage1_case_script` as the baseline probe; if `after_fix` "
+        "fails due to a probe-side mock fixture gap or unrelated multi-check noise, refine `case_script` to isolate "
+        "the confirmed defect cleanly while preserving real target execution.\n"
+        "7. Return ONLY a raw JSON object: "
+        '{"case_script": "<python source>", "fix_edits": [...], "fix_patch": "<unified diff or empty string>", "entry": "<module.symbol>"}.'
     )
 
     def _synthesize(issue: dict, snippets: list[dict], previous_error: str | None) -> dict:
@@ -275,15 +518,24 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
             "verification_plan": issue.get("_verification_plan") or {},
             "source_snippets": snippets,
         }
+        if issue.get("_stage2_context"):
+            payload["stage2_context"] = issue["_stage2_context"]
         if previous_error:
-            payload["previous_harness_error"] = previous_error[-1500:]
+            payload["previous_harness_error"] = previous_error[-2500:]
         raw = model.respond([
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ])
         parsed = json.loads(_unwrap_json_envelope(raw))
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("case_script"), str):
-            raise ValueError("Synthesizer must return a JSON object with a string 'case_script'")
+        if not isinstance(parsed, dict):
+            raise ValueError("Synthesizer must return a JSON object")
+        if not isinstance(parsed.get("case_script"), str) or not parsed.get("case_script", "").strip():
+            s2_ctx = issue.get("_stage2_context") or {}
+            fallback_script = s2_ctx.get("stage1_case_script")
+            if isinstance(fallback_script, str) and fallback_script.strip():
+                parsed["case_script"] = fallback_script
+            else:
+                raise ValueError("Synthesizer must return a JSON object with a string 'case_script'")
         return parsed
 
     return _synthesize
@@ -809,7 +1061,9 @@ def verify_report(
                 try:
                     artifact = synth_fn(issue_for_synth, snippets, last_err)
                     script_path.write_text(artifact["case_script"], encoding="utf-8")
-                    raw_patch = str(artifact.get("fix_patch") or "")
+                    raw_patch, patch_build_err = _materialize_fix_patch(exec_repo, artifact)
+                    if patch_build_err:
+                        raise RuntimeError(f"Invalid fix_edits: {patch_build_err}")
                     has_patch = bool(raw_patch.strip())
                     if has_patch:
                         patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
@@ -1062,7 +1316,7 @@ def verify_report(
                 try:
                     artifact = synth_fn(probe_issue, snippets, last_err)
                     script_path.write_text(artifact["case_script"], encoding="utf-8")
-                    raw_patch = str(artifact.get("fix_patch") or "")
+                    raw_patch, s1_patch_err = _materialize_fix_patch(exec_repo, artifact)
                     has_patch = bool(raw_patch.strip())
                     if has_patch:
                         patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
@@ -1082,57 +1336,98 @@ def verify_report(
                     # Stage 2 (Two-Stage Closed-Loop Verification & Error-Feedback Repair):
                     # Whenever Stage 1 confirms a real non-noise failure but closed-loop verification
                     # has not yet cleared the error (either fix_patch was omitted, patch failed to apply,
-                    # or after_fix did not return NOT_TRIGGERED), feed the exact runtime failure and
-                    # after_fix traceback back into a bounded patch repair loop.
+                    # or after_fix did not return NOT_TRIGGERED), feed the exact runtime failure, Stage-1
+                    # probe script, traceback-expanded source context, and after_fix traceback back into
+                    # a bounded patch repair loop.
                     if (
                         before_st == "CONFIRMED"
                         and after_st != "NOT_TRIGGERED"
                         and not _is_harness_noise(before_detail)
                     ):
                         stage1_script = script_path.read_text(encoding="utf-8")
+                        best_exec_res = exec_res
+                        s2_snippets = list(snippets)
+                        s2_snippets.extend(
+                            _extract_traceback_snippets(
+                                exec_repo,
+                                before_detail + "\n" + str(after_obj.get("detail") or ""),
+                                s2_snippets,
+                            )
+                        )
+                        stage2_ctx: dict = {
+                            "stage1_case_script": stage1_script[-6000:],
+                            "stage1_before_fix": {
+                                "status": before_st,
+                                "entry": before_obj.get("entry") or entry_point,
+                                "detail": before_detail[:1500],
+                            },
+                            "last_after_fix": (
+                                {
+                                    "status": after_st,
+                                    "detail": str(after_obj.get("detail") or "")[:1200],
+                                    "stdout_tail": list(after_obj.get("stdout_tail") or [])[-5:],
+                                }
+                                if after_obj
+                                else None
+                            ),
+                            "last_patch_error": str(exec_res.get("patch_error") or s1_patch_err or "")[:900] or None,
+                            "last_fix_patch": raw_patch[:800] if raw_patch else None,
+                        }
                         stage2_issue = dict(probe_issue)
+                        stage2_issue["_stage2_context"] = stage2_ctx
                         stage2_issue["observation"] = (
-                            "STAGE-2 CLOSED-LOOP FIX SYNTHESIS (fix_patch is MANDATORY, NOT optional): "
+                            "STAGE-2 CLOSED-LOOP FIX SYNTHESIS (fix_edits or fix_patch is MANDATORY, NOT optional): "
                             "Your Stage-1 active probe CONFIRMED a real runtime failure on before_fix at "
                             f"{before_obj.get('entry') or entry_point}: {before_detail[:1200]}.\n"
-                            "You MUST return a non-empty, minimal, surgical unified diff (`fix_patch`, "
-                            "applicable via `patch -p1` from repo root with `--- a/...` and `+++ b/...`) "
+                            "You MUST return a non-empty, minimal, surgical fix via `fix_edits` (preferred: "
+                            "exact verbatim `target`/`replacement` substrings copied from `source_snippets` without "
+                            "line-number prefixes) or a valid unified diff `fix_patch` (`--- a/...`, `+++ b/...`) "
                             "that fixes this exact defect in the target repo so `after_fix` returns `NOT_TRIGGERED`.\n"
-                            "Keep the same reproduction logic in `case_script` so `before_fix` still returns `CONFIRMED`."
+                            "Base `case_script` on `stage2_context.stage1_case_script` so `before_fix` still returns "
+                            "`CONFIRMED` (you may isolate the confirmed failing check or fix a probe-side mock attribute "
+                            "gap if `after_fix` fails on an unrelated mock fixture issue)."
                         )
                         if after_obj:
                             a_detail = str(after_obj.get("detail") or "")
                             a_tail = " | ".join(str(x) for x in (after_obj.get("stdout_tail") or []))
                             stage2_err: str | None = (
                                 f"Stage-1 after_fix did NOT clear the failure (after_fix={after_st}): "
-                                f"{a_detail[:900]}"
-                                + (f"\nstdout_tail: {a_tail[:300]}" if a_tail else "")
-                                + "\nInspect the exact exception/assertion above and emit a corrected minimal "
-                                "unified diff `fix_patch` (and fix any probe-side mock gap if needed) so "
+                                f"{a_detail[:1200]}"
+                                + (f"\nstdout_tail: {a_tail[:400]}" if a_tail else "")
+                                + "\nInspect the exact exception/assertion above and emit corrected `fix_edits` "
+                                "or `fix_patch` (and fix any probe-side mock gap if needed) so "
                                 "`before_fix=CONFIRMED` and `after_fix=NOT_TRIGGERED`."
                             )
-                        elif exec_res.get("patch_error"):
+                        elif exec_res.get("patch_error") or s1_patch_err:
                             stage2_err = (
-                                f"Stage-1 fix_patch failed to apply cleanly (`patch -p1`): "
-                                f"{str(exec_res.get('patch_error'))[:900]}\n"
-                                "Emit a valid unified diff matching the exact lines in `source_snippets`."
+                                "Stage-1 patch failed to apply cleanly: "
+                                f"{str(exec_res.get('patch_error') or s1_patch_err)[:1000]}\n"
+                                "Use `fix_edits` with exact verbatim substrings from `source_snippets` (no line numbers)."
                             )
                         else:
                             stage2_err = (
-                                "STAGE-2 CLOSED-LOOP FIX SYNTHESIS: Provide a REQUIRED non-empty unified diff "
-                                f"`fix_patch` fixing: {before_detail[:800]}"
+                                "STAGE-2 CLOSED-LOOP FIX SYNTHESIS: Provide REQUIRED `fix_edits` or non-empty "
+                                f"`fix_patch` fixing: {before_detail[:1000]}"
                             )
-                        for _s2_try in range(3):
+                        for _s2_try in range(4):
                             try:
-                                stage2_art = synth_fn(stage2_issue, snippets, stage2_err)
+                                stage2_art = synth_fn(stage2_issue, s2_snippets, stage2_err)
                             except Exception as s2_synth_exc:  # noqa: BLE001
                                 stage2_err = f"Stage-2 synthesis failed: {s2_synth_exc}"
                                 continue
-                            stage2_patch = str(stage2_art.get("fix_patch") or "").strip()
+                            stage2_patch, s2_patch_err = _materialize_fix_patch(exec_repo, stage2_art)
+                            if s2_patch_err:
+                                stage2_ctx["last_patch_error"] = s2_patch_err[:900]
+                                stage2_err = (
+                                    f"Stage-2 `fix_edits` failed to compile into a patch: {s2_patch_err}\n"
+                                    "Ensure each `target` matches an exact contiguous substring in `source_snippets` "
+                                    "without line-number prefixes (or emit a clean unified diff `fix_patch`)."
+                                )
+                                continue
                             if not stage2_patch:
                                 stage2_err = (
-                                    "Stage-2 error: `fix_patch` was empty. You MUST return a non-empty "
-                                    "unified diff (`--- a/...` / `+++ b/...`) fixing the confirmed failure."
+                                    "Stage-2 error: both `fix_edits` and `fix_patch` were empty. You MUST return "
+                                    "non-empty `fix_edits` or a unified diff `fix_patch` fixing the confirmed failure."
                                 )
                                 continue
                             s2_script = str(stage2_art.get("case_script") or "")
@@ -1140,50 +1435,80 @@ def verify_report(
                                 script_path.write_text(s2_script, encoding="utf-8")
                             else:
                                 script_path.write_text(stage1_script, encoding="utf-8")
-                            patch_path.write_text(stage2_patch + "\n", encoding="utf-8")
+                            patch_path.write_text(stage2_patch.rstrip() + "\n", encoding="utf-8")
                             try:
                                 s2_res = _exec_active_probe(True)
                             except Exception as s2_exc:  # noqa: BLE001
                                 script_path.write_text(stage1_script, encoding="utf-8")
+                                exc_text = str(s2_exc)
+                                s2_snippets.extend(_extract_traceback_snippets(exec_repo, exc_text, s2_snippets))
+                                stage2_ctx["last_patch_error"] = exc_text[-1000:]
+                                stage2_ctx["last_fix_patch"] = stage2_patch[:800]
                                 stage2_err = (
-                                    f"Stage-2 patch/execution failed: {str(s2_exc)[-1100:]}\n"
-                                    "Ensure `fix_patch` applies cleanly with `patch -p1` against the exact "
-                                    "`source_snippets` lines and that `after_fix` completes without error."
+                                    f"Stage-2 patch/execution failed: {exc_text[-1400:]}\n"
+                                    "Use `fix_edits` with exact verbatim lines from `source_snippets` and ensure "
+                                    "`after_fix` completes cleanly."
                                 )
                                 continue
                             s2_before = s2_res.get("before_fix") or {}
                             s2_before_st = str(s2_before.get("status") or "").upper()
                             s2_after = s2_res.get("after_fix") or {}
                             s2_after_st = str(s2_after.get("status") or "").upper()
-                            exec_res = s2_res
-                            before_obj = s2_before
-                            before_st = s2_before_st
-                            after_obj = s2_after
-                            after_st = s2_after_st
+                            stage2_ctx["last_fix_patch"] = stage2_patch[:800]
+                            stage2_ctx["last_patch_error"] = str(s2_res.get("patch_error") or "")[:900] or None
+                            stage2_ctx["last_after_fix"] = (
+                                {
+                                    "status": s2_after_st,
+                                    "detail": str(s2_after.get("detail") or "")[:1200],
+                                    "stdout_tail": list(s2_after.get("stdout_tail") or [])[-5:],
+                                }
+                                if s2_after
+                                else None
+                            )
                             if s2_before_st == "CONFIRMED" and s2_after_st == "NOT_TRIGGERED":
+                                best_exec_res = s2_res
                                 break
+                            if s2_before_st == "CONFIRMED" and (
+                                s2_res.get("after_fix") is not None or best_exec_res.get("after_fix") is None
+                            ):
+                                best_exec_res = s2_res
+                            s2_snippets.extend(
+                                _extract_traceback_snippets(
+                                    exec_repo,
+                                    str(s2_after.get("detail") or "") + "\n" + str(s2_before.get("detail") or ""),
+                                    s2_snippets,
+                                )
+                            )
                             if s2_res.get("patch_error"):
                                 stage2_err = (
-                                    f"Stage-2 `patch -p1` failed: {str(s2_res.get('patch_error'))[:900]}\n"
-                                    "Emit a clean unified diff matching the exact context lines in `source_snippets`."
+                                    f"Stage-2 `patch -p1` failed: {str(s2_res.get('patch_error'))[:1000]}\n"
+                                    "Prefer `fix_edits` with exact verbatim substrings from `source_snippets`."
                                 )
                             elif s2_before_st != "CONFIRMED":
                                 script_path.write_text(stage1_script, encoding="utf-8")
                                 stage2_err = (
                                     f"Stage-2 regression: `before_fix` changed to {s2_before_st} "
-                                    f"({str(s2_before.get('detail') or '')[:700]}). "
-                                    "Preserve the original Stage-1 reproduction so `before_fix` returns `CONFIRMED`."
+                                    f"({str(s2_before.get('detail') or '')[:800]}). "
+                                    "Preserve the Stage-1 reproduction from `stage2_context.stage1_case_script` so "
+                                    "`before_fix` returns `CONFIRMED`."
                                 )
                             else:
                                 s2_a_detail = str(s2_after.get("detail") or "")
                                 s2_a_tail = " | ".join(str(x) for x in (s2_after.get("stdout_tail") or []))
                                 stage2_err = (
                                     f"Stage-2 after_fix still did NOT clear the failure (after_fix={s2_after_st}): "
-                                    f"{s2_a_detail[:900]}"
-                                    + (f"\nstdout_tail: {s2_a_tail[:300]}" if s2_a_tail else "")
-                                    + f"\nPrevious fix_patch did not resolve it:\n{stage2_patch[:400]}\n"
-                                    "Revise `fix_patch` (or fix any probe-side mock attribute gap) so `after_fix` returns `NOT_TRIGGERED`."
+                                    f"{s2_a_detail[:1200]}"
+                                    + (f"\nstdout_tail: {s2_a_tail[:400]}" if s2_a_tail else "")
+                                    + f"\nPrevious patch did not resolve it:\n{stage2_patch[:500]}\n"
+                                    "Revise `fix_edits`/`fix_patch` (and fix any probe-side mock attribute gap or "
+                                    "isolate the confirmed defect check in `case_script`) so `before_fix=CONFIRMED` "
+                                    "and `after_fix=NOT_TRIGGERED`."
                                 )
+                        exec_res = best_exec_res
+                        before_obj = exec_res.get("before_fix") or {}
+                        before_st = str(before_obj.get("status") or "").upper()
+                        after_obj = exec_res.get("after_fix") or {}
+                        after_st = str(after_obj.get("status") or "").upper()
 
                     if before_st == "ERROR" and attempt < max(1, max_attempts):
                         raise RuntimeError(
