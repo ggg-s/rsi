@@ -626,9 +626,39 @@ def _file_diff_for_hunks(target_repo: Path, base_sha: str | None, head_sha: str 
     return fallback_diff
 
 
+_GENUINE_CODE_ERROR_PATTERNS = (
+    "unboundlocalerror",
+    "nameerror",
+    "zerodivisionerror",
+    "indexerror",
+    "keyerror",
+    "valueerror",
+    "typeerror",
+    "assertionerror",
+    "size does not match",
+    "shape mismatch",
+    "dimension out of range",
+    "cannot be broadcast",
+    "invalid shape",
+    "invalid index",
+)
+
+
 def _is_harness_noise(detail: str) -> bool:
     low = str(detail or "").lower()
-    return any(pat in low for pat in _HARNESS_NOISE_PATTERNS)
+    if not any(pat in low for pat in _HARNESS_NOISE_PATTERNS):
+        return False
+    # If a multi-check probe reports multiple failures and at least one segment
+    # contains a genuine code error without any harness/env noise marker, do not
+    # discard the entire probe as pure environment noise.
+    segments = [seg.strip() for seg in re.split(r"[;|\n]+", low) if seg.strip()]
+    if len(segments) > 1:
+        for seg in segments:
+            if not any(pat in seg for pat in _HARNESS_NOISE_PATTERNS) and any(
+                err in seg for err in _GENUINE_CODE_ERROR_PATTERNS
+            ):
+                return False
+    return True
 
 
 def _classify_verdict(exec_res: dict, *, require_closed_loop: bool = False) -> tuple[str, str]:
@@ -1046,11 +1076,20 @@ def verify_report(
                     before_obj = exec_res.get("before_fix") or {}
                     before_st = str(before_obj.get("status") or "").upper()
                     before_detail = str(before_obj.get("detail") or "")
+                    after_obj = exec_res.get("after_fix") or {}
+                    after_st = str(after_obj.get("status") or "").upper()
 
-                    # Stage 2 (Two-Stage Active Probing): If Stage 1 ran before-only and triggered
-                    # a real non-noise failure, feed the exact runtime failure back to synthesize
-                    # a REQUIRED non-empty fix_patch and verify full before/after closed loop.
-                    if not has_patch and before_st == "CONFIRMED" and not _is_harness_noise(before_detail):
+                    # Stage 2 (Two-Stage Closed-Loop Verification & Error-Feedback Repair):
+                    # Whenever Stage 1 confirms a real non-noise failure but closed-loop verification
+                    # has not yet cleared the error (either fix_patch was omitted, patch failed to apply,
+                    # or after_fix did not return NOT_TRIGGERED), feed the exact runtime failure and
+                    # after_fix traceback back into a bounded patch repair loop.
+                    if (
+                        before_st == "CONFIRMED"
+                        and after_st != "NOT_TRIGGERED"
+                        and not _is_harness_noise(before_detail)
+                    ):
+                        stage1_script = script_path.read_text(encoding="utf-8")
                         stage2_issue = dict(probe_issue)
                         stage2_issue["observation"] = (
                             "STAGE-2 CLOSED-LOOP FIX SYNTHESIS (fix_patch is MANDATORY, NOT optional): "
@@ -1058,14 +1097,37 @@ def verify_report(
                             f"{before_obj.get('entry') or entry_point}: {before_detail[:1200]}.\n"
                             "You MUST return a non-empty, minimal, surgical unified diff (`fix_patch`, "
                             "applicable via `patch -p1` from repo root with `--- a/...` and `+++ b/...`) "
-                            "that fixes this exact defect in the target repo so `after_fix` returns `NOT_TRIGGERED`."
+                            "that fixes this exact defect in the target repo so `after_fix` returns `NOT_TRIGGERED`.\n"
+                            "Keep the same reproduction logic in `case_script` so `before_fix` still returns `CONFIRMED`."
                         )
-                        stage2_err: str | None = (
-                            "STAGE-2 CLOSED-LOOP FIX SYNTHESIS: Provide a REQUIRED non-empty unified diff "
-                            f"`fix_patch` fixing: {before_detail[:800]}"
-                        )
-                        for _s2_try in range(2):
-                            stage2_art = synth_fn(stage2_issue, snippets, stage2_err)
+                        if after_obj:
+                            a_detail = str(after_obj.get("detail") or "")
+                            a_tail = " | ".join(str(x) for x in (after_obj.get("stdout_tail") or []))
+                            stage2_err: str | None = (
+                                f"Stage-1 after_fix did NOT clear the failure (after_fix={after_st}): "
+                                f"{a_detail[:900]}"
+                                + (f"\nstdout_tail: {a_tail[:300]}" if a_tail else "")
+                                + "\nInspect the exact exception/assertion above and emit a corrected minimal "
+                                "unified diff `fix_patch` (and fix any probe-side mock gap if needed) so "
+                                "`before_fix=CONFIRMED` and `after_fix=NOT_TRIGGERED`."
+                            )
+                        elif exec_res.get("patch_error"):
+                            stage2_err = (
+                                f"Stage-1 fix_patch failed to apply cleanly (`patch -p1`): "
+                                f"{str(exec_res.get('patch_error'))[:900]}\n"
+                                "Emit a valid unified diff matching the exact lines in `source_snippets`."
+                            )
+                        else:
+                            stage2_err = (
+                                "STAGE-2 CLOSED-LOOP FIX SYNTHESIS: Provide a REQUIRED non-empty unified diff "
+                                f"`fix_patch` fixing: {before_detail[:800]}"
+                            )
+                        for _s2_try in range(3):
+                            try:
+                                stage2_art = synth_fn(stage2_issue, snippets, stage2_err)
+                            except Exception as s2_synth_exc:  # noqa: BLE001
+                                stage2_err = f"Stage-2 synthesis failed: {s2_synth_exc}"
+                                continue
                             stage2_patch = str(stage2_art.get("fix_patch") or "").strip()
                             if not stage2_patch:
                                 stage2_err = (
@@ -1073,16 +1135,55 @@ def verify_report(
                                     "unified diff (`--- a/...` / `+++ b/...`) fixing the confirmed failure."
                                 )
                                 continue
-                            if stage2_art.get("case_script"):
-                                script_path.write_text(stage2_art["case_script"], encoding="utf-8")
+                            s2_script = str(stage2_art.get("case_script") or "")
+                            if s2_script.strip():
+                                script_path.write_text(s2_script, encoding="utf-8")
+                            else:
+                                script_path.write_text(stage1_script, encoding="utf-8")
                             patch_path.write_text(stage2_patch + "\n", encoding="utf-8")
                             try:
-                                exec_res = _exec_active_probe(True)
-                                before_obj = exec_res.get("before_fix") or {}
-                                before_st = str(before_obj.get("status") or "").upper()
-                                break
+                                s2_res = _exec_active_probe(True)
                             except Exception as s2_exc:  # noqa: BLE001
-                                stage2_err = f"Stage-2 patch/execution failed: {s2_exc}"
+                                script_path.write_text(stage1_script, encoding="utf-8")
+                                stage2_err = (
+                                    f"Stage-2 patch/execution failed: {str(s2_exc)[-1100:]}\n"
+                                    "Ensure `fix_patch` applies cleanly with `patch -p1` against the exact "
+                                    "`source_snippets` lines and that `after_fix` completes without error."
+                                )
+                                continue
+                            s2_before = s2_res.get("before_fix") or {}
+                            s2_before_st = str(s2_before.get("status") or "").upper()
+                            s2_after = s2_res.get("after_fix") or {}
+                            s2_after_st = str(s2_after.get("status") or "").upper()
+                            exec_res = s2_res
+                            before_obj = s2_before
+                            before_st = s2_before_st
+                            after_obj = s2_after
+                            after_st = s2_after_st
+                            if s2_before_st == "CONFIRMED" and s2_after_st == "NOT_TRIGGERED":
+                                break
+                            if s2_res.get("patch_error"):
+                                stage2_err = (
+                                    f"Stage-2 `patch -p1` failed: {str(s2_res.get('patch_error'))[:900]}\n"
+                                    "Emit a clean unified diff matching the exact context lines in `source_snippets`."
+                                )
+                            elif s2_before_st != "CONFIRMED":
+                                script_path.write_text(stage1_script, encoding="utf-8")
+                                stage2_err = (
+                                    f"Stage-2 regression: `before_fix` changed to {s2_before_st} "
+                                    f"({str(s2_before.get('detail') or '')[:700]}). "
+                                    "Preserve the original Stage-1 reproduction so `before_fix` returns `CONFIRMED`."
+                                )
+                            else:
+                                s2_a_detail = str(s2_after.get("detail") or "")
+                                s2_a_tail = " | ".join(str(x) for x in (s2_after.get("stdout_tail") or []))
+                                stage2_err = (
+                                    f"Stage-2 after_fix still did NOT clear the failure (after_fix={s2_after_st}): "
+                                    f"{s2_a_detail[:900]}"
+                                    + (f"\nstdout_tail: {s2_a_tail[:300]}" if s2_a_tail else "")
+                                    + f"\nPrevious fix_patch did not resolve it:\n{stage2_patch[:400]}\n"
+                                    "Revise `fix_patch` (or fix any probe-side mock attribute gap) so `after_fix` returns `NOT_TRIGGERED`."
+                                )
 
                     if before_st == "ERROR" and attempt < max(1, max_attempts):
                         raise RuntimeError(

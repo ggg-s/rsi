@@ -69,12 +69,30 @@ if _saved_bi is not None:
 import os as _os, types as _types, importlib.abc as _iabc, importlib.machinery as _imach
 _vllm_compat_used = []
 if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
+    def _compat_passthrough_hook(*a, **k):
+        if len(a) == 1 and not k and (isinstance(a[0], type) or callable(a[0])):
+            return a[0]
+        return lambda obj=None, *_a, **_k: obj
+
+    class _CompatMeta(type):
+        def __getattr__(cls, item):
+            if item.startswith("__") and item.endswith("__"):
+                raise AttributeError(item)
+            return _compat_passthrough_hook
+
     def _make_compat_symbol(mod_name, attr_name):
         _vllm_compat_used.append(f"{{mod_name}}.{{attr_name}}")
-        class _CompatSymbol:
+        class _CompatSymbol(metaclass=_CompatMeta):
             def __init__(self, *a, **k): pass
-            def __call__(self, *a, **k): return None
+            def __call__(self, *a, **k):
+                if len(a) == 1 and not k and (isinstance(a[0], type) or callable(a[0])):
+                    return a[0]
+                return None
             def __getitem__(self, item): return self
+            def __getattr__(self, item):
+                if item.startswith("__") and item.endswith("__"):
+                    raise AttributeError(item)
+                return lambda *a, **k: None
             @classmethod
             def __class_getitem__(cls, item): return cls
         _CompatSymbol.__name__ = attr_name
@@ -102,12 +120,46 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
 
     sys.meta_path.append(_VllmMissingSubmoduleFinder())
 
-    import builtins as _builtins
+    import builtins as _builtins, importlib.util as _iutil
+
+    class _DeferredCircularRef:
+        def __init__(self, mod_name, attr_name):
+            self._mod_name = mod_name
+            self._attr_name = attr_name
+        def _resolve(self):
+            _m = sys.modules.get(self._mod_name)
+            _val = _m.__dict__.get(self._attr_name) if _m is not None else None
+            if _val is None or _val is self:
+                raise ImportError(f"cannot import name '{{self._attr_name}}' from '{{self._mod_name}}'")
+            return _val
+        def __call__(self, *a, **k):
+            return self._resolve()(*a, **k)
+        def __getattr__(self, item):
+            return getattr(self._resolve(), item)
+
+    def _compat_cls_register(cls, target=None, *a, **k):
+        if target is not None and (isinstance(target, type) or callable(target)):
+            return target
+        return lambda obj: obj
+
     def _attach_vllm_getattr(_mod):
         _mname = getattr(_mod, "__name__", "")
+        if not _mname.startswith("vllm."):
+            return
+        for _obj in list(vars(_mod).values()):
+            if (
+                isinstance(_obj, type)
+                and getattr(_obj, "__module__", "") == _mname
+                and hasattr(_obj, "register")
+                and not hasattr(_obj, "register_oot")
+            ):
+                try:
+                    setattr(_obj, "register_oot", classmethod(_compat_cls_register))
+                except Exception:
+                    pass
         # Only attach fallback __getattr__ to leaf vllm.* modules (never packages with __path__,
         # otherwise Python resolves `from pkg import submod` via __getattr__ before loading submod.py).
-        if not _mname.startswith("vllm.") or hasattr(_mod, "__getattr__") or hasattr(_mod, "__path__"):
+        if hasattr(_mod, "__getattr__") or hasattr(_mod, "__path__"):
             return
         def _mod_getattr(attr, _m=_mname):
             if attr.startswith("__") and attr.endswith("__"):
@@ -132,7 +184,26 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
                     _attach_vllm_getattr(sys.modules[name])
             except Exception:
                 pass
-        mod = _orig_builtin_import(name, globals, locals, fromlist, level)
+        try:
+            mod = _orig_builtin_import(name, globals, locals, fromlist, level)
+        except ImportError as _imp_err:
+            if fromlist and "partially initialized module" in str(_imp_err):
+                _target_name = name
+                if level > 0 and globals and globals.get("__package__"):
+                    try:
+                        _target_name = _iutil.resolve_name("." * level + (name or ""), globals["__package__"])
+                    except Exception:
+                        _target_name = None
+                _target_mod = sys.modules.get(_target_name) if _target_name else None
+                if _target_mod is not None:
+                    for _sym in fromlist:
+                        if isinstance(_sym, str) and _sym != "*" and _sym not in vars(_target_mod):
+                            setattr(_target_mod, _sym, _DeferredCircularRef(_target_name, _sym))
+                    mod = _target_mod
+                else:
+                    raise
+            else:
+                raise
         if _is_vllm:
             _attach_vllm_getattr(mod)
             _loaded_target = sys.modules.get(name)
