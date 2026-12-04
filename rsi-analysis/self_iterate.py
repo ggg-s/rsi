@@ -756,10 +756,91 @@ def diagnose_runs(
             "symptom": f"{len(active_probe_gaps)} positive PR(s) silently converged to APPROVE (static blindspot / passive mock not triggered)",
             "affected_cases": active_probe_gaps,
             "suggested_action": (
-                "Pivot beyond static prompts: evolve rsi-analysis/active_mock_probe.py (classification/probe templates) "
-                "or rsi-mock contract guards (triton_contract_guard.py / kernel_hostcheck_contracts.py) so runtime "
-                "execution surfaces operator/compiler/boundary failures actively."
+                "Inspect diagnosis.repro_failure_taxonomy first: if before_fix already CONFIRMED but Stage-2 "
+                "after_fix failed to clear error, evolve rsi-analysis/auto_repro.py (e.g. error-feedback repair "
+                "retries for Stage-2 patch synthesis); if import/harness/Triton-env errors block execution, "
+                "evolve rsi-analysis/pr_mock_e2e.py, rsi-analysis/auto_repro.py, or triton_contract_guard.py; "
+                "otherwise evolve rsi-analysis/active_mock_probe.py or kernel_hostcheck_contracts.py."
             ),
+        })
+
+    # Aggregate dynamic mock verification failure modes from sibling repro/<case_id>/repro_summary.json
+    repro_taxonomy: dict[str, dict] = {}
+    missed_set = {m["case_id"] for m in method_issues if m.get("outcome") in ("MISS", "PARTIAL_OTHER_DEFECT")}
+    for rp in report_paths:
+        cid = rp.name[:-len("_report.json")] if rp.name.endswith("_report.json") else rp.stem
+        if missed_set and cid not in missed_set:
+            continue
+        rs_path = rp.parent / "repro" / cid / "repro_summary.json"
+        if not rs_path.is_file():
+            continue
+        try:
+            rs = json.loads(rs_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        seen_cats_for_case: set[str] = set()
+        for r in rs.get("results") or []:
+            verdict = str(r.get("verdict") or "").upper()
+            if verdict == "CONFIRMED":
+                continue
+            note = str(r.get("note") or "")
+            low = note.lower()
+            if "after_fix did not clear" in low or "missing after_fix" in low:
+                cat = "after_fix_not_cleared"
+            elif "harness/env artifact ignored" in low or "mlircompilationerror" in low:
+                cat = "triton_or_env_artifact_ignored"
+            elif any(tok in low for tok in ("import failure", "failed to import", "modulenotfounderror", "attributeerror")):
+                cat = "import_or_harness_error"
+            elif "active_probe_failed" in low or "timed out" in low:
+                cat = "probe_timeout_or_cli_error"
+            elif verdict == "REFUTED" or "not_triggered" in low:
+                cat = "refuted_not_triggered"
+            else:
+                cat = "other_inconclusive"
+            bucket = repro_taxonomy.setdefault(cat, {"case_count": 0, "probe_count": 0, "cases": [], "sample_notes": []})
+            bucket["probe_count"] += 1
+            if cat not in seen_cats_for_case:
+                seen_cats_for_case.add(cat)
+                bucket["case_count"] += 1
+                if len(bucket["cases"]) < 15:
+                    bucket["cases"].append(cid)
+            if len(bucket["sample_notes"]) < 4:
+                bucket["sample_notes"].append(f"{cid}({r.get('issue_id')}/{r.get('route')}): {note[:160]}")
+
+    if repro_taxonomy.get("after_fix_not_cleared", {}).get("case_count", 0) > 0:
+        b = repro_taxonomy["after_fix_not_cleared"]
+        action_items.append({
+            "layer": "verification_loop",
+            "priority": "critical",
+            "symptom": f"{b['case_count']} missed PR(s) ALREADY confirmed a real bug in before_fix but were downgraded to INCONCLUSIVE because Stage-2 after_fix patch failed to clear the error.",
+            "affected_cases": b["cases"],
+            "suggested_action": (
+                "Evolve rsi-analysis/auto_repro.py to improve Stage-2 after_fix closed-loop patch synthesis "
+                "(e.g., pass the exact after_fix failure traceback into a bounded multi-attempt patch repair loop, "
+                "and improve diff/context handling) while preserving strict zero-FP closed-loop verification."
+            ),
+        })
+    if repro_taxonomy.get("triton_or_env_artifact_ignored", {}).get("case_count", 0) > 0:
+        b = repro_taxonomy["triton_or_env_artifact_ignored"]
+        action_items.append({
+            "layer": "mock_runtime",
+            "priority": "high",
+            "symptom": f"{b['case_count']} missed PR(s) had probes ignored as Triton/env compilation artifacts.",
+            "affected_cases": b["cases"],
+            "suggested_action": (
+                "Evolve rsi-analysis/auto_repro.py, rsi-analysis/active_mock_probe.py, or "
+                "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py to handle "
+                "Triton/CPU kernel boundary & signature checks cleanly without false env artifacts."
+            ),
+        })
+    if repro_taxonomy.get("import_or_harness_error", {}).get("case_count", 0) > 0:
+        b = repro_taxonomy["import_or_harness_error"]
+        action_items.append({
+            "layer": "mock_harness",
+            "priority": "medium",
+            "symptom": f"{b['case_count']} missed PR(s) failed with import/attribute errors in the mock harness before reaching target logic.",
+            "affected_cases": b["cases"],
+            "suggested_action": "Evolve rsi-analysis/pr_mock_e2e.py or rsi-analysis/auto_repro.py to harden mock module/class shims.",
         })
 
     return {
@@ -771,6 +852,7 @@ def diagnose_runs(
         "flow_issues": flow_issues,
         "method_issues": method_issues,
         "active_probe_gaps": active_probe_gaps,
+        "repro_failure_taxonomy": repro_taxonomy,
         "action_items": action_items,
     }
 
@@ -783,8 +865,10 @@ CODE_EVOLUTION_ALLOWLIST: frozenset[str] = frozenset({
     "rsi-analysis/pr_input.py",
     "rsi-analysis/paths.py",
     "rsi-analysis/lifecycle.py",
-    # Dynamic Mock-First probing & third-party kernel contract layer
+    # Dynamic Mock-First probing, closed-loop verification & third-party kernel contract layer
     "rsi-analysis/active_mock_probe.py",
+    "rsi-analysis/auto_repro.py",
+    "rsi-analysis/pr_mock_e2e.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
 })
@@ -1309,10 +1393,15 @@ def _build_strategy_decider(provider: str, model_name: str | None):
         "- 'CODE_EVOLVE': failure is caused by attribution policy, prompt directives, convergence/repair flow, "
         "sharding/lifecycle logic, OR missing dynamic mock/probe coverage — select 1..2 files from `allowed_code_files`.\n"
         "  IMPORTANT: `allowed_code_files` includes both static files (prompts.py, convergence.py, etc.) AND dynamic "
-        "Mock/probing files (rsi-analysis/active_mock_probe.py, triton_contract_guard.py, kernel_hostcheck_contracts.py). "
-        "When `diagnosis.active_probe_gaps` shows silent APPROVE misses on operator/Triton/compiler/runtime PRs — or "
-        "when prior prompt-only generations plateaued with no recall gain — DO NOT keep tweaking prompts.py; pivot to "
-        "evolving active_mock_probe.py or the rsi-mock contract guards so dynamic verification catches the defects.\n"
+        "Mock/verification files (rsi-analysis/auto_repro.py, rsi-analysis/pr_mock_e2e.py, "
+        "rsi-analysis/active_mock_probe.py, triton_contract_guard.py, kernel_hostcheck_contracts.py). "
+        "ALWAYS inspect `diagnosis.repro_failure_taxonomy` and `failure_cases[].repro_diagnostics` before choosing target_files: "
+        "if many missed PRs ALREADY triggered `before=CONFIRMED` but were downgraded because Stage-2 `after_fix` failed to clear "
+        "the error (`after_fix_not_cleared`), prioritize evolving `rsi-analysis/auto_repro.py` (Stage-2 repair loop / feedback) "
+        "rather than tweaking probe prompts; if import/harness errors dominate, target `rsi-analysis/pr_mock_e2e.py` or "
+        "`rsi-analysis/auto_repro.py`; if Triton/env artifacts dominate, target `triton_contract_guard.py` / `auto_repro.py` / "
+        "`active_mock_probe.py`; if `diagnosis.active_probe_gaps` shows silent APPROVE misses with REFUTED probes, evolve "
+        "`active_mock_probe.py` or `kernel_hostcheck_contracts.py`.\n"
         "- 'JOINT_EVOLVE': both a new structural rule AND a strategy code/prompt fix are genuinely needed.\n"
         "Return ONLY a raw JSON object:\n"
         '{"strategy": "NO_OP|DYNAMIC_VERIFY_FIRST|RULE_EVOLVE|CODE_EVOLVE|JOINT_EVOLVE", '

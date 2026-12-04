@@ -30,6 +30,8 @@ HERE = Path(__file__).resolve().parent
 
 MOCK_LAYER_ONLY_FILES: frozenset[str] = frozenset({
     "rsi-analysis/active_mock_probe.py",
+    "rsi-analysis/auto_repro.py",
+    "rsi-analysis/pr_mock_e2e.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
 })
@@ -58,20 +60,52 @@ def _build_failure_cases(
     *,
     target_recall: float,
     prior_rejections: list[dict],
+    runs_dir: Path | None = None,
 ) -> list[dict]:
     cases: list[dict] = []
     for c in scorecard.get("cases") or []:
         outcome = c.get("outcome")
         if outcome in ("MISS", "PARTIAL_OTHER_DEFECT", "FALSE_POSITIVE"):
-            cases.append({
-                "case_id": c.get("case_id"),
+            cid = str(c.get("case_id") or "")
+            entry: dict = {
+                "case_id": cid,
                 "kind": c.get("kind"),
                 "outcome": outcome,
                 "expected": c.get("expected_decision"),
                 "actual": c.get("actual_decision"),
                 "rounds": c.get("rounds"),
                 "controller_errors": c.get("controller_errors"),
-            })
+            }
+            if runs_dir is not None and cid:
+                rep_p = runs_dir / f"{cid}_report.json"
+                if rep_p.is_file():
+                    try:
+                        rep = json.loads(rep_p.read_text(encoding="utf-8"))
+                        issues = rep.get("issues") or []
+                        entry["static_supported_count"] = sum(
+                            1 for i in issues if isinstance(i, dict) and i.get("status") == "supported" and not i.get("probe_category")
+                        )
+                        entry["static_blocked_count"] = sum(
+                            1 for i in issues if isinstance(i, dict) and i.get("status") == "blocked"
+                        )
+                    except (OSError, ValueError):
+                        pass
+                rs_p = runs_dir / "repro" / cid / "repro_summary.json"
+                if rs_p.is_file():
+                    try:
+                        rs = json.loads(rs_p.read_text(encoding="utf-8"))
+                        entry["repro_diagnostics"] = [
+                            {
+                                "issue_id": r.get("issue_id"),
+                                "route": r.get("route"),
+                                "verdict": r.get("verdict"),
+                                "note": str(r.get("note") or "")[:180],
+                            }
+                            for r in (rs.get("results") or [])[:6]
+                        ]
+                    except (OSError, ValueError):
+                        pass
+            cases.append(entry)
     cases.append({
         "goal_status": {
             "target_recall": target_recall,
@@ -266,6 +300,12 @@ def run_goal_driven_outer_loop(
                 reuse_static_from=reuse_static_from,
             )
             result = {"scorecard": scorecard, "diagnosis": {}}
+            diag_path = out_d / "diagnosis.json"
+            if diag_path.is_file():
+                try:
+                    result["diagnosis"] = json.loads(diag_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
 
         graded_case_ids = sorted(case["case_id"] for case in result["scorecard"]["cases"])
         if graded_case_ids != expected_case_ids:
@@ -306,6 +346,7 @@ def run_goal_driven_outer_loop(
             base_sc,
             target_recall=target_recall,
             prior_rejections=prior_rejections,
+            runs_dir=current_baseline_runs_dir,
         )
 
         cand_eval_holder: dict[str, dict] = {}
