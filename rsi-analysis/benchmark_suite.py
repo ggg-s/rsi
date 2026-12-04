@@ -518,6 +518,9 @@ def _is_invalid_transport_report(report: dict) -> bool:
         return True
     if report.get("interruption_reason") == "model_service_error":
         return True
+    for probe in report.get("active_mock_probes") or []:
+        if isinstance(probe, dict) and "User location is not supported" in str(probe.get("detail") or ""):
+            return True
     stats = report.get("analysis_stats") or {}
     calls = int(stats.get("current_run_model_calls") or 0)
     transport_errs = int(stats.get("transport_errors") or 0)
@@ -725,8 +728,13 @@ def run_suite_batch(
                     )
                     vpath = Path(repro_res["verified_report"])
                     if vpath.is_file():
-                        rep_path.write_text(vpath.read_text(encoding="utf-8"), encoding="utf-8")
-                        mock_verified_path = vpath
+                        vtext = vpath.read_text(encoding="utf-8")
+                        if "User location is not supported" in vtext:
+                            invalid_transport_msg = "Aborted due to model_service_error during mock verification: User location is not supported"
+                            rep_path.unlink(missing_ok=True)
+                        else:
+                            rep_path.write_text(vtext, encoding="utf-8")
+                            mock_verified_path = vpath
                 except Exception as exc:  # noqa: BLE001 - dynamic mock verification must never crash batch
                     with lock:
                         state["errors"].append({"case_id": cid, "mock_repro_warning": str(exc)[-300:]})
