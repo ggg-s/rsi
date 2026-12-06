@@ -136,6 +136,7 @@ def _run_suite_in_isolated_worktree(
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
     reuse_static_from: Path | None = None,
+    llm_judge: bool = False,
 ) -> dict:
     """Evaluate a candidate methods_store (+ optional worktree code patch) without touching live repo."""
     if patch_path is None:
@@ -190,19 +191,24 @@ def _run_suite_in_isolated_worktree(
                 ])
             if reuse_static_from is not None:
                 cmd.extend(["--reuse-static-from", str(reuse_static_from)])
+            if llm_judge:
+                cmd.append("--llm-judge")
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=21600)
             if proc.returncode != 0:
                 raise RuntimeError(f"Worktree suite run failed: {proc.stderr[-1000:]}")
             # Grade directly from out_dir
             grade_out = out_dir / "scorecard.json"
+            grade_cmd = [
+                sys.executable, str(wt_path / "rsi-analysis" / "benchmark_suite.py"), "grade",
+                "--suite", str(suite_path),
+                "--reports-dir", str(out_dir),
+                "--output", str(grade_out),
+            ]
+            if llm_judge:
+                grade_cmd.extend(["--llm-judge", "--provider", provider, "--model", model])
             subprocess.run(
-                [
-                    sys.executable, str(wt_path / "rsi-analysis" / "benchmark_suite.py"), "grade",
-                    "--suite", str(suite_path),
-                    "--reports-dir", str(out_dir),
-                    "--output", str(grade_out),
-                ],
-                check=True, capture_output=True, text=True, timeout=120,
+                grade_cmd,
+                check=True, capture_output=True, text=True, timeout=600,
             )
             return json.loads(grade_out.read_text(encoding="utf-8"))
         finally:
@@ -234,6 +240,7 @@ def run_goal_driven_outer_loop(
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
     run_tests: bool = True,
+    llm_judge: bool = False,
     # Injectable hooks for deterministic unit testing
     suite_runner: Callable[[Path, Path, Path | None], dict] | None = None,
     decider=None,
@@ -280,6 +287,7 @@ def run_goal_driven_outer_loop(
                 remote_workspace_host=remote_workspace_host,
                 remote_workspace_container=remote_workspace_container,
                 reuse_static_from=reuse_static_from,
+                llm_judge=llm_judge,
             )
         else:
             scorecard = _run_suite_in_isolated_worktree(
@@ -298,6 +306,7 @@ def run_goal_driven_outer_loop(
                 remote_workspace_host=remote_workspace_host,
                 remote_workspace_container=remote_workspace_container,
                 reuse_static_from=reuse_static_from,
+                llm_judge=llm_judge,
             )
             result = {"scorecard": scorecard, "diagnosis": {}}
             diag_path = out_d / "diagnosis.json"
@@ -489,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-workspace-host", default="/root/gq_workspace")
     parser.add_argument("--remote-workspace-container", default="/workspace")
     parser.add_argument("--skip-tests", action="store_true")
+    parser.add_argument("--llm-judge", action="store_true", help="Enable frozen offline LLM mechanism-consistency judge against local git Fix PR diff")
     args = parser.parse_args(argv)
 
     summary = run_goal_driven_outer_loop(
@@ -511,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
         remote_workspace_host=args.remote_workspace_host,
         remote_workspace_container=args.remote_workspace_container,
         run_tests=not args.skip_tests,
+        llm_judge=args.llm_judge,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if summary["goal_achieved"] else 1

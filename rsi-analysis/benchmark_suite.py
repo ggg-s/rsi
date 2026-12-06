@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -229,7 +230,235 @@ def _issue_matches_defect(issue: dict, defect: dict, *, line_pad: int = 15) -> b
     return True
 
 
-def grade_case_report(report: dict, case: dict) -> dict:
+_FIX_PR_INDEX_CACHE: dict[str, dict[int, str]] = {}
+_FIX_PR_INDEX_LOCK = threading.Lock()
+
+
+def _lookup_fix_pr_sha(repo_dir: Path, fix_pr_number: int) -> str | None:
+    """Resolve a subsequent fix PR number to its local git commit SHA (zero network calls)."""
+    key = str(repo_dir.resolve())
+    with _FIX_PR_INDEX_LOCK:
+        index = _FIX_PR_INDEX_CACHE.get(key)
+        if index is None:
+            index = {}
+            for ref in ("refs/rsi/bench-main", "HEAD"):
+                try:
+                    raw = _git_out(repo_dir, "log", "--first-parent", "-n3000", "--format=%H %s", ref)
+                except subprocess.CalledProcessError:
+                    continue
+                for ln in raw.splitlines():
+                    m = _PR_NUM_IN_SUBJECT_RE.search(ln.strip())
+                    if m:
+                        pr_n = int(m.group(1))
+                        sha = ln.split(" ", 1)[0].strip()
+                        index.setdefault(pr_n, sha)
+                if index:
+                    break
+            _FIX_PR_INDEX_CACHE[key] = index
+        return index.get(int(fix_pr_number))
+
+
+def _resolve_fix_pr_context(case: dict) -> dict:
+    """Extract Ground-Truth Fix PR title, body, and local git diff for offline mechanism judging."""
+    gt = case.get("ground_truth") or {}
+    fix_num = gt.get("fix_pr_number")
+    ctx: dict = {
+        "fix_pr_number": fix_num,
+        "fix_pr_title": str(gt.get("fix_pr_title") or ""),
+        "is_revert": bool(gt.get("is_revert")),
+        "overlap_files": list(gt.get("overlap_files") or []),
+        "fix_sha": None,
+        "fix_body": "",
+        "fix_diff": "",
+    }
+    repo_path = case.get("repo_path")
+    if not repo_path or not fix_num:
+        return ctx
+    repo_dir = Path(repo_path)
+    if not repo_dir.is_dir():
+        return ctx
+    fix_sha = _lookup_fix_pr_sha(repo_dir, int(fix_num))
+    if not fix_sha:
+        return ctx
+    ctx["fix_sha"] = fix_sha
+    try:
+        ctx["fix_body"] = _git_out(repo_dir, "show", "-s", "--format=%B", fix_sha)[:1500]
+    except subprocess.CalledProcessError:
+        pass
+    try:
+        diff_args = ["show", "--format=", "--unified=3", fix_sha]
+        if ctx["overlap_files"]:
+            diff_args.extend(["--", *ctx["overlap_files"][:8]])
+        diff_txt = _git_out(repo_dir, *diff_args)
+        if not diff_txt.strip():
+            diff_txt = _git_out(repo_dir, "show", "--format=", "--unified=2", fix_sha)
+        ctx["fix_diff"] = diff_txt[:5500]
+    except subprocess.CalledProcessError:
+        pass
+    return ctx
+
+
+def _extract_json_object(raw: str) -> dict:
+    text = (raw or "").strip()
+    if "```" in text:
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+        if m:
+            text = m.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        text = text[start : end + 1]
+    obj = json.loads(text)
+    if not isinstance(obj, dict):
+        raise ValueError("Judge did not return a JSON object")
+    return obj
+
+
+def build_llm_mechanism_judge(
+    *,
+    provider: str = "antigravity",
+    model: str = "gemini-4-neon-medium",
+    cache_path: Path | None = None,
+):
+    """Build a frozen, content-hashed LLM-as-a-Judge that evaluates defect mechanism alignment.
+
+    Strictly offline (reads local git fix diff only; zero GitHub calls) and frozen outside
+    CODE_EVOLUTION_ALLOWLIST to prevent reward hacking.
+    """
+    cache_lock = threading.Lock()
+    cache: dict[str, dict] = {}
+    if cache_path is not None and cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache.update(loaded)
+        except (OSError, ValueError):
+            pass
+
+    def _save_cache() -> None:
+        if cache_path is None:
+            return
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(cache_path)
+
+    sys_prompt = (
+        "You are a strict, impartial software reliability benchmark judge.\n"
+        "Given a Ground-Truth subsequent Fix PR (title, commit body, and actual git diff) that fixed a bug "
+        "introduced by an earlier PR, and a list of candidate defect issues reported by an automated reviewer "
+        "on that earlier PR, determine whether ANY reported issue identifies the SAME underlying defect "
+        "mechanism / root cause as the Fix PR.\n\n"
+        "STRICT JUDGING RULES:\n"
+        "1. SAME_MECHANISM: At least one reported issue identifies the same root cause, broken invariant, "
+        "or failure trigger that the Fix PR addresses. The proposed fix implementation MAY DIFFER "
+        "(e.g., caller validation vs callee clamp vs config fallback vs revert) as long as the underlying "
+        "defect mechanism is genuinely consistent. If the Fix PR is a pure Revert, return SAME_MECHANISM "
+        "only if a reported issue identifies a concrete correctness/stability defect in the reverted PR's "
+        "core changed logic that plausibly causes the regression.\n"
+        "2. OTHER_DEFECT: The reported issue(s) describe a different, unrelated defect (even if in the same "
+        "file!) that does NOT match the bug mechanism fixed by the Fix PR.\n"
+        "3. NO_MATCH: None of the reported issues match the Fix PR mechanism.\n\n"
+        "Return ONLY one raw JSON object:\n"
+        '{"verdict": "SAME_MECHANISM"|"OTHER_DEFECT"|"NO_MATCH", "matched_issue_ids": ["I1"], '
+        '"reason": "concise Chinese explanation (<=120 chars)"}'
+    )
+
+    def _judge(case: dict, pr_issues: list[dict]) -> dict:
+        fix_ctx = _resolve_fix_pr_context(case)
+        compact_issues = []
+        for i in pr_issues[:10]:
+            ev = i.get("evidence") or []
+            ev_paths = [
+                str(e.get("path") or e.get("read_id") or "")
+                for e in ev
+                if isinstance(e, dict)
+            ][:4]
+            compact_issues.append({
+                "id": str(i.get("id") or ""),
+                "source": str(i.get("probe_category") or "static"),
+                "question": str(i.get("question") or "")[:300],
+                "observation": str(i.get("observation") or "")[:500],
+                "decision": str(i.get("decision") or "")[:500],
+                "evidence_paths": ev_paths,
+                "repair": i.get("repair") if isinstance(i.get("repair"), dict) else None,
+            })
+
+        cache_payload = {
+            "case_id": case.get("id"),
+            "fix_sha": fix_ctx.get("fix_sha"),
+            "fix_pr_number": fix_ctx.get("fix_pr_number"),
+            "issues": compact_issues,
+        }
+        cache_key = hashlib.sha256(
+            json.dumps(cache_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+        with cache_lock:
+            if cache_key in cache:
+                return dict(cache[cache_key])
+
+        user_payload = {
+            "original_pr_title": case.get("title") or "",
+            "ground_truth_fix_pr": {
+                "number": fix_ctx["fix_pr_number"],
+                "title": fix_ctx["fix_pr_title"],
+                "is_revert": fix_ctx["is_revert"],
+                "overlap_files": fix_ctx["overlap_files"],
+                "commit_body": fix_ctx["fix_body"],
+                "git_diff": fix_ctx["fix_diff"],
+            },
+            "reported_issues": compact_issues,
+        }
+
+        if provider == "antigravity":
+            from antigravity_model import AntigravityModel
+            llm = AntigravityModel(model or "gemini-4-neon-medium", timeout=180)
+        elif provider == "codex":
+            from codex_model import CodexModel
+            llm = CodexModel(model, timeout=180)
+        else:
+            from main import ChatModel
+            llm = ChatModel(
+                os.getenv("RSI_MODEL_URL", ""),
+                model or os.getenv("RSI_MODEL", ""),
+                os.getenv("RSI_API_KEY"),
+                timeout=120,
+            )
+
+        try:
+            raw = llm.respond([
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ])
+            parsed = _extract_json_object(raw)
+        finally:
+            if hasattr(llm, "close"):
+                llm.close()
+
+        verdict = str(parsed.get("verdict") or "NO_MATCH").strip().upper()
+        if verdict not in ("SAME_MECHANISM", "OTHER_DEFECT", "NO_MATCH"):
+            verdict = "NO_MATCH"
+        valid_ids = {ci["id"] for ci in compact_issues if ci["id"]}
+        matched_ids = [
+            str(x) for x in (parsed.get("matched_issue_ids") or [])
+            if str(x) in valid_ids
+        ]
+        result = {
+            "verdict": verdict,
+            "matched_issue_ids": matched_ids if verdict == "SAME_MECHANISM" else [],
+            "reason": str(parsed.get("reason") or "")[:240],
+            "fix_sha": fix_ctx.get("fix_sha"),
+        }
+        with cache_lock:
+            cache[cache_key] = result
+            _save_cache()
+        return dict(result)
+
+    return _judge
+
+
+def grade_case_report(report: dict, case: dict, *, mechanism_judge=None) -> dict:
     """Strictly grade one blind rsi-analysis report at both PR-level and Defect-level."""
     verdict = (report.get("pr_verdict") or {}).get("decision")
     expected = case.get("expected_decision", "REQUEST_CHANGES")
@@ -249,11 +478,37 @@ def grade_case_report(report: dict, case: dict) -> dict:
     matched_defect_ids: list[str] = []
     missed_defect_ids: list[str] = []
     extra_real_bug = False
+    judge_result: dict | None = None
 
     if expected == "REQUEST_CHANGES":
         is_revert = bool(gt.get("is_revert"))
         matched_ids: list[str] = []
-        if defects is not None:
+        if mechanism_judge is not None and defects is None:
+            defect_total = 1
+            if verdict == "REQUEST_CHANGES" and pr_issues:
+                judge_result = mechanism_judge(case, pr_issues)
+                j_verdict = str(judge_result.get("verdict") or "NO_MATCH").upper()
+                if j_verdict == "SAME_MECHANISM":
+                    matched_ids = list(judge_result.get("matched_issue_ids") or [])
+                    if not matched_ids and pr_issues and pr_issues[0].get("id"):
+                        matched_ids = [str(pr_issues[0]["id"])]
+                    hit = True
+                    outcome = "HIT"
+                elif j_verdict == "OTHER_DEFECT":
+                    hit = False
+                    outcome = "PARTIAL_OTHER_DEFECT"
+                else:
+                    hit = False
+                    outcome = "MISS"
+            else:
+                hit = False
+                outcome = "PARTIAL_OTHER_DEFECT" if verdict == "REQUEST_CHANGES" else "MISS"
+            defect_hits = 1 if hit else 0
+            defect_recall = 1.0 if hit else 0.0
+            matched_defect_ids = ["D1"] if hit else []
+            missed_defect_ids = [] if hit else ["D1"]
+            false_positive = False
+        elif defects is not None:
             defect_total = len(defects)
             for idx, d in enumerate(defects, start=1):
                 did = str(d.get("id") or f"D{idx}")
@@ -305,7 +560,7 @@ def grade_case_report(report: dict, case: dict) -> dict:
             matched_ids = []
             outcome = "FALSE_POSITIVE" if false_positive else "TRUE_NEGATIVE"
 
-    return {
+    grade_out = {
         "case_id": case["id"],
         "kind": case.get("kind"),
         "expected_decision": expected,
@@ -325,6 +580,9 @@ def grade_case_report(report: dict, case: dict) -> dict:
         "controller_errors": int(stats.get("controller_errors") or 0),
         "repair_calls": int(stats.get("current_run_repair_calls") or 0),
     }
+    if judge_result is not None:
+        grade_out["mechanism_judge"] = judge_result
+    return grade_out
 
 
 def summarize_suite_grades(grades: list[dict]) -> dict:
@@ -573,6 +831,7 @@ def run_suite_batch(
     remote_workspace_container: str = "/workspace",
     reuse_static_from: Path | None = None,
     max_case_retries: int = 2,
+    llm_judge: bool = False,
 ) -> dict:
     """Run all cases in a benchmark suite in parallel (resumable), grading and diagnosing incrementally."""
     from self_iterate import diagnose_runs
@@ -593,6 +852,16 @@ def run_suite_batch(
         "errors": [],
     }
 
+    judge_fn = (
+        build_llm_mechanism_judge(
+            provider=provider,
+            model=model,
+            cache_path=out_dir / "mechanism_judge_cache.json",
+        )
+        if llm_judge
+        else None
+    )
+
     def _flush_progress():
         grades = []
         rep_paths = []
@@ -601,7 +870,7 @@ def run_suite_batch(
             if rp.is_file():
                 try:
                     rep = json.loads(rp.read_text(encoding="utf-8"))
-                    grades.append(grade_case_report(rep, c))
+                    grades.append(grade_case_report(rep, c, mechanism_judge=judge_fn))
                     rep_paths.append(rp)
                 except (OSError, ValueError):
                     continue
@@ -800,11 +1069,17 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--remote-workspace-container", default="/workspace")
     p_run.add_argument("--reuse-static-from", type=Path, help="Optional baseline runs dir to reuse pure-static reports when only mock/probe code changed")
     p_run.add_argument("--max-case-retries", type=int, default=2, help="Max retries per PR on transient transport/service errors")
+    p_run.add_argument("--llm-judge", action="store_true", help="Enable frozen offline LLM mechanism-consistency judge against local git Fix PR diff")
 
     p_grade = sub.add_parser("grade", help="Grade existing blind report JSONs against a benchmark suite JSON")
     p_grade.add_argument("--suite", type=Path, required=True)
     p_grade.add_argument("--reports-dir", type=Path, required=True, help="Directory containing <case_id>_report.json")
     p_grade.add_argument("--output", type=Path)
+    p_grade.add_argument("--llm-judge", action="store_true", help="Enable frozen offline LLM mechanism-consistency judge")
+    p_grade.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
+    p_grade.add_argument("--model", default="gemini-4-neon-medium")
+    p_grade.add_argument("--judge-cache", type=Path, help="Optional path for mechanism judge cache JSON")
+    p_grade.add_argument("--workers", type=int, default=4, help="Parallel workers when --llm-judge is enabled")
 
     args = parser.parse_args(argv)
     if args.command == "mine":
@@ -850,6 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
             remote_workspace_container=args.remote_workspace_container,
             reuse_static_from=args.reuse_static_from,
             max_case_retries=args.max_case_retries,
+            llm_judge=args.llm_judge,
         )
         print(json.dumps({"progress": res["progress"], "recall": res["scorecard"]["recall"],
                           "false_positives": res["scorecard"]["false_positives"],
@@ -862,13 +1138,34 @@ def main(argv: list[str] | None = None) -> int:
         *suite.get("regression_pool", []),
         *suite.get("rolling_blind_pool", []),
     ]
-    grades = []
+    judge_fn = (
+        build_llm_mechanism_judge(
+            provider=args.provider,
+            model=args.model,
+            cache_path=args.judge_cache or (args.reports_dir / "mechanism_judge_cache.json"),
+        )
+        if args.llm_judge
+        else None
+    )
+    present_pairs = []
     for case in all_cases:
         rep_path = args.reports_dir / f"{case['id']}_report.json"
-        if not rep_path.is_file():
-            continue
-        rep = json.loads(rep_path.read_text(encoding="utf-8"))
-        grades.append(grade_case_report(rep, case))
+        if rep_path.is_file():
+            present_pairs.append((case, json.loads(rep_path.read_text(encoding="utf-8"))))
+
+    if judge_fn is not None and args.workers > 1 and len(present_pairs) > 1:
+        grades_by_id: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futs = {
+                pool.submit(grade_case_report, rep, case, mechanism_judge=judge_fn): case["id"]
+                for case, rep in present_pairs
+            }
+            for fut in as_completed(futs):
+                cid = futs[fut]
+                grades_by_id[cid] = fut.result()
+        grades = [grades_by_id[case["id"]] for case, _ in present_pairs]
+    else:
+        grades = [grade_case_report(rep, case, mechanism_judge=judge_fn) for case, rep in present_pairs]
     summary = summarize_suite_grades(grades)
     out_text = json.dumps(summary, ensure_ascii=False, indent=2)
     if args.output:

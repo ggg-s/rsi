@@ -427,11 +427,27 @@ def inject_confirmed_probes_into_report(
         category = res.get("category") or "active_mock_probe"
         detail = str(res.get("detail") or "Runtime contract/stability violation confirmed by rsi-mock")
         entry = str(res.get("entry") or (res.get("files") or ["unknown"])[0])
-        entry_path = entry.split(":", 1)[0] if ":" in entry else entry
-        evidence_paths = [entry_path] if entry_path and entry_path != "unknown" else []
-        for fpath in res.get("files") or []:
-            if fpath and fpath not in evidence_paths:
-                evidence_paths.append(fpath)
+        entry_path = entry.split(":", 1)[0].strip() if ":" in entry else entry.strip()
+        evidence_paths: list[str] = []
+        if entry_path and entry_path != "unknown":
+            # Map dotted Python module/symbol entry (e.g. vllm_ascend.utils.fn) to its exact matching file path
+            matched_file = None
+            if "/" not in entry_path and not entry_path.endswith(".py"):
+                parts = entry_path.split(".")
+                for cut in range(len(parts), 0, -1):
+                    cand_py = "/".join(parts[:cut]) + ".py"
+                    cand_init = "/".join(parts[:cut]) + "/__init__.py"
+                    for fpath in res.get("files") or []:
+                        if fpath == cand_py or fpath == cand_init or fpath.endswith("/" + cand_py):
+                            matched_file = fpath
+                            break
+                    if matched_file:
+                        break
+            evidence_paths.append(matched_file or entry_path)
+        else:
+            for fpath in res.get("files") or []:
+                if fpath and fpath not in evidence_paths:
+                    evidence_paths.append(fpath)
         issues.append({
             "id": iid,
             "phase": res.get("phase") or "prefill",

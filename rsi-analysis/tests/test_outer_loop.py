@@ -234,6 +234,45 @@ class OuterLoopAutonomousTests(unittest.TestCase):
             s2.write_text('[{"id":"R1"}]\n', encoding="utf-8")
             self.assertFalse(_is_mock_only_candidate(mock_patch, s1, s2))
 
+    def test_mechanism_judge_and_precise_probe_evidence(self) -> None:
+        from active_mock_probe import inject_confirmed_probes_into_report
+        from benchmark_suite import grade_case_report
+
+        rep = inject_confirmed_probes_into_report(
+            {"issues": [], "pr_verdict": {"decision": "APPROVE"}},
+            [{
+                "issue_id": "M1",
+                "category": "tensor_shape_boundary",
+                "status": "CONFIRMED",
+                "entry": "vllm_ascend.quantization.w4a8.AscendW4A8",
+                "files": ["vllm_ascend/quantization/w4a8.py", "vllm_ascend/worker/v2/model_runner.py"],
+                "detail": "shape mismatch in w4a8",
+            }],
+        )
+        ev_paths = [e["path"] for e in rep["issues"][0]["evidence"]]
+        self.assertEqual(ev_paths, ["vllm_ascend/quantization/w4a8.py"])
+
+        case = {
+            "id": "demo-pr-1",
+            "kind": "pr_positive",
+            "expected_decision": "REQUEST_CHANGES",
+            "ground_truth": {"fix_pr_number": 2, "overlap_files": ["vllm_ascend/worker/v2/model_runner.py"]},
+        }
+        g_same = grade_case_report(
+            rep, case,
+            mechanism_judge=lambda c, iss: {"verdict": "SAME_MECHANISM", "matched_issue_ids": ["M1"], "reason": "same root cause"},
+        )
+        self.assertTrue(g_same["hit"])
+        self.assertEqual(g_same["outcome"], "HIT")
+        self.assertEqual(g_same["mechanism_judge"]["verdict"], "SAME_MECHANISM")
+
+        g_other = grade_case_report(
+            rep, case,
+            mechanism_judge=lambda c, iss: {"verdict": "OTHER_DEFECT", "matched_issue_ids": [], "reason": "different bug in w4a8"},
+        )
+        self.assertFalse(g_other["hit"])
+        self.assertEqual(g_other["outcome"], "PARTIAL_OTHER_DEFECT")
+
 
 if __name__ == "__main__":
     unittest.main()
