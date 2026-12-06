@@ -630,6 +630,60 @@ def _git_out(repo_dir: Path, *args: str) -> str:
     )
 
 
+_NON_CODE_BUG_FIX_RE = re.compile(
+    r"(?:throughput\s+regression|perf(?:ormance)?\s+regression|no\s+longer\s+needed|after\s+upgrading|"
+    r"ops-transformer\s+\d|supersedes\s+#\d+)",
+    re.I,
+)
+
+
+def _extract_diff_lines(diff_text: str) -> tuple[set[str], set[str], set[str]]:
+    """Return (added, deleted, context) sets of normalized non-trivial code lines from a unified diff."""
+    added, deleted, context = set(), set(), set()
+    for ln in diff_text.splitlines():
+        if ln.startswith(("+++ ", "--- ", "@@ ", "diff --git", "index ")):
+            continue
+        if ln.startswith("+"):
+            s = ln[1:].strip()
+            if len(s) >= 10 and not s.startswith(("#", "//", "/*", "*")):
+                added.add(s)
+        elif ln.startswith("-"):
+            s = ln[1:].strip()
+            if len(s) >= 10 and not s.startswith(("#", "//", "/*", "*")):
+                deleted.add(s)
+        elif ln.startswith(" "):
+            s = ln[1:].strip()
+            if len(s) >= 10 and not s.startswith(("#", "//", "/*", "*")):
+                context.add(s)
+    return added, deleted, context
+
+
+def _verify_git_line_attribution(
+    repo_dir: Path,
+    orig_sha: str,
+    fix_sha: str,
+    overlap_files: list[str],
+) -> dict:
+    """Verify via local git diff that fix_sha actually modifies code introduced by orig_sha (not a false restore)."""
+    try:
+        orig_diff = _git_out(repo_dir, "show", "--format=", "--unified=2", orig_sha, "--", *overlap_files[:10])
+        fix_diff = _git_out(repo_dir, "show", "--format=", "--unified=3", fix_sha, "--", *overlap_files[:10])
+    except subprocess.CalledProcessError:
+        return {"valid": False, "reason": "git_diff_failed"}
+    orig_add, _, _ = _extract_diff_lines(orig_diff)
+    fix_add, fix_del, fix_ctx = _extract_diff_lines(fix_diff)
+    del_overlap = len(orig_add & fix_del)
+    ctx_overlap = len(orig_add & fix_ctx)
+    re_added = len(orig_add & fix_add)
+    # If fix_pr re-adds the exact line orig_pr already added without deleting orig_pr's lines,
+    # an intermediate PR broke it and fix_pr is merely restoring orig_pr (not fixing a bug in orig_pr!).
+    if del_overlap == 0 and re_added > 0:
+        return {"valid": False, "reason": "false_restore_of_orig_pr", "del_overlap": 0, "re_added": re_added}
+    if del_overlap == 0 and ctx_overlap < 2:
+        return {"valid": False, "reason": "no_line_or_hunk_attribution", "del_overlap": 0, "ctx_overlap": ctx_overlap}
+    return {"valid": True, "reason": "ok", "del_overlap": del_overlap, "ctx_overlap": ctx_overlap}
+
+
 def mine_rolling_pr_pool_from_git(
     repo_dir: Path,
     *,
@@ -639,6 +693,8 @@ def mine_rolling_pr_pool_from_git(
     negative_limit: int = 20,
     scan_commits: int = 800,
     exclude_numbers: set[int] | None = None,
+    strict_quality: bool = False,
+    max_prod_files: int = 0,
 ) -> list[dict]:
     """Mine causally-verified (orig_pr -> fix_pr) positives and clean negatives directly from local git log (zero API calls)."""
     excluded = set(exclude_numbers or ())
@@ -720,9 +776,21 @@ def mine_rolling_pr_pool_from_git(
             # Skip pure tooling/CI harness PRs (e.g., all production paths under tools/)
             if all(p.startswith("tools/") for p in orig_prod):
                 continue
+            if max_prod_files > 0 and len(orig_prod) > max_prod_files:
+                continue
             overlap = sorted(set(orig_prod) & set(fix_prod))
             if not overlap and not is_revert:
                 continue
+            if strict_quality:
+                orig_subj_low = orig["subject"].lower()
+                if "revert" in orig_subj_low or "main2main" in orig_subj_low:
+                    continue
+                if _NON_CODE_BUG_FIX_RE.search(subj + "\n" + body):
+                    continue
+                if not is_revert:
+                    attr = _verify_git_line_attribution(repo_dir, orig["sha"], fix["sha"], overlap)
+                    if not attr["valid"]:
+                        continue
             excluded.add(orig_num)
             positives.append({
                 "id": f"{repo_short}-pr-{orig_num}",
@@ -1052,6 +1120,8 @@ def main(argv: list[str] | None = None) -> int:
     p_mgit.add_argument("--positives", type=int, default=30)
     p_mgit.add_argument("--negatives", type=int, default=20)
     p_mgit.add_argument("--scan-commits", type=int, default=800)
+    p_mgit.add_argument("--strict-quality", action="store_true", help="Enforce git line-attribution check (reject false restores/rebases, perf-only reverts, and non-code regressions)")
+    p_mgit.add_argument("--max-prod-files", type=int, default=0, help="Optional cap on changed production files per PR (0 = unlimited)")
     p_mgit.add_argument("--output", type=Path, required=True)
 
     p_run = sub.add_parser("run", help="Run a benchmark suite in parallel (resumable) with live grading & diagnosis")
@@ -1099,6 +1169,8 @@ def main(argv: list[str] | None = None) -> int:
             positive_limit=args.positives,
             negative_limit=args.negatives,
             scan_commits=args.scan_commits,
+            strict_quality=args.strict_quality,
+            max_prod_files=args.max_prod_files,
         )
         pos_cnt = sum(1 for c in cases if c["kind"] == "pr_positive")
         neg_cnt = sum(1 for c in cases if c["kind"] == "pr_negative")
