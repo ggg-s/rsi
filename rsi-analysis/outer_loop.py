@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +38,29 @@ MOCK_LAYER_ONLY_FILES: frozenset[str] = frozenset({
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
 })
+
+
+def _check_antigravity_quota() -> dict | None:
+    """Query `agy usage` and return remaining percentages for Gemini models, or None if unavailable."""
+    gemini_bin = os.path.expanduser("~/.gemini/bin/agy")
+    exe = shutil.which("agy") or shutil.which("antigravity") or (gemini_bin if os.path.exists(gemini_bin) else None)
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run([exe, "usage"], capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            return None
+        text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        m_week = re.search(r"Gemini Models\s+Weekly Limit Remaining\s+(\d+)%", text)
+        m_5h = re.search(r"Gemini Models\s+Five Hour Limit Remaining\s+(\d+)%", text)
+        if not m_week and not m_5h:
+            return None
+        return {
+            "weekly_remaining_pct": int(m_week.group(1)) if m_week else None,
+            "five_hour_remaining_pct": int(m_5h.group(1)) if m_5h else None,
+        }
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def _is_mock_only_candidate(patch_path: Path | None, base_store: Path, cand_store: Path) -> bool:
@@ -241,6 +267,8 @@ def run_goal_driven_outer_loop(
     remote_workspace_container: str = "/workspace",
     run_tests: bool = True,
     llm_judge: bool = False,
+    min_weekly_quota_pct: int = 0,
+    min_5h_quota_pct: int = 0,
     # Injectable hooks for deterministic unit testing
     suite_runner: Callable[[Path, Path, Path | None], dict] | None = None,
     decider=None,
@@ -325,6 +353,19 @@ def run_goal_driven_outer_loop(
         return {"scorecard": result["scorecard"], "diagnosis": result["diagnosis"]}
 
     for gen_idx in range(1, max(1, max_generations) + 1):
+        if provider == "antigravity" and suite_runner is None and (min_weekly_quota_pct > 0 or min_5h_quota_pct > 0):
+            quota = _check_antigravity_quota()
+            if quota is not None:
+                wk = quota.get("weekly_remaining_pct")
+                fh = quota.get("five_hour_remaining_pct")
+                print(f"[outer_loop] quota check before gen {gen_idx}: weekly={wk}% 5h={fh}% (floors: weekly>={min_weekly_quota_pct}%, 5h>={min_5h_quota_pct}%)", file=sys.stderr, flush=True)
+                if wk is not None and min_weekly_quota_pct > 0 and wk < min_weekly_quota_pct:
+                    stop_reason = f"quota_safety_floor_weekly_{wk}pct"
+                    break
+                if fh is not None and min_5h_quota_pct > 0 and fh < min_5h_quota_pct:
+                    stop_reason = f"quota_safety_floor_5h_{fh}pct"
+                    break
+
         gen_dir = work_dir / f"gen_{gen_idx}"
         gen_dir.mkdir(parents=True, exist_ok=True)
 
@@ -499,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-workspace-container", default="/workspace")
     parser.add_argument("--skip-tests", action="store_true")
     parser.add_argument("--llm-judge", action="store_true", help="Enable frozen offline LLM mechanism-consistency judge against local git Fix PR diff")
+    parser.add_argument("--min-weekly-quota", type=int, default=20, help="Stop cleanly before starting a new generation if Antigravity weekly quota falls below this %% (0 to disable, default: 20)")
+    parser.add_argument("--min-5h-quota", type=int, default=10, help="Stop cleanly before starting a new generation if Antigravity 5h quota falls below this %% (0 to disable, default: 10)")
     args = parser.parse_args(argv)
 
     summary = run_goal_driven_outer_loop(
@@ -522,6 +565,8 @@ def main(argv: list[str] | None = None) -> int:
         remote_workspace_container=args.remote_workspace_container,
         run_tests=not args.skip_tests,
         llm_judge=args.llm_judge,
+        min_weekly_quota_pct=args.min_weekly_quota,
+        min_5h_quota_pct=args.min_5h_quota,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if summary["goal_achieved"] else 1
