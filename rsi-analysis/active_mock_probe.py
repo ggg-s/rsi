@@ -443,7 +443,15 @@ def inject_confirmed_probes_into_report(
                             break
                     if matched_file:
                         break
-            evidence_paths.append(matched_file or entry_path)
+            if matched_file:
+                evidence_paths.append(matched_file)
+            elif "/" in entry_path or entry_path.endswith(".py") or "." in entry_path:
+                evidence_paths.append(entry_path)
+            else:
+                evidence_paths.append(entry_path)
+                for fpath in (res.get("files") or [])[:1]:
+                    if fpath and fpath not in evidence_paths:
+                        evidence_paths.append(fpath)
         else:
             for fpath in res.get("files") or []:
                 if fpath and fpath not in evidence_paths:
