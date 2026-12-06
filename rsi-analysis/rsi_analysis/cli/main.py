@@ -459,6 +459,26 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             else {}
         )
         candidates = [] if investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
+        pr_diff_excerpt = ""
+        if investigation_mode == "pr_diff" and comparison is not None and active_changed:
+            diff_chunks: list[str] = []
+            diff_budget = 14000
+            used_chars = 0
+            for cpath in active_changed[:20]:
+                if used_chars >= diff_budget:
+                    break
+                try:
+                    ch = comparison.read_change(cpath, max_lines=160)
+                    raw_diff = str(ch.get("diff") or "") if isinstance(ch, dict) else ""
+                except Exception:
+                    raw_diff = ""
+                if not raw_diff:
+                    continue
+                remaining = diff_budget - used_chars
+                snippet = raw_diff[:remaining]
+                diff_chunks.append(f"### {cpath}\n{snippet}")
+                used_chars += len(snippet)
+            pr_diff_excerpt = "\n\n".join(diff_chunks)
         context = {
             "scenario": scenario,
             "investigation_mode": investigation_mode,
@@ -466,6 +486,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             "snapshots": snapshots,
             "comparison": comparison.description if comparison else None,
             **({"changed_paths": active_changed[:80]} if comparison else {}),
+            **({"pr_diff_excerpt": pr_diff_excerpt} if pr_diff_excerpt else {}),
             **({"deleted_paths": deleted_paths[:40]} if comparison and deleted_paths else {}),
             **({"changed_path_statuses": dict(list(non_modified_statuses.items())[:60])} if non_modified_statuses else {}),
             **({"non_production_changed_count": len(non_prod_paths)} if comparison and non_prod_paths else {}),

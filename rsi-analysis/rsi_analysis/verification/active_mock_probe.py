@@ -369,7 +369,8 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
 
     checklist = CATEGORY_CHECKLISTS.get(cat, ())
     checklist_block = (
-        "Mandatory Adversarial Checklist (execute ALL items and record each outcome before returning NOT_TRIGGERED):\n"
+        "Secondary General Checks (run ONLY if directly applicable to the modified function's real contract; "
+        "do NOT force irrelevant degenerate inputs):\n"
         + "\n".join(f"- {item}" for item in checklist)
         + "\n\n"
         if checklist
@@ -377,11 +378,17 @@ def build_active_probe_prompt(plan: dict[str, Any], target: dict[str, Any]) -> s
     )
 
     return (
-        f"You are writing a Mock-First active probe (`case_script.py`) for category `{cat}`.\n"
+        f"You are writing a Diff-First active probe (`case_script.py`) for category `{cat}`.\n"
         f"Target files: {target['files']}\n"
         f"Modified functions: {target.get('modified_functions', [])}\n"
         f"Modified classes: {target.get('modified_classes', [])}\n"
-        f"Guidance: {category_guidance}\n\n"
+        "PRIMARY OBJECTIVE (Diff-First):\n"
+        "First study the Diff excerpt below and identify the EXACT logic, branch condition, config propagation, "
+        "import chain, state transition, or signature contract introduced or changed by this PR. Construct minimal, "
+        "realistic production-reachable inputs that directly exercise those exact changed hunks and compare against "
+        "the expected invariant. NEVER report synthetic unrelated degenerate edge inputs (e.g. batch=0 / window=0 "
+        "when the PR does not touch empty-batch handling) or mock-harness import/attribute gaps as CONFIRMED.\n"
+        f"Category Guidance: {category_guidance}\n\n"
         f"{checklist_block}"
         "Standard rsi-mock Fixtures Available (prefer importing these instead of hand-rolling fragile mocks):\n"
         "  `from mock_torch_npu.test_fixtures import MockGroupCoordinator, mock_parallel_env, "

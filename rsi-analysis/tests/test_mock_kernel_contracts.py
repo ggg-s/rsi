@@ -248,7 +248,8 @@ class MockKernelContractTests(unittest.TestCase):
         ):
             self.assertGreaterEqual(len(CATEGORY_CHECKLISTS.get(cat, ())), 3)
             prompt = build_active_probe_prompt({"diff_excerpt": "+x = 1"}, {"category": cat, "files": ["a.py"]})
-            self.assertIn("Mandatory Adversarial Checklist", prompt)
+            self.assertIn("PRIMARY OBJECTIVE (Diff-First)", prompt)
+            self.assertIn("Secondary General Checks", prompt)
             self.assertIn("mock_torch_npu.test_fixtures", prompt)
 
         # 2. run_asymmetric_rank_check distinguishes symmetric vs deadlocking rank paths
