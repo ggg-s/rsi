@@ -11,10 +11,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from community import Community
-from main import analyze
-from pr_input import build_pr_verdict, parse_pr_spec
-from repository import open_repository
+from rsi_analysis.evolution.community import Community
+from rsi_analysis.cli.main import analyze
+from rsi_analysis.inputs.pr_input import build_pr_verdict, parse_pr_spec
+from rsi_analysis.inputs.repository import open_repository
 
 
 class PRReviewTests(unittest.TestCase):
@@ -144,7 +144,7 @@ class PRReviewTests(unittest.TestCase):
             self.assertEqual(report["pr_verdict"]["decision"], "NEEDS_DYNAMIC_VERIFY")
 
     def test_large_pr_auto_extracts_untouched_consumers_and_shards_map_reduce(self):
-        from pr_sharding import cluster_pr_paths, split_production_paths
+        from rsi_analysis.inputs.pr_sharding import cluster_pr_paths, split_production_paths
 
         with tempfile.TemporaryDirectory() as tmp:
             repo_dir = Path(tmp) / "repo"

@@ -9,8 +9,8 @@ import tempfile
 import time
 from collections import Counter, deque
 
-from lifecycle import LIFECYCLE_PHASES, call_chain, items, text_field
-from evidence_protocol import behavior_line, canonical_reference, normalize_record
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, call_chain, items, text_field
+from rsi_analysis.core.evidence_protocol import behavior_line, canonical_reference, normalize_record
 
 
 ISSUE_STATES = ("open", "supported", "refuted", "blocked")

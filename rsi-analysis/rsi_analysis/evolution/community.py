@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from lifecycle import LIFECYCLE_PHASES, items, text_field
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, items, text_field
 
 DEFAULT_REPOSITORIES = ["vllm-project/vllm", "vllm-project/vllm-ascend", "sgl-project/sglang"]
 VLLM_REPOSITORIES = DEFAULT_REPOSITORIES[:2]

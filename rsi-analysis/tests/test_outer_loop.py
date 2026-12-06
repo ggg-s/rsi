@@ -11,16 +11,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import outer_loop
-from self_iterate import run_autonomous_evolution
+import rsi_analysis.evolution.outer_loop as outer_loop
+from rsi_analysis.evolution.self_iterate import run_autonomous_evolution
 
 HERE = Path(__file__).resolve().parent.parent
 
 
 def _init_mini_rsi_repo(root: Path, initial_policy: str = "v1") -> tuple[Path, Path]:
     repo = root / "rsi_repo"
-    (repo / "rsi-analysis").mkdir(parents=True)
-    pr_file = repo / "rsi-analysis" / "prompts.py"
+    (repo / "rsi-analysis" / "rsi_analysis" / "core").mkdir(parents=True)
+    pr_file = repo / "rsi-analysis" / "rsi_analysis" / "core" / "prompts.py"
     pr_file.write_text(f"POLICY = '{initial_policy}'\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@rsi.local"], check=True)
@@ -92,7 +92,7 @@ class OuterLoopAutonomousTests(unittest.TestCase):
                     "strategy": "CODE_EVOLVE",
                     "promotion_mode": "IMMEDIATE",
                     "rationale": "Improve prompt strategy toward 95% target recall",
-                    "target_files": ["rsi-analysis/prompts.py"],
+                    "target_files": ["rsi-analysis/rsi_analysis/core/prompts.py"],
                     "focus_guidance": "Close remaining recall gap with 0 FP.",
                 }
 
@@ -101,16 +101,16 @@ class OuterLoopAutonomousTests(unittest.TestCase):
                 if code_attempts[0] == 1:
                     return {
                         "rationale": "gen 1 improvement",
-                        "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'v1'", "replacement": "POLICY = 'v2'"}],
+                        "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "POLICY = 'v1'", "replacement": "POLICY = 'v2'"}],
                     }
                 if code_attempts[0] == 2:
                     return {
                         "rationale": "gen 2 bad FP attempt",
-                        "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'v2'", "replacement": "POLICY = 'v2_bad'"}],
+                        "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "POLICY = 'v2'", "replacement": "POLICY = 'v2_bad'"}],
                     }
                 return {
                     "rationale": "gen 3 clean breakthrough to 96%",
-                    "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'v2'", "replacement": "POLICY = 'v3'"}],
+                    "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "POLICY = 'v2'", "replacement": "POLICY = 'v3'"}],
                 }
 
             # Commit promoted patches between generations? Notice evaluate_gate applies patch to working tree,
@@ -125,7 +125,7 @@ class OuterLoopAutonomousTests(unittest.TestCase):
                 max_generations=5,
                 max_consecutive_rejects=3,
                 repo_root=repo,
-                methods_base=HERE / "methods.json",
+                methods_base=HERE / "rsi_analysis" / "resources" / "methods.json",
                 methods_store=live_store,
                 log_path=log_path,
                 run_tests=False,
@@ -151,7 +151,7 @@ class OuterLoopAutonomousTests(unittest.TestCase):
 
             res = run_autonomous_evolution(
                 repo_root=repo,
-                methods_base=HERE / "methods.json",
+                methods_base=HERE / "rsi_analysis" / "resources" / "methods.json",
                 current_store=live_store,
                 work_dir=root / "stage_work",
                 baseline_suite={"total_cases": 5, "recall": 0.4, "defect_recall": 0.4, "false_positives": 0, "total_controller_errors": 2},
@@ -159,12 +159,12 @@ class OuterLoopAutonomousTests(unittest.TestCase):
                     "strategy": "CODE_EVOLVE",
                     "promotion_mode": "STAGE_CANDIDATE",
                     "rationale": "Small sample size; stage for batch regression",
-                    "target_files": ["rsi-analysis/prompts.py"],
+                    "target_files": ["rsi-analysis/rsi_analysis/core/prompts.py"],
                     "focus_guidance": "Stage candidate patch.",
                 },
                 code_proposer=lambda ctx, err: {
                     "rationale": "stage v2",
-                    "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'v1'", "replacement": "POLICY = 'v2'"}],
+                    "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "POLICY = 'v1'", "replacement": "POLICY = 'v2'"}],
                 },
                 candidate_evaluator=lambda store, patch: {
                     "total_cases": 5, "recall": 0.8, "defect_recall": 0.8, "false_positives": 0, "total_controller_errors": 2,
@@ -180,8 +180,8 @@ class OuterLoopAutonomousTests(unittest.TestCase):
             self.assertEqual(pr_file.read_text(encoding="utf-8"), "POLICY = 'v1'\n")
 
     def test_strip_mock_verification_fields_and_mock_only_detector(self) -> None:
-        from benchmark_suite import _strip_mock_verification_fields
-        from outer_loop import _is_mock_only_candidate
+        from rsi_analysis.evolution.benchmark_suite import _strip_mock_verification_fields
+        from rsi_analysis.evolution.outer_loop import _is_mock_only_candidate
 
         rep_mock_only = {
             "issues": [
@@ -217,15 +217,15 @@ class OuterLoopAutonomousTests(unittest.TestCase):
             s2.write_text("[]\n", encoding="utf-8")
             mock_patch = root / "mock.patch"
             mock_patch.write_text(
-                "--- a/rsi-analysis/active_mock_probe.py\n"
-                "+++ b/rsi-analysis/active_mock_probe.py\n"
+                "--- a/rsi-analysis/rsi_analysis/verification/active_mock_probe.py\n"
+                "+++ b/rsi-analysis/rsi_analysis/verification/active_mock_probe.py\n"
                 "@@ -1 +1 @@\n-a\n+b\n",
                 encoding="utf-8",
             )
             mixed_patch = root / "mixed.patch"
             mixed_patch.write_text(
-                "--- a/rsi-analysis/prompts.py\n"
-                "+++ b/rsi-analysis/prompts.py\n"
+                "--- a/rsi-analysis/rsi_analysis/core/prompts.py\n"
+                "+++ b/rsi-analysis/rsi_analysis/core/prompts.py\n"
                 "@@ -1 +1 @@\n-a\n+b\n",
                 encoding="utf-8",
             )
@@ -235,8 +235,8 @@ class OuterLoopAutonomousTests(unittest.TestCase):
             self.assertFalse(_is_mock_only_candidate(mock_patch, s1, s2))
 
     def test_mechanism_judge_and_precise_probe_evidence(self) -> None:
-        from active_mock_probe import inject_confirmed_probes_into_report
-        from benchmark_suite import grade_case_report
+        from rsi_analysis.verification.active_mock_probe import inject_confirmed_probes_into_report
+        from rsi_analysis.evolution.benchmark_suite import grade_case_report
 
         rep = inject_confirmed_probes_into_report(
             {"issues": [], "pr_verdict": {"decision": "APPROVE"}},

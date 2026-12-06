@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mock_bridge import (
+from rsi_analysis.verification.mock_bridge import (
     build_feedback,
     export_report,
     format_feedback_scenario,
@@ -141,9 +141,9 @@ class MockBridgeTests(unittest.TestCase):
         self.assertIn("R2", text)
 
     def test_local_method_learning_enforces_domain_agnostic_abstraction(self):
-        from method_library import MethodLibrary
+        from rsi_analysis.evolution.method_library import MethodLibrary
 
-        base = Path(__file__).resolve().parent.parent / "methods.json"
+        base = Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json"
         store = self.root / "learned_methods.json"
         lib = MethodLibrary(base, store)
 

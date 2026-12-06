@@ -5,7 +5,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
-from model_context import compact_messages
+from rsi_analysis.core.model_context import compact_messages
 
 
 class CodexModel:

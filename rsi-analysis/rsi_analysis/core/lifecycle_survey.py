@@ -3,8 +3,8 @@
 import json
 import subprocess
 
-from lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, stage_coverage, text_field
-from source_selection import read_selected_window, source_windows
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, stage_coverage, text_field
+from rsi_analysis.inputs.source_selection import read_selected_window, source_windows
 
 
 NAVIGATION_PROMPT = """Choose initial source reads for the request-lifecycle phases in the supplied snapshots.

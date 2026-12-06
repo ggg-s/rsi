@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from self_iterate import evaluate_gate, evolve_candidate, read_history, score_run
+from rsi_analysis.evolution.self_iterate import evaluate_gate, evolve_candidate, read_history, score_run
 
 
 class SelfIterateTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class SelfIterateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.methods_base = Path(__file__).resolve().parent.parent / "methods.json"
+        self.methods_base = Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json"
 
     def test_score_computes_hits_misses_false_positives_and_cache_rate(self):
         report = self.root / "report.json"

@@ -3,8 +3,8 @@
 import json
 import subprocess
 
-from community import PUBLIC_TOPICS
-from lifecycle import items, text_field
+from rsi_analysis.evolution.community import PUBLIC_TOPICS
+from rsi_analysis.core.lifecycle import items, text_field
 
 
 CHAIN_STEPS = ("state_update", "handoff", "consumer", "guard")

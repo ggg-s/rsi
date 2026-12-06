@@ -10,9 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import auto_repro
-import benchmark_suite
-import self_iterate
+import rsi_analysis.verification.auto_repro as auto_repro
+import rsi_analysis.evolution.benchmark_suite as benchmark_suite
+import rsi_analysis.evolution.self_iterate as self_iterate
 
 
 class AutoReproTests(unittest.TestCase):
@@ -230,7 +230,7 @@ class AutoReproTests(unittest.TestCase):
             )
 
     def test_select_verification_level_routing(self) -> None:
-        from mock_bridge import triage_issue
+        from rsi_analysis.verification.mock_bridge import triage_issue
 
         # 1. Hardware-only -> L4 skip_hardware
         hw_issue = {"phase": "kv_transfer", "question": "hccl multistream deadlock on 910B"}
@@ -256,7 +256,7 @@ class AutoReproTests(unittest.TestCase):
         self.assertEqual((p_kv_local["level"], p_kv_local["execution_mode"]), ("L1", "local_unit"))
 
     def test_remote_mock_parsing_and_executor_resolution(self) -> None:
-        from mock_bridge import triage_issue
+        from rsi_analysis.verification.mock_bridge import triage_issue
 
         self.assertEqual(auto_repro.parse_remote_mock("server182:gq-vllm-backup"), ("server182", "gq-vllm-backup"))
         self.assertEqual(auto_repro.parse_remote_mock("server182"), ("server182", None))
@@ -383,8 +383,8 @@ class AutoReproTests(unittest.TestCase):
         # 1. _run_ssh_with_retry retries transient rc=255 / Connection closed and succeeds
         fail_proc = subprocess.CompletedProcess(["ssh"], 255, "", "Connection closed by 1.2.3.4 port 22")
         ok_proc = subprocess.CompletedProcess(["ssh"], 0, "ok", "")
-        with patch("auto_repro.subprocess.run", side_effect=[fail_proc, ok_proc]) as run_mock, \
-             patch("auto_repro.time.sleep") as sleep_mock:
+        with patch("rsi_analysis.verification.auto_repro.subprocess.run", side_effect=[fail_proc, ok_proc]) as run_mock, \
+             patch("rsi_analysis.verification.auto_repro.time.sleep") as sleep_mock:
             res = auto_repro._run_ssh_with_retry(["ssh", "host", "true"], max_retries=3, backoff_base=0.1)
             self.assertEqual(res.returncode, 0)
             self.assertEqual(run_mock.call_count, 2)

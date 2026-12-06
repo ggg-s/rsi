@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi-analysis"
+version = "0.2.0"
+description = "Reliability RSI static analysis, dynamic mock verification, and autonomous self-iteration"
+requires-python = ">=3.9"
+
+[project.scripts]
+rsi-analyze = "rsi_analysis.cli.main:main"
+rsi-outer-loop = "rsi_analysis.evolution.outer_loop:main"
+rsi-benchmark = "rsi_analysis.evolution.benchmark_suite:main"
+rsi-repro = "rsi_analysis.verification.auto_repro:main"
+
+[tool.setuptools.packages.find]
+include = ["rsi_analysis*"]

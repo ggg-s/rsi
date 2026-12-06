@@ -9,9 +9,9 @@ import json
 import unittest
 
 import test_convergence as fixtures
-from convergence import focus_evidence
-from main import analyze
-from repository import Sources, open_repository
+from rsi_analysis.core.convergence import focus_evidence
+from rsi_analysis.cli.main import analyze
+from rsi_analysis.inputs.repository import Sources, open_repository
 
 
 class UnlimitedContextTests(unittest.TestCase):

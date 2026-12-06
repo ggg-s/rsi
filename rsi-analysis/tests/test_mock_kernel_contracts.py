@@ -11,7 +11,7 @@ for _p in (str(_ANALYSIS_DIR), str(_MOCK_PKGS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from active_mock_probe import (
+from rsi_analysis.verification.active_mock_probe import (
     build_active_probe_prompt,
     classify_probe_targets,
     inject_confirmed_probes_into_report,
@@ -171,12 +171,12 @@ class MockKernelContractTests(unittest.TestCase):
         self.assertTrue(any(e.get("path") == "vllm_ascend/ops/triton/kda_state_copy_kernel.py" for e in r_bug["issues"][0]["evidence"]))
 
     def test_rsi_allowlist_and_diagnosis_support_autonomous_mock_contract_evolution(self):
-        from benchmark_suite import grade_case_report
-        from self_iterate import CODE_EVOLUTION_ALLOWLIST, check_patch_allowlist, diagnose_runs
+        from rsi_analysis.evolution.benchmark_suite import grade_case_report
+        from rsi_analysis.evolution.self_iterate import CODE_EVOLUTION_ALLOWLIST, check_patch_allowlist, diagnose_runs
 
         # 1. Mock contract & active probe modules are allowlisted; graders/gates remain locked
         for allowed_path in (
-            "rsi-analysis/active_mock_probe.py",
+            "rsi-analysis/rsi_analysis/verification/active_mock_probe.py",
             "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
             "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
         ):
@@ -227,7 +227,7 @@ class MockKernelContractTests(unittest.TestCase):
         self.assertTrue(graded["hit"])
 
     def test_standard_mock_fixtures_and_mandatory_checklists(self):
-        from active_mock_probe import CATEGORY_CHECKLISTS
+        from rsi_analysis.verification.active_mock_probe import CATEGORY_CHECKLISTS
         from mock_torch_npu.test_fixtures import (
             MockGroupCoordinator,
             make_mock_vllm_config,

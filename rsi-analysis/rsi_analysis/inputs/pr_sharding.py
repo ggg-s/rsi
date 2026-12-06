@@ -6,9 +6,9 @@ import re
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
-from lifecycle import LIFECYCLE_PHASES
-from paths import SOURCE_EXTENSIONS, SOURCE_GLOBS, is_source_file, site_score
-from pr_input import build_pr_verdict
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
+from rsi_analysis.inputs.paths import SOURCE_EXTENSIONS, SOURCE_GLOBS, is_source_file, site_score
+from rsi_analysis.inputs.pr_input import build_pr_verdict
 
 _NON_PROD_DIRS = frozenset({
     "test", "tests", "docs", "doc", "benchmarks", "benchmark",

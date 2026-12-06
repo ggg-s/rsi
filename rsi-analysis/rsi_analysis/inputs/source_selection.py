@@ -4,7 +4,7 @@ import hashlib
 import json
 import subprocess
 
-from lifecycle import text_field
+from rsi_analysis.core.lifecycle import text_field
 
 
 class SourceSelectionNeeded(ValueError):

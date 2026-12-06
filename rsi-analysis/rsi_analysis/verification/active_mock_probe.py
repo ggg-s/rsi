@@ -34,9 +34,10 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from rsi_analysis.paths_util import PROJECT_DIR, REPO_ROOT, RESOURCES_DIR
 from typing import Any, Callable
 
-HERE = Path(__file__).resolve().parent
+HERE = PROJECT_DIR
 
 
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (

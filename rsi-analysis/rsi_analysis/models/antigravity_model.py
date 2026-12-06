@@ -7,8 +7,8 @@ import subprocess
 import time
 from tempfile import TemporaryDirectory
 
-from convergence import ModelServiceError
-from model_context import compact_messages
+from rsi_analysis.core.convergence import ModelServiceError
+from rsi_analysis.core.model_context import compact_messages
 
 
 class AntigravityModel:

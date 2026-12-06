@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import inner_loop
+import rsi_analysis.evolution.inner_loop as inner_loop
 
 HERE = Path(__file__).resolve().parent.parent
 
@@ -143,7 +143,7 @@ class InnerLoopTests(unittest.TestCase):
             summary = inner_loop.run_inner_loop(
                 target_repo=repo,
                 work_dir=root / "work",
-                methods_base=HERE / "methods.json",
+                methods_base=HERE / "rsi_analysis" / "resources" / "methods.json",
                 methods_store=live_store,
                 log_path=log_path,
                 max_iterations=3,
@@ -211,7 +211,7 @@ class InnerLoopTests(unittest.TestCase):
             summary = inner_loop.run_inner_loop(
                 target_repo=repo,
                 work_dir=root / "work",
-                methods_base=HERE / "methods.json",
+                methods_base=HERE / "rsi_analysis" / "resources" / "methods.json",
                 methods_store=live_store,
                 log_path=log_path,
                 max_iterations=3,
@@ -236,8 +236,8 @@ class InnerLoopTests(unittest.TestCase):
             root = Path(tmp)
             target_repo = _make_sample_repo(root)
             rsi_repo = root / "rsi_repo"
-            (rsi_repo / "rsi-analysis").mkdir(parents=True)
-            pr_file = rsi_repo / "rsi-analysis" / "prompts.py"
+            (rsi_repo / "rsi-analysis" / "rsi_analysis" / "core").mkdir(parents=True)
+            pr_file = rsi_repo / "rsi-analysis" / "rsi_analysis" / "core" / "prompts.py"
             pr_file.write_text("POLICY = 'gen3'\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(rsi_repo), "init", "-q"], check=True)
             subprocess.run(["git", "-C", str(rsi_repo), "config", "user.email", "test@rsi.local"], check=True)
@@ -282,7 +282,7 @@ class InnerLoopTests(unittest.TestCase):
             summary = inner_loop.run_inner_loop(
                 target_repo=target_repo,
                 work_dir=root / "work",
-                methods_base=HERE / "methods.json",
+                methods_base=HERE / "rsi_analysis" / "resources" / "methods.json",
                 methods_store=live_store,
                 log_path=log_path,
                 repo_root=rsi_repo,
@@ -293,12 +293,12 @@ class InnerLoopTests(unittest.TestCase):
                 strategy_decider=lambda ctx: {
                     "strategy": "CODE_EVOLVE",
                     "rationale": "FP caused by prompt directive",
-                    "target_files": ["rsi-analysis/prompts.py"],
+                    "target_files": ["rsi-analysis/rsi_analysis/core/prompts.py"],
                     "focus_guidance": "Upgrade policy to gen4.",
                 },
                 code_proposer=lambda ctx, err: {
                     "rationale": "upgrade prompt policy",
-                    "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'gen3'", "replacement": "POLICY = 'gen4'"}],
+                    "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "POLICY = 'gen3'", "replacement": "POLICY = 'gen4'"}],
                 },
             )
             self.assertTrue(summary["converged"])

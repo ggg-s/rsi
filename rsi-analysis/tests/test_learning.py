@@ -14,12 +14,12 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
-from community import Community, VLLM_REPOSITORIES
-from community_followup import investigate_community
-from lifecycle import LIFECYCLE_PHASES
-from main import analyze, run_tool
-from method_library import MethodLibrary
-from repository import Sources, open_repository
+from rsi_analysis.evolution.community import Community, VLLM_REPOSITORIES
+from rsi_analysis.evolution.community_followup import investigate_community
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
+from rsi_analysis.cli.main import analyze, run_tool
+from rsi_analysis.evolution.method_library import MethodLibrary
+from rsi_analysis.inputs.repository import Sources, open_repository
 
 
 PATCH = "@@ -1,2 +1,2 @@\n-release(block)\n+defer_release(block, done)"
@@ -64,7 +64,7 @@ class LearningTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix="rsi-learning-test-")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve()
-        self.library = MethodLibrary(Path(__file__).resolve().parent.parent / "methods.json", self.root / "learned.json")
+        self.library = MethodLibrary(Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json", self.root / "learned.json")
         self.community = Community([REPOSITORY], budget=20)
         self.transport = patch.object(self.community.opener, "open", side_effect=github_response)
         self.transport.start()
@@ -268,7 +268,7 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(report["community_lookup"]["requests"], 3)
         self.assertEqual(report["coverage"][3]["methods"][0]["community_references"][0]["id"], "retain_pending_write")
         self.assertEqual(report["method_updates"][0]["refinement_id"], "retain_pending_write")
-        restarted = MethodLibrary(Path(__file__).resolve().parent.parent / "methods.json", self.library.store)
+        restarted = MethodLibrary(Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json", self.library.store)
         self.assertEqual(restarted.get("kv_transfer")["methods"][1]["refinements"][0]["id"], "retain_pending_write")
 
 

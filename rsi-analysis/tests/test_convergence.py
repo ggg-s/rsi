@@ -10,11 +10,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from community import Community
-from convergence import ModelServiceError, WorkRotation, decode_action
-from lifecycle import LIFECYCLE_PHASES
-from main import analyze
-from repository import open_repository
+from rsi_analysis.evolution.community import Community
+from rsi_analysis.core.convergence import ModelServiceError, WorkRotation, decode_action
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
+from rsi_analysis.cli.main import analyze
+from rsi_analysis.inputs.repository import open_repository
 
 
 class ConvergenceTests(unittest.TestCase):
@@ -453,7 +453,7 @@ class ConvergenceTests(unittest.TestCase):
     def test_directory_source_kind_applies_to_nested_upstream_export(self):
         import subprocess
         from unittest.mock import patch
-        import main as rsi_main
+        import rsi_analysis.cli.main as rsi_main
 
         parent_git = self.root / "parent_git"
         parent_git.mkdir()
@@ -543,7 +543,7 @@ class ConvergenceTests(unittest.TestCase):
         self.assertIn("overlap_worker", matched)
 
     def test_broad_blind_mode_carries_observed_modes_across_phases_unlike_targeted_scenario(self):
-        from convergence import collect_observed_modes
+        from rsi_analysis.core.convergence import collect_observed_modes
 
         (self.source / "sched.py").write_text(
             "def schedule(req, async_scheduling=False):\n"
@@ -624,8 +624,8 @@ class ConvergenceTests(unittest.TestCase):
         self.assertNotIn("mode_carryover", targeted_payloads[2][1])
 
     def test_lossless_edge_normalization_and_field_path_validation_errors(self):
-        from convergence import checked_record, correction_record
-        from repository import Sources
+        from rsi_analysis.core.convergence import checked_record, correction_record
+        from rsi_analysis.inputs.repository import Sources
 
         (self.source / "worker.py").write_text(
             "def flush(queue, events):\n"
@@ -709,8 +709,8 @@ class ConvergenceTests(unittest.TestCase):
             self.assertIn("call_chain.edges.activation.evidence", str(bad_ctx.exception))
 
     def test_pr_diff_allows_batch_not_applicable_without_extra_evidence_reads(self):
-        from convergence import checked_record
-        from repository import Sources
+        from rsi_analysis.core.convergence import checked_record
+        from rsi_analysis.inputs.repository import Sources
         with open_repository(self.source, kind="directory") as repo:
             sources = Sources(repo)
             # In pr_diff mode, not_applicable does not require fabricating read_id evidence

@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from lifecycle import LIFECYCLE_PHASES, items, text_field
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, items, text_field
 
 
 def revision(value):

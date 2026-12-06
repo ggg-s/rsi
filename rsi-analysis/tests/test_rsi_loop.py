@@ -11,8 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from benchmark_suite import grade_case_report, summarize_suite_grades, verify_causal_pair
-from self_iterate import diagnose_runs, evaluate_gate, validate_worktree_patch
+from rsi_analysis.evolution.benchmark_suite import grade_case_report, summarize_suite_grades, verify_causal_pair
+from rsi_analysis.evolution.self_iterate import diagnose_runs, evaluate_gate, validate_worktree_patch
 
 
 class RSIClosedLoopTests(unittest.TestCase):
@@ -20,7 +20,7 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.methods_base = Path(__file__).resolve().parent.parent / "methods.json"
+        self.methods_base = Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json"
 
     def test_verify_causal_pair_rejects_inverted_timeline_and_no_overlap(self):
         # Inverted timeline (like #20856 created 12 days BEFORE #21949) must be rejected
@@ -174,9 +174,9 @@ class RSIClosedLoopTests(unittest.TestCase):
 
     def test_gen3_eof_clamp_deleted_paths_and_soft_navigation(self):
         import subprocess
-        from main import run_tool
-        from pr_sharding import cluster_pr_paths
-        from repository import Comparison, Repository, Sources
+        from rsi_analysis.cli.main import run_tool
+        from rsi_analysis.inputs.pr_sharding import cluster_pr_paths
+        from rsi_analysis.inputs.repository import Comparison, Repository, Sources
 
         repo_dir = self.root / "gen3_repo"
         repo_dir.mkdir()
@@ -298,7 +298,7 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertTrue(any("defect_recall regressed" in r for r in reg["reasons"]))
 
     def test_reflect_and_evolve_with_confirmed_refuted_and_retry(self) -> None:
-        from self_iterate import build_reflection_packet, reflect_and_evolve
+        from rsi_analysis.evolution.self_iterate import build_reflection_packet, reflect_and_evolve
 
         report_path = self.root / "reflect_report.json"
         report_path.write_text(
@@ -411,7 +411,7 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertEqual(len(json.loads(cand_store.read_text(encoding="utf-8"))), 2)
 
     def test_necessity_gate_and_skip_merge_add_dedup(self) -> None:
-        from self_iterate import assess_evolution_necessity, evolve_candidate
+        from rsi_analysis.evolution.self_iterate import assess_evolution_necessity, evolve_candidate
 
         existing_rule = {
             "method_id": "symmetry_and_sibling_parity",
@@ -515,7 +515,7 @@ class RSIClosedLoopTests(unittest.TestCase):
 
     def test_code_evolution_allowlist_and_worktree_synthesis(self) -> None:
         import subprocess
-        from self_iterate import check_patch_allowlist, evolve_code_patch
+        from rsi_analysis.evolution.self_iterate import check_patch_allowlist, evolve_code_patch
 
         # 1. Anti-reward-hacking guard MUST reject edits to grader/gate/test files
         bad_patch = (
@@ -529,9 +529,9 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertIn("rsi-analysis/self_iterate.py", al_bad["disallowed_files"])
 
         good_patch = (
-            "diff --git a/rsi-analysis/convergence.py b/rsi-analysis/convergence.py\n"
-            "--- a/rsi-analysis/convergence.py\n"
-            "+++ b/rsi-analysis/convergence.py\n"
+            "diff --git a/rsi-analysis/rsi_analysis/core/convergence.py b/rsi-analysis/rsi_analysis/core/convergence.py\n"
+            "--- a/rsi-analysis/rsi_analysis/core/convergence.py\n"
+            "+++ b/rsi-analysis/rsi_analysis/core/convergence.py\n"
             "@@ -1 +1 @@\n-old\n+new\n"
         )
         al_good = check_patch_allowlist(good_patch)
@@ -539,8 +539,8 @@ class RSIClosedLoopTests(unittest.TestCase):
 
         # 2. Isolated git worktree synthesis + bounded self-repair on a temp git repo
         repo = self.root / "mini_repo"
-        (repo / "rsi-analysis").mkdir(parents=True)
-        conv = repo / "rsi-analysis" / "convergence.py"
+        (repo / "rsi-analysis" / "rsi_analysis" / "core").mkdir(parents=True)
+        conv = repo / "rsi-analysis" / "rsi_analysis" / "core" / "convergence.py"
         conv.write_text("RULE = 'strict_pre_existing'\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@rsi.local"], check=True)
@@ -561,7 +561,7 @@ class RSIClosedLoopTests(unittest.TestCase):
             return {
                 "rationale": "refine asymmetric attribution rule",
                 "edits": [{
-                    "path": "rsi-analysis/convergence.py",
+                    "path": "rsi-analysis/rsi_analysis/core/convergence.py",
                     "target": "RULE = 'strict_pre_existing'",
                     "replacement": "RULE = 'asymmetric_update_is_introduced_by_pr'",
                 }],
@@ -570,7 +570,7 @@ class RSIClosedLoopTests(unittest.TestCase):
         out_patch = self.root / "cand_code.patch"
         res = evolve_code_patch(
             repo_root=repo,
-            target_files=["rsi-analysis/convergence.py"],
+            target_files=["rsi-analysis/rsi_analysis/core/convergence.py"],
             out_patch_path=out_patch,
             proposer=fake_code_proposer,
             max_attempts=2,
@@ -586,7 +586,7 @@ class RSIClosedLoopTests(unittest.TestCase):
 
     def test_gate_jitter_tolerance_and_auto_escalation(self) -> None:
         import subprocess
-        from self_iterate import auto_escalate_evolution
+        from rsi_analysis.evolution.self_iterate import auto_escalate_evolution
 
         live_store = self.root / "esc_live.json"
         live_store.write_text("[]\n", encoding="utf-8")
@@ -612,8 +612,8 @@ class RSIClosedLoopTests(unittest.TestCase):
 
         # 3. Rule-layer rejected -> auto_escalate_evolution escalates to code-layer & auto-applies patch on promote
         repo = self.root / "esc_repo"
-        (repo / "rsi-analysis").mkdir(parents=True)
-        pr_file = repo / "rsi-analysis" / "prompts.py"
+        (repo / "rsi-analysis" / "rsi_analysis" / "core").mkdir(parents=True)
+        pr_file = repo / "rsi-analysis" / "rsi_analysis" / "core" / "prompts.py"
         pr_file.write_text("POLICY = 'v3'\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@rsi.local"], check=True)
@@ -628,10 +628,10 @@ class RSIClosedLoopTests(unittest.TestCase):
             work_dir=self.root / "esc_work",
             baseline_suite=base_suite,
             rule_gate_result={"passed": False, "decision": "rejected"},
-            target_files=["rsi-analysis/prompts.py"],
+            target_files=["rsi-analysis/rsi_analysis/core/prompts.py"],
             code_proposer=lambda ctx, err: {
                 "rationale": "upgrade policy to v4",
-                "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'v3'", "replacement": "POLICY = 'v4'"}],
+                "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "POLICY = 'v3'", "replacement": "POLICY = 'v4'"}],
             },
             suite_evaluator=lambda patch_p: win_suite,
             run_tests=False,
@@ -646,7 +646,7 @@ class RSIClosedLoopTests(unittest.TestCase):
 
     def test_llm_strategy_decision_and_autonomous_evolution(self) -> None:
         import subprocess
-        from self_iterate import decide_evolution_strategy, run_autonomous_evolution
+        from rsi_analysis.evolution.self_iterate import decide_evolution_strategy, run_autonomous_evolution
 
         # 1. Decider tries to touch disallowed grader file -> deterministic sanitizer strips it!
         dec = decide_evolution_strategy(
@@ -654,17 +654,17 @@ class RSIClosedLoopTests(unittest.TestCase):
             decider=lambda ctx: {
                 "strategy": "CODE_EVOLVE",
                 "rationale": "Fix attribution policy in prompts.py",
-                "target_files": ["rsi-analysis/self_iterate.py", "rsi-analysis/prompts.py"],
+                "target_files": ["rsi-analysis/self_iterate.py", "rsi-analysis/rsi_analysis/core/prompts.py"],
                 "focus_guidance": "Tighten amplified_by_pr evidence requirement.",
             },
         )
         self.assertEqual(dec["strategy"], "CODE_EVOLVE")
-        self.assertEqual(dec["target_files"], ["rsi-analysis/prompts.py"])
+        self.assertEqual(dec["target_files"], ["rsi-analysis/rsi_analysis/core/prompts.py"])
 
         # 2. Full autonomous evolution (outer-loop style) -> LLM decides CODE_EVOLVE -> gate promotes & applies
         repo = self.root / "auto_evo_repo"
-        (repo / "rsi-analysis").mkdir(parents=True)
-        pr_file = repo / "rsi-analysis" / "prompts.py"
+        (repo / "rsi-analysis" / "rsi_analysis" / "core").mkdir(parents=True)
+        pr_file = repo / "rsi-analysis" / "rsi_analysis" / "core" / "prompts.py"
         pr_file.write_text("POLICY = 'old'\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@rsi.local"], check=True)
@@ -686,12 +686,12 @@ class RSIClosedLoopTests(unittest.TestCase):
             decider=lambda ctx: {
                 "strategy": "CODE_EVOLVE",
                 "rationale": "Prompt attribution fix needed",
-                "target_files": ["rsi-analysis/prompts.py"],
+                "target_files": ["rsi-analysis/rsi_analysis/core/prompts.py"],
                 "focus_guidance": "Upgrade policy to new.",
             },
             code_proposer=lambda ctx, err: {
                 "rationale": "upgrade prompts policy",
-                "edits": [{"path": "rsi-analysis/prompts.py", "target": "POLICY = 'old'", "replacement": "POLICY = 'new'"}],
+                "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "POLICY = 'old'", "replacement": "POLICY = 'new'"}],
             },
             candidate_evaluator=lambda store, patch: cand_suite,
             run_tests=False,

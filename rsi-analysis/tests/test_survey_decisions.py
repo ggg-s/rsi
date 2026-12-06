@@ -10,9 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lifecycle import call_chain
-from lifecycle_survey import source_windows, survey_lifecycle
-from repository import Sources, open_repository
+from rsi_analysis.core.lifecycle import call_chain
+from rsi_analysis.core.lifecycle_survey import source_windows, survey_lifecycle
+from rsi_analysis.inputs.repository import Sources, open_repository
 
 
 class SurveyDecisionTests(unittest.TestCase):
@@ -44,7 +44,7 @@ class SurveyDecisionTests(unittest.TestCase):
         self.repo = opened.__enter__()
         self.addCleanup(opened.__exit__, None, None, None)
         self.sources = Sources(self.repo)
-        self.methods = json.loads((Path(__file__).resolve().parent.parent / "methods.json").read_text())
+        self.methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text())
         self.snapshots = {"target": {"label": "generic-engine", "lifecycle_hints": {}}}
 
     def mapped(self, *, evidence=None):

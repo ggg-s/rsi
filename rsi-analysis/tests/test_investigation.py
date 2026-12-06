@@ -13,11 +13,11 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
-from community import Community
-from lifecycle import LIFECYCLE_PHASES, lifecycle_plan, report_plan
-from lifecycle_survey import source_windows, survey_lifecycle
-from main import ChatModel, analyze as analyze_current, finish_last_submission, main, run_tool
-from repository import Sources, discover_vllm_sources, open_repository
+from rsi_analysis.evolution.community import Community
+from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, lifecycle_plan, report_plan
+from rsi_analysis.core.lifecycle_survey import source_windows, survey_lifecycle
+from rsi_analysis.cli.main import ChatModel, analyze as analyze_current, finish_last_submission, main, run_tool
+from rsi_analysis.inputs.repository import Sources, discover_vllm_sources, open_repository
 
 
 analyze = partial(analyze_current, legacy_fixed_rounds=True)
@@ -132,7 +132,7 @@ class InvestigationTests(unittest.TestCase):
                 + "        request.advance()\n" * 40
                 + "        if request.ready:\n            worker.submit(request.blocks)\n"
             )
-            methods = json.loads((Path(__file__).resolve().parent.parent / "methods.json").read_text())
+            methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text())
             seen = []
             outer = self
 
@@ -193,7 +193,7 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(len(plan["stages"]), 6)
 
     def test_survey_followup_preserves_valid_reviews_but_accepts_explicit_retractions(self):
-        methods = json.loads((Path(__file__).resolve().parent.parent / "methods.json").read_text())
+        methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text())
         for mode in ("invalid_citation", "retracted", "duplicate", "read_error", "budget"):
             with self.subTest(mode=mode):
                 attempts = []
@@ -442,7 +442,7 @@ class InvestigationTests(unittest.TestCase):
                 package_dir = root / checkout / package
                 package_dir.mkdir(parents=True)
                 (package_dir / "__init__.py").write_text("def step():\n    pass\n")
-            with patch("sys.argv", ["rsi-analysis", base]), patch("main.run_analysis") as runner:
+            with patch("sys.argv", ["rsi-analysis", base]), patch("rsi_analysis.cli.main.run_analysis") as runner:
                 def inspect(args, target, upstream):
                     self.assertIsNone(args.scenario)
                     self.assertIsNone(args.upstream)
@@ -530,7 +530,7 @@ class InvestigationTests(unittest.TestCase):
                                 return super().respond(messages)
                             return json.dumps({"findings": [], "stage_reviews": [], "open_questions": []})
 
-                    with patch("main.investigate_community", side_effect=recheck):
+                    with patch("rsi_analysis.cli.main.investigate_community", side_effect=recheck):
                         recovered = analyze(target, MissingEnvelope(), 16, upstream=upstream, community=Community(enabled=True))
         self.assertEqual(survey_order, list(LIFECYCLE_PHASES))
         self.assertEqual(report["lifecycle_survey"]["model_calls"], 7)

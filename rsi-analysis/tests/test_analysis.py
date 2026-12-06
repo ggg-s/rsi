@@ -10,9 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from main import finish, run_tool
-from paths import contract_leads, initial_reads
-from repository import Comparison, Repository, Sources
+from rsi_analysis.cli.main import finish, run_tool
+from rsi_analysis.inputs.paths import contract_leads, initial_reads
+from rsi_analysis.inputs.repository import Comparison, Repository, Sources
 
 
 class AnalysisTests(unittest.TestCase):

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from rsi_analysis.paths_util import PROJECT_DIR, REPO_ROOT, RESOURCES_DIR
 
 
 def _run_e2e_phase(
@@ -510,7 +511,7 @@ def run_closed_loop(
 
 
 def _default_rsi_mock_dir(subpath: str, legacy_fallback: str) -> Path:
-    sibling = Path(__file__).resolve().parent.parent / "rsi-mock" / subpath
+    sibling = REPO_ROOT / "rsi-mock" / subpath
     if sibling.is_dir():
         return sibling
     return Path(legacy_fallback)

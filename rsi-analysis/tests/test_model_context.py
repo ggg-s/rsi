@@ -10,8 +10,8 @@ import json
 import unittest
 from unittest.mock import patch
 
-from main import ChatModel
-from model_context import compact_messages
+from rsi_analysis.cli.main import ChatModel
+from rsi_analysis.core.model_context import compact_messages
 
 
 class ModelContextTests(unittest.TestCase):

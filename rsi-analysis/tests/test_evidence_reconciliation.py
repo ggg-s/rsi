@@ -8,10 +8,10 @@ if str(Path(__file__).resolve().parent.parent) not in sys.path:
 import json
 import unittest
 
-from convergence import checked_record, record_evidence
-from model_context import compact_messages
-from repository import Sources, open_repository
-from main import analyze
+from rsi_analysis.core.convergence import checked_record, record_evidence
+from rsi_analysis.core.model_context import compact_messages
+from rsi_analysis.inputs.repository import Sources, open_repository
+from rsi_analysis.cli.main import analyze
 import test_convergence as fixtures
 class ReconciliationTests(unittest.TestCase):
     setUp = fixtures.ConvergenceTests.setUp
