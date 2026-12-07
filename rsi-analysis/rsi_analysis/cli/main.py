@@ -28,6 +28,7 @@ from rsi_analysis.core.model_context import INVESTIGATION_TOOL, compact_messages
 from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from rsi_analysis.core.prompts import build_investigation_prompt
+from rsi_analysis.core.static_facts import extract_pr_static_facts
 from rsi_analysis.inputs.pr_sharding import (
     cluster_pr_paths,
     merge_shard_reports,
@@ -460,6 +461,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         )
         candidates = [] if investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
         pr_diff_excerpt = ""
+        static_program_facts: dict = {}
         if investigation_mode == "pr_diff" and comparison is not None and active_changed:
             diff_chunks: list[str] = []
             diff_budget = 14000
@@ -468,8 +470,23 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 if used_chars >= diff_budget:
                     break
                 try:
-                    ch = comparison.read_change(cpath, max_lines=160)
-                    raw_diff = str(ch.get("diff") or "") if isinstance(ch, dict) else ""
+                    diff_lines: list[str] = []
+                    offset = 0
+                    for _ in range(3):  # up to 180 diff lines per file
+                        ch = comparison.read_change(cpath, offset=offset)
+                        if not isinstance(ch, dict):
+                            break
+                        if isinstance(ch.get("diff"), str):
+                            diff_lines = ch["diff"].splitlines()
+                            break
+                        chunk_lines = ch.get("lines")
+                        if isinstance(chunk_lines, list):
+                            diff_lines.extend(str(x) for x in chunk_lines)
+                        nxt = ch.get("next_offset")
+                        if not isinstance(nxt, int) or nxt <= offset:
+                            break
+                        offset = nxt
+                    raw_diff = "\n".join(diff_lines)
                 except Exception:
                     raw_diff = ""
                 if not raw_diff:
@@ -479,6 +496,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 diff_chunks.append(f"### {cpath}\n{snippet}")
                 used_chars += len(snippet)
             pr_diff_excerpt = "\n\n".join(diff_chunks)
+            try:
+                static_program_facts = extract_pr_static_facts(repo, comparison, active_changed)
+            except Exception:
+                static_program_facts = {}
         context = {
             "scenario": scenario,
             "investigation_mode": investigation_mode,
@@ -487,6 +508,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             "comparison": comparison.description if comparison else None,
             **({"changed_paths": active_changed[:80]} if comparison else {}),
             **({"pr_diff_excerpt": pr_diff_excerpt} if pr_diff_excerpt else {}),
+            **({"static_program_facts": static_program_facts} if static_program_facts else {}),
             **({"deleted_paths": deleted_paths[:40]} if comparison and deleted_paths else {}),
             **({"changed_path_statuses": dict(list(non_modified_statuses.items())[:60])} if non_modified_statuses else {}),
             **({"non_production_changed_count": len(non_prod_paths)} if comparison and non_prod_paths else {}),
