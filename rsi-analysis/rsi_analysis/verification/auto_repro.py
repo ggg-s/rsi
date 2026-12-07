@@ -1227,6 +1227,8 @@ def verify_report(
                 plan = None
         if plan is None:
             changed_paths = [str(p) for p in (report.get("changed_paths") or []) if p]
+            if not changed_paths:
+                changed_paths = [str(p) for p in (report.get("inspected_paths") or []) if p][:20]
             plan = {
                 "repo_path": str(target_repo),
                 "base_sha": eff_base or "",

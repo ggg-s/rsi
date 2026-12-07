@@ -537,6 +537,11 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                     if entry.get("repo") == "target" and str(entry.get("path", "")).endswith(".py"):
                         if entry["path"] not in anchor_py:
                             anchor_py.append(entry["path"])
+            if not anchor_py and candidates:
+                for cand in candidates:
+                    cpath = cand.get("path") if isinstance(cand, dict) else str(cand)
+                    if cpath and cpath.endswith(".py") and cpath in repo.files and cpath not in anchor_py:
+                        anchor_py.append(cpath)
             if anchor_py:
                 try:
                     static_program_facts = extract_pr_static_facts(repo, None, anchor_py[:16])

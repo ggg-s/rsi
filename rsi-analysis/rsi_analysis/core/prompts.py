@@ -23,18 +23,6 @@ PR_DIFF_DIRECTIVE = (
     "(ii) Downstream/Sibling side — trace real callers, consumers, config propagation chains, and sibling "
     "branches (skip/resume/fallback/quant/parallel/compile) to verify that the modified invariant, state "
     "type, and call-boundary ownership hold end-to-end without silent drops, stale state, or duplicate calls.\n"
-    "1c. Deterministic Static Program Facts (`static_program_facts`): when `static_program_facts` is "
-    "present in the initial context (e.g., `import_cycles`, `attribute_type_splits`, `triton_kernel_hazards`, "
-    "`context_guard_hazards`), treat EVERY reported item as a high-priority deterministic lead. You MUST "
-    "inspect the cited lines/files and either confirm it as a blocking defect with source evidence OR "
-    "explicitly refute it with a verified guard/invariant before concluding APPROVE — never ignore it. "
-    "In particular: (i) for `triton_kernel_hazards`, a `mask=` argument on `tl.load`/`tl.store` does NOT "
-    "refute an unclamped negative index used in pointer/offset arithmetic (negative slots like -1 still "
-    "evaluate invalid offsets and can fault SMMU/MTE on NPU unless clamped via `tl.maximum`/`tl.where` "
-    "before address arithmetic); (ii) for `attribute_type_splits` on a subclass, local `isinstance()` "
-    "guards in the subclass file do NOT refute the conflict until you also verify inherited base-class "
-    "and cross-step/async consumers of `self.<attr>` (if the base class is external and cannot be proved "
-    "safe, register an issue rather than silently dismissing it).\n"
     "2. Compare target against baseline to attribute every issue accurately via optional "
     "attribution: 'introduced_by_pr', 'amplified_by_pr', or 'pre_existing'.\n"
     "3. Prioritize PR regression hazards: broken caller/consumer contracts or signatures, "
@@ -161,6 +149,26 @@ INCIDENT_ATTRIBUTION_DIRECTIVE = (
 )
 
 
+STATIC_FACTS_DIRECTIVE = (
+    "\n\n## Deterministic Static Program Analysis Directive (all modes)\n"
+    "You have access to deterministic AST static program analysis both in initial `static_program_facts` "
+    "and on-demand via the `analyze_static_facts(paths=[...], repo_name='target')` tool across any branch, "
+    "repository, scenario, or log/incident investigation:\n"
+    "1. Whenever `static_program_facts` is present (e.g., `import_cycles`, `attribute_type_splits`, "
+    "`triton_kernel_hazards`, `context_guard_hazards`, `collective_asymmetry_hazards`), treat EVERY reported "
+    "item as a high-priority deterministic lead: inspect the cited lines/files and either confirm it with "
+    "source evidence OR explicitly refute it with a verified guard before converging — never ignore it.\n"
+    "2. Anti-false-refutation invariants: (i) for `triton_kernel_hazards`, a `mask=` argument on "
+    "`tl.load`/`tl.store` does NOT refute an unclamped negative index used in pointer/offset arithmetic "
+    "(negative slots like -1 still evaluate invalid offsets and can fault SMMU/MTE on NPU unless clamped "
+    "via `tl.maximum`/`tl.where` before address arithmetic); (ii) for `attribute_type_splits` on a subclass, "
+    "local `isinstance()` guards in the subclass file do NOT refute the conflict until you also verify "
+    "inherited base-class and cross-step/async consumers of `self.<attr>`.\n"
+    "3. When investigating full branches, repositories, or incident logs, proactively invoke "
+    "`analyze_static_facts(paths=[...])` on key worker/runner/kernel/distributed files you discover.\n"
+)
+
+
 def build_investigation_prompt(
     base_prompt: str,
     *,
@@ -177,6 +185,7 @@ def build_investigation_prompt(
         prompt += TARGETED_SCENARIO_DIRECTIVE
     elif investigation_mode == "broad_blind":
         prompt += BROAD_BLIND_DIRECTIVE
+    prompt += STATIC_FACTS_DIRECTIVE
     if active_cross_cutting:
         prompt += CROSS_CUTTING_DIRECTIVE
     if symptom:
