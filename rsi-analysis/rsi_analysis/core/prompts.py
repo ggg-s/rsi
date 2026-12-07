@@ -141,8 +141,10 @@ CROSS_CUTTING_DIRECTIVE = (
     "3. `async_step_handoff`: trace Step t -> Step t+1 state handoffs under async scheduling, preemption, "
     "skip/fallback, and offload DMA synchronization to ensure persistent state types, counts, and block reuse "
     "never corrupt the next step.\n"
-    "4. Use `topology_leads` to inspect worker/model_runner/graph/collective files directly; required "
-    "cross-cutting dimensions cannot be dismissed as `not_applicable` without source-backed evidence.\n"
+    "4. Use `topology_leads` (and `symptom_leads` when provided) to inspect worker/model_runner/graph/collective "
+    "files directly, and call `analyze_static_facts(paths=[...])` on-demand on any Python files you discover "
+    "to run deterministic AST checks (import cycles, attribute type splits, Triton hazards, collective asymmetry); "
+    "required cross-cutting dimensions cannot be dismissed as `not_applicable` without source-backed evidence.\n"
 )
 
 INCIDENT_ATTRIBUTION_DIRECTIVE = (

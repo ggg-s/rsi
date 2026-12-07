@@ -36,7 +36,7 @@ from rsi_analysis.core.lifecycle import (
 from rsi_analysis.core.lifecycle_survey import survey_lifecycle
 from rsi_analysis.evolution.method_library import MethodLibrary
 from rsi_analysis.core.model_context import INVESTIGATION_TOOL, compact_messages
-from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, topology_leads
+from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, symptom_leads, topology_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from rsi_analysis.core.prompts import build_investigation_prompt
 from rsi_analysis.core.static_facts import extract_pr_static_facts
@@ -520,6 +520,29 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             symptom=symptom,
             changed_paths=active_changed if comparison else (),
         )
+        sym_leads = symptom_leads(sources, symptom) if symptom else []
+        scen_leads = scenario_leads(sources, scenario) if scenario else []
+        topo_leads = topology_leads(sources, active_cc) if active_cc else {}
+
+        # In non-PR modes (full branch, repo snapshot, deployment scenario, or log/symptom analysis),
+        # automatically run deterministic AST static facts on anchor Python files (zero LLM cost).
+        if not static_program_facts and investigation_mode != "pr_diff":
+            anchor_py: list[str] = []
+            for entry in sym_leads + scen_leads:
+                if entry.get("repo") == "target" and str(entry.get("path", "")).endswith(".py"):
+                    if entry["path"] not in anchor_py:
+                        anchor_py.append(entry["path"])
+            for entries in topo_leads.values():
+                for entry in entries:
+                    if entry.get("repo") == "target" and str(entry.get("path", "")).endswith(".py"):
+                        if entry["path"] not in anchor_py:
+                            anchor_py.append(entry["path"])
+            if anchor_py:
+                try:
+                    static_program_facts = extract_pr_static_facts(repo, None, anchor_py[:16])
+                except Exception:
+                    static_program_facts = {}
+
         # Also promote orthogonal cross-cutting dimensions deterministically when AST static facts
         # detect a concrete cross-cutting hazard in the PR diff (without bloating ordinary PRs).
         fact_driven_cc: list[str] = []
@@ -539,7 +562,6 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         enforce_cc = bool(required_cc)
         active_phases = list(LIFECYCLE_PHASES) + (required_cc if enforce_cc else [])
         active_phase_map = {p: ALL_PHASES[p] for p in active_phases}
-        topo_leads = topology_leads(sources, active_cc) if active_cc else {}
         effective_mode = "incident_attribution" if symptom else investigation_mode
         context = {
             "scenario": scenario,
@@ -562,7 +584,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             **({"pr_metadata": pr_metadata} if pr_metadata else {}),
             "candidate_paths": candidates,
             "contract_leads": {} if investigation_mode == "pr_diff" else contract_leads(repo, changed_set),
-            **({"scenario_leads": scenario_leads(sources, scenario)} if scenario else {}),
+            **({"scenario_leads": scen_leads} if scen_leads else {}),
+            **({"symptom_leads": sym_leads} if sym_leads else {}),
             **({"topology_leads": topo_leads} if topo_leads else {}),
             "lifecycle_phases": active_phase_map,
             "active_phases": active_phases,
@@ -573,6 +596,24 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                                  "public_queries": community.public_queries},
         }
         extra_tools["get_evidence"] = lambda read_id, start, end: evidence_excerpt(sources, read_id, start, end)
+
+        def _analyze_static_facts_tool(paths, repo_name="target"):
+            if not isinstance(paths, list) or not paths or len(paths) > 20:
+                raise ValueError("Provide 1 to 20 repository-relative Python paths in paths")
+            target_r = sources.repositories.get(repo_name)
+            if target_r is None:
+                raise ValueError(f"Unknown repository: {repo_name}")
+            clean_paths = [str(p) for p in paths if isinstance(p, str) and p in target_r.files]
+            if not clean_paths:
+                return {"paths_checked": [], "facts": {}}
+            comp_arg = comparison if repo_name == "target" else None
+            return {
+                "repo": repo_name,
+                "paths_checked": clean_paths,
+                "facts": extract_pr_static_facts(target_r, comp_arg, clean_paths),
+            }
+
+        extra_tools["analyze_static_facts"] = _analyze_static_facts_tool
         converge_prompt = build_investigation_prompt(
             (RESOURCES_DIR / "converge.md").read_text(encoding="utf-8"),
             investigation_mode=effective_mode,

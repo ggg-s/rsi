@@ -11,6 +11,7 @@ from rsi_analysis.core.convergence import investigate
 from rsi_analysis.core.lifecycle import ALL_PHASES, LIFECYCLE_PHASES, active_cross_cutting_phases
 from rsi_analysis.core.prompts import build_investigation_prompt
 from rsi_analysis.core.static_facts import extract_pr_static_facts
+from rsi_analysis.inputs.paths import symptom_leads
 from rsi_analysis.inputs.repository import Sources, open_repository
 
 
@@ -166,6 +167,23 @@ class OrthogonalDimensionsTest(unittest.TestCase):
                 # Should have taken all 3 calls because attempts 1 & 2 were rejected by the new hard gates
                 self.assertEqual(report["model_rounds"], 3)
                 self.assertEqual(len(report["coverage"]), len(active_phases))
+
+    def test_symptom_leads_extracts_container_traceback_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "vllm_ascend" / "worker").mkdir(parents=True)
+            (root / "vllm_ascend" / "worker" / "model_runner.py").write_text("x = 1\n", encoding="utf-8")
+            with open_repository(root, kind="directory") as repo:
+                sources = Sources(repo)
+                log = (
+                    'Traceback (most recent call last):\n'
+                    '  File "/workspace/vllm_ascend/worker/model_runner.py", line 42, in execute_model\n'
+                    'RuntimeError: HCCL timeout\n'
+                )
+                leads = symptom_leads(sources, log)
+                self.assertEqual(len(leads), 1)
+                self.assertEqual(leads[0]["path"], "vllm_ascend/worker/model_runner.py")
+                self.assertEqual(leads[0]["line"], 42)
 
 
 if __name__ == "__main__":

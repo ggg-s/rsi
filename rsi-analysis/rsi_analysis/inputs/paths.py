@@ -153,6 +153,57 @@ def topology_leads(sources, active_cc_phases, limit=12):
     return out
 
 
+_LOG_PATH_LINE_RE = re.compile(
+    r"(?:File\s+['\"]([^'\"]+\.(?:py|cpp|cc|cu|h|hpp))['\"](?:,\s*line\s+(\d+))?|"
+    r"([A-Za-z0-9_./-]+\.(?:py|cpp|cc|cu|h|hpp))(?::(\d+))?)"
+)
+
+
+def symptom_leads(sources, symptom, limit=12):
+    """Extract file/line anchors directly from runtime logs, tracebacks, or incident descriptions."""
+    if not symptom:
+        return []
+    raw_hits = []
+    for m in _LOG_PATH_LINE_RE.finditer(str(symptom)):
+        raw_path = (m.group(1) or m.group(3) or "").replace("\\", "/")
+        raw_line = m.group(2) or m.group(4)
+        if not raw_path:
+            continue
+        line_no = int(raw_line) if raw_line and raw_line.isdigit() else None
+        raw_hits.append((raw_path, line_no))
+
+    leads = []
+    seen = set()
+    for raw_path, line_no in raw_hits:
+        tail_parts = [p for p in raw_path.split("/") if p]
+        for repo_name, repo in sources.repositories.items():
+            if repo_name == "baseline":
+                continue
+            matched_path = None
+            if raw_path in repo.files:
+                matched_path = raw_path
+            else:
+                # Match longest suffix of a container/host path (e.g. /workspace/.../vllm_ascend/foo.py)
+                for cut in range(len(tail_parts)):
+                    cand = "/".join(tail_parts[cut:])
+                    if cand in repo.files:
+                        matched_path = cand
+                        break
+            if matched_path:
+                key = (repo_name, matched_path, line_no)
+                if key not in seen:
+                    seen.add(key)
+                    leads.append({
+                        "repo": repo_name,
+                        "path": matched_path,
+                        **({"line": line_no} if line_no is not None else {}),
+                        "source": "symptom_log",
+                    })
+                    if len(leads) >= limit:
+                        return leads
+    return leads
+
+
 def contract_leads(repo, changed=()):
     patterns = {method: re.compile(pattern, re.I) for method, pattern in METHOD_SIGNALS.items()}
     best = {method: {} for method in patterns}
