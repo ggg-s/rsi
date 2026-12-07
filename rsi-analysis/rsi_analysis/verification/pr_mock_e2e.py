@@ -215,6 +215,13 @@ if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
 
 spi_live = {{k: (type(spi.get(k)).__module__ if spi.get(k) is not None else None)
              for k in ("comm_ledger", "engine_probe", "kv_contract", "offload_hook", "runtime_pool")}}
+# Pre-initialize vllm_ascend Triton device properties when available so standalone Triton probes
+# do not fail with "Device properties not initialized. Please call init_device_properties_triton() first."
+try:
+    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton as _init_triton_dev
+    _init_triton_dev()
+except Exception:
+    pass
 ns = runpy.run_path({str(case_script)!r}, run_name="__rsimock_e2e__")
 res = ns["run_e2e"](phase={phase_label!r})
 res["spi_live"] = spi_live
@@ -439,6 +446,25 @@ def run_closed_loop(
     vllm_src: Path,
     before_only: bool = False,
 ) -> dict:
+    from rsi_analysis.verification.vllm_env_adapter import (
+        detect_required_vllm_spec,
+        resolve_vllm_worktree,
+    )
+
+    spec = detect_required_vllm_spec(pr_repo)
+    env_cache = os.environ.get("RSI_VLLM_CACHE_REPO")
+    cache_repo: Path | None = Path(env_cache) if env_cache else (
+        Path("/workspace/cache/vllm") if Path("/workspace/cache/vllm").is_dir() else None
+    )
+    wt_root = Path(os.environ.get("RSI_VLLM_WORKTREES_ROOT", "/workspace/vllm_versions"))
+    env_adapt = resolve_vllm_worktree(
+        spec,
+        vllm_cache_repo=cache_repo,
+        worktrees_root=wt_root,
+        fallback_vllm_src=vllm_src,
+    )
+    effective_vllm_src = Path(env_adapt["resolved_path"])
+
     with tempfile.TemporaryDirectory(prefix=f"pr_e2e_{pr_id}_") as tmp:
         tmp_dir = Path(tmp)
         work_repo = tmp_dir / "pr_repo"
@@ -451,7 +477,7 @@ def run_closed_loop(
             phase_label="before_fix",
             mock_runtime_pkgs=mock_runtime_pkgs,
             mock_hardening_root=mock_hardening_root,
-            vllm_src=vllm_src,
+            vllm_src=effective_vllm_src,
             result_file=tmp_dir / "before.json",
         )
 
@@ -464,6 +490,7 @@ def run_closed_loop(
                 "after_fix": None,
                 "gate": None,
                 "gate_path": None,
+                "vllm_env_adapter": env_adapt,
             }
 
         # Phase 2: Apply fix.patch cleanly to the isolated full PR repo
@@ -483,7 +510,7 @@ def run_closed_loop(
             phase_label="after_fix",
             mock_runtime_pkgs=mock_runtime_pkgs,
             mock_hardening_root=mock_hardening_root,
-            vllm_src=vllm_src,
+            vllm_src=effective_vllm_src,
             result_file=tmp_dir / "after.json",
         )
 
@@ -506,6 +533,7 @@ def run_closed_loop(
         "before_fix": before,
         "after_fix": after,
         "gate": gate_summary,
+        "vllm_env_adapter": env_adapt,
         "gate_path": str(gate_out),
     }
 

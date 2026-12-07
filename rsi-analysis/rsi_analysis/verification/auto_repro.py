@@ -807,6 +807,14 @@ _HARNESS_NOISE_PATTERNS = (
     "_vllmmissingsubmodulefinder",
     "has non-string __file__",
     "type object '__file__'",
+    "type object 'tensor' has no attribute 'is_npu'",
+    "device properties not initialized",
+    "init_device_properties_triton",
+    "module 'vllm' has no attribute 'v1'",
+    "module vllm has no attribute v1",
+    "no module named 'vllm_ascend.vllm_ascend_c'",
+    "no module named 'triton_kernels'",
+    "internaltorchdynamoerror: attributeerror",
 )
 
 
@@ -922,8 +930,8 @@ def _classify_verdict(exec_res: dict, *, require_closed_loop: bool = False) -> t
     b_detail = str(before.get("detail") or "")
 
     if b_status == "CONFIRMED":
-        if require_closed_loop and _is_harness_noise(b_detail):
-            return "INCONCLUSIVE", f"harness/env artifact ignored: {b_detail}"
+        if _is_harness_noise(b_detail):
+            return "INCONCLUSIVE", f"ENV_MISMATCH: harness/env artifact ignored: {b_detail}"
         if after is not None:
             a_status = str(after.get("status") or "").upper()
             a_detail = str(after.get("detail") or "")

@@ -300,6 +300,10 @@ def _patch_tensor_npu_method() -> None:
 
     if not hasattr(torch.Tensor, "npu"):
         torch.Tensor.npu = _npu_method  # type: ignore[attr-defined]
+    if not hasattr(torch.Tensor, "is_npu"):
+        torch.Tensor.is_npu = property(  # type: ignore[attr-defined]
+            lambda self: self.device.type in ("npu", "privateuseone")
+        )
     if not getattr(torch.Tensor.pin_memory, "_mock_f39_wrapped", False):
         _pin_memory_method._mock_f39_wrapped = True  # type: ignore[attr-defined]
         torch.Tensor.pin_memory = _pin_memory_method  # type: ignore[assignment]
