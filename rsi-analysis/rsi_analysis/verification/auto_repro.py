@@ -1026,7 +1026,11 @@ def verify_report(
         status = str(issue.get("status") or "").strip().lower()
         if status not in ("supported", "open", "runtime_unverified", "blocked"):
             continue
-        if status == "blocked" and (issue.get("blocker") or {}).get("kind") not in ("runtime_evidence", "missing_configuration"):
+        if status == "blocked" and (issue.get("blocker") or {}).get("kind") not in (
+            "runtime_evidence",
+            "missing_configuration",
+            "missing_source",
+        ):
             continue
 
         issue_id = str(issue.get("id") or f"I{idx}").strip()
@@ -1156,7 +1160,8 @@ def verify_report(
                 v_issue["verified_real_bug"] = True
                 if str(v_issue.get("status") or "").lower() != "supported":
                     v_issue["status"] = "supported"
-                    v_issue.setdefault("attribution", "introduced_by_pr")
+                    if not v_issue.get("attribution"):
+                        v_issue["attribution"] = "introduced_by_pr"
                     verdict_obj = verified_report.get("pr_verdict")
                     if not isinstance(verdict_obj, dict):
                         verdict_obj = {}

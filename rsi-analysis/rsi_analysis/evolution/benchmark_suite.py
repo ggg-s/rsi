@@ -901,6 +901,7 @@ def run_suite_batch(
     reuse_static_from: Path | None = None,
     max_case_retries: int = 2,
     llm_judge: bool = False,
+    upstream: Path | None = None,
 ) -> dict:
     """Run all cases in a benchmark suite in parallel (resumable), grading and diagnosing incrementally."""
     from rsi_analysis.evolution.self_iterate import diagnose_runs
@@ -1013,6 +1014,8 @@ def run_suite_batch(
                 base_cmd.extend(["--max-turns", str(max_turns)])
             if methods_store is not None:
                 base_cmd.extend(["--methods-store", str(methods_store)])
+            if upstream is not None:
+                base_cmd.extend(["--upstream", str(upstream)])
 
             # Scale subprocess timeout for large sharded PRs (>6 production files) so completed shards aren't killed prematurely
             gt_files = (case.get("ground_truth") or {}).get("prod_files") or (case.get("ground_truth") or {}).get("overlap_files") or []
@@ -1141,6 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--reuse-static-from", type=Path, help="Optional baseline runs dir to reuse pure-static reports when only mock/probe code changed")
     p_run.add_argument("--max-case-retries", type=int, default=2, help="Max retries per PR on transient transport/service errors")
     p_run.add_argument("--llm-judge", action="store_true", help="Enable frozen offline LLM mechanism-consistency judge against local git Fix PR diff")
+    p_run.add_argument("--upstream", type=Path, help="Optional local upstream repository (e.g. vllm) for joint_runtime base-class verification")
 
     p_grade = sub.add_parser("grade", help="Grade existing blind report JSONs against a benchmark suite JSON")
     p_grade.add_argument("--suite", type=Path, required=True)
@@ -1199,6 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
             reuse_static_from=args.reuse_static_from,
             max_case_retries=args.max_case_retries,
             llm_judge=args.llm_judge,
+            upstream=args.upstream,
         )
         print(json.dumps({"progress": res["progress"], "recall": res["scorecard"]["recall"],
                           "false_positives": res["scorecard"]["false_positives"],

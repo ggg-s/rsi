@@ -50,7 +50,8 @@ def open_repository(path, revision=None, name="target", kind="auto"):
         ["git", "-C", str(source), "rev-parse", "--show-prefix"], capture_output=True, timeout=20,
     )
     bare = source.joinpath("HEAD").is_file() and source.joinpath("objects").is_dir()
-    if kind != "directory" and (probe.returncode == 0 or bare):
+    is_git_root = (probe.returncode == 0 and probe.stdout.strip() == b"") or bare
+    if kind != "directory" and is_git_root:
         repo = Repository(source, revision or "HEAD", name)
         yield repo
         return
