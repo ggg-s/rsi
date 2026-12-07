@@ -1,6 +1,50 @@
 # RSI 分析 Agent
 
-从本地 Git 仓库或解压后的源码目录分析「请求接入 → 调度 → Prefill → KV 传输 → Decode → 响应与清理」六个环节。大模型决定具体路径、排查顺序、方法选择和深入程度，给出触发条件、首次出错的代码位置、下游影响和修复建议。输入可以只有一个推理引擎版本的源码。
+从本地 Git 仓库或解压后的源码目录出发，结合**确定性 AST 静态程序分析**、**“6 纵 + 3 横”正交系统维度**、**症状驱动故障归因（`--symptom`）**与**动态 Mock 复现闭环（`auto_repro` / `active_mock_probe`）**，对推理引擎及插件仓库进行端到端稳定性分析与自迭代评测。
+
+## 目录结构
+
+```text
+rsi-analysis/
+├── pyproject.toml              # Python 包配置
+├── main.py / outer_loop.py / benchmark_suite.py / auto_repro.py / ...  # 顶层薄 CLI 入口
+├── rsi_analysis/
+│   ├── cli/                    # CLI 入口（main.py, offline_review.py）
+│   ├── core/                   # 收敛控制器、生命周期与横切维度、提示词、AST 静态事实提取
+│   │   ├── convergence.py      # 轮转与硬收敛门禁（横切维度门禁 + --symptom 外部对应门禁）
+│   │   ├── lifecycle.py        # 6 阶段请求生命周期 + 3 条正交横切系统维度
+│   │   ├── static_facts.py     # 确定性 AST 静态程序事实（零 LLM 成本）
+│   │   └── prompts.py          # PR Diff / 场景 / 横切不变量 / 症状归因指令
+│   ├── inputs/                 # Git/目录快照、PR diff 分片、scenario/topology 源码锚点
+│   ├── models/                 # Chat / Codex / Antigravity 模型适配层
+│   ├── verification/           # auto_repro、active_mock_probe、pr_mock_e2e、vllm_env_adapter
+│   ├── evolution/              # benchmark_suite（含离线 --llm-judge）、outer_loop、self_iterate
+│   └── resources/              # converge.md、methods.json、learned_methods.json、patterns.json
+└── tests/                      # 168 项单元测试
+```
+
+## 核心分析维度（6 纵 + 3 横）
+
+- **纵轴（请求生命周期 6 阶段）**：`ingress`（请求接入）→ `scheduling`（调度）→ `prefill` → `kv_transfer`（KV 传输）→ `decode` → `response_cleanup`（响应与清理）。
+- **横轴（3 条正交系统横切维度，按拓扑/症状/改动路径自动激活）**：
+  - `cross_replica_sync`（跨副本与集合通信一致性）：核查活跃 rank 与 `dummy_run` 空转 rank 在 DP/EP/TP/PP 下的 `all_reduce/all_gather/all_to_all` 次数、顺序与守卫对称性；
+  - `execution_mode_parity`（执行态与图编译等价性）：核查 `eager` vs `ACL/CUDA Graph` vs `torch.compile/piecewise` vs padding 槽位（`-1`）的等价性；
+  - `async_step_handoff`（跨步异步与状态机交接）：核查 Step `t → t+1` 异步调度、抢占、跳过与卸载同步。
+- **确定性 AST 静态程序事实（`static_facts.py`，零 LLM 成本）**：在首轮上下文自动注入 `import_cycles`（含跨包隐式 `__init__.py`）、`attribute_type_splits`（含基类提示）、`triton_kernel_hazards`（负槽位未 clamp 指针算术）、`context_guard_hazards`、`collective_asymmetry_hazards`（按 rank 动态条件不对称守卫集合通信）。
+
+## 症状驱动归因模式（`--symptom`）
+
+当已有明确线上故障现象、日志或堆栈时，可通过 `--symptom` 切换至 `incident_attribution` 模式（区别于通用扫描）：
+
+```sh
+python3 rsi-analysis/main.py /path/to/vllm-ascend \
+  --upstream /path/to/vllm \
+  --scenario 'vllm serve /model --data-parallel-size 8 --async-scheduling --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --symptom @/path/to/incident_symptom.txt \
+  --community off --provider antigravity --model gemini-4-neon-medium > report.json
+```
+
+控制器在收敛前强制检查：所有激活的横切维度均须有源码证据核查，且至少有一条 `supported/blocked` issue 通过 `explains_symptom` 完整解释给定现象（或给出源码证实的 `symptom_resolution`），否则拒绝 `converged`。
 
 ## 运行
 
@@ -172,4 +216,43 @@ python3 rsi-mock/mock-hardening/e2e/lint.py \
 python3 rsi-analysis/mock_bridge.py feedback \
   --manifest rsi-mock/mock-hardening/e2e/manifest.tsv \
   --target 166_v7.2 --format scenario > prior_verdicts.txt
+```
+
+## 动态 Mock 闭环、基准评测与外循环自迭代
+
+### 1. 自动复现与主动探针（`auto_repro.py`）
+支持在本地或远程 `rsi-mock` 容器（如 `--remote-mock server182:gq-vllm-backup`）中自动合成复现脚本并执行闭环验证：
+- 支持验证 `supported` / `open` / `blocked(runtime_evidence | missing_configuration | missing_source)`；验证 `CONFIRMED` 的 `blocked` 问题会自动晋升为 `supported`。
+- 内置 `ENV_MISMATCH` 噪音过滤与 Triton 设备属性预初始化，防止 mock 环境差异冒充 PR 真缺陷。
+- 内置 `vllm_env_adapter.py`：自动解析目标 `vllm-ascend` 声明的 `vllm` 版本/Commit，并在存在本地 `vllm` 缓存仓（`/workspace/cache/vllm` 或 `RSI_VLLM_CACHE_REPO`）时自动通过只读 `git worktree` 覆盖 `PYTHONPATH`。
+
+### 2. 离线基准挖掘与严格机制裁判（`benchmark_suite.py`）
+```sh
+# 从本地 git 历史挖掘严格行归因真值集（零 GitHub API 调用）
+python3 rsi-analysis/benchmark_suite.py mine-git \
+  --repo-path /path/to/vllm-ascend --strict-quality --positives 50 \
+  --output reports/suite_clean.json
+
+# 并发评测（离线禁用社区搜索 + 挂载上游 vllm + 远程容器验证 + 冻结离线机制裁判）
+python3 rsi-analysis/benchmark_suite.py run \
+  --suite reports/suite_clean.json --out-dir reports/runs \
+  --provider antigravity --model gemini-4-neon-medium --workers 4 \
+  --upstream /path/to/vllm --verify-mock --active-mock-probe \
+  --remote-mock server182:gq-vllm-backup --llm-judge
+```
+
+### 3. 外循环自迭代与额度保护（`outer_loop.py`）
+外循环仅允许演化 `CODE_EVOLUTION_ALLOWLIST` 内的通用能力文件（裁判模块 `benchmark_suite.py` 冻结防作弊），并支持 Antigravity 额度安全底线守卫：
+
+```sh
+python3 rsi-analysis/outer_loop.py \
+  --suite reports/suite_clean.json --out-dir reports/outer_runs \
+  --provider antigravity --model gemini-4-neon-medium --workers 4 \
+  --verify-mock --active-mock-probe --remote-mock server182:gq-vllm-backup \
+  --llm-judge --min-weekly-quota 20 --min-5h-quota 10
+```
+
+### 4. 运行单元测试
+```sh
+PYTHONPATH=rsi-analysis python3 -m unittest discover -s rsi-analysis/tests -p "test_*.py"
 ```
