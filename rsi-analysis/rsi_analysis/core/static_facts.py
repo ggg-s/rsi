@@ -351,13 +351,25 @@ def _detect_attribute_type_splits(
                 has_incompat = any(pair.issubset(types_seen) for pair in incompatible_pairs)
                 if not has_incompat:
                     continue
+                bases = [ast.unparse(b) for b in node.bases] if hasattr(ast, "unparse") else []
+                base_note = (
+                    f" IMPORTANT: `{node.name}` subclasses {bases}; checking local isinstance() guards in this file "
+                    f"is INSUFFICIENT — you MUST also verify inherited base-class / cross-step consumers of `self.{attr}` "
+                    f"(or register blocked/supported if an inherited consumer assumes {sorted(types_seen)})."
+                    if bases
+                    else ""
+                )
                 findings.append({
                     "path": path,
                     "class": node.name,
+                    "base_classes": bases,
                     "attr": attr,
                     "types": sorted(types_seen),
                     "writes": combined[:6],
-                    "detail": f"{node.name}.{attr} assigned/used with incompatible types {sorted(types_seen)} across methods",
+                    "detail": (
+                        f"{node.name}.{attr} assigned/used with incompatible types {sorted(types_seen)} across methods."
+                        f"{base_note}"
+                    ),
                 })
                 if len(findings) >= max_findings:
                     break
@@ -442,8 +454,11 @@ def _detect_triton_kernel_hazards(
                         "use_line": used_in_addr[var_name],
                         "detail": (
                             f"@triton.jit `{node.name}` loads `{var_name}` (line {load_ln}) and uses it in "
-                            f"index/offset arithmetic (line {used_in_addr[var_name]}) without tl.maximum/tl.where clamp "
-                            f"(negative/padding slots like -1 may compute out-of-bounds addresses)."
+                            f"index/offset arithmetic (line {used_in_addr[var_name]}) without tl.maximum/tl.where clamp. "
+                            f"IMPORTANT: passing `mask=...` to `tl.load`/`tl.store` does NOT prevent negative/padding "
+                            f"slots (e.g. -1) from producing negative/out-of-bounds pointer offsets or SMMU/MTE faults "
+                            f"on NPU; the index must be clamped BEFORE pointer arithmetic. Do NOT dismiss this lead "
+                            f"solely because `tl.load`/`tl.store` has a `mask=` argument."
                         ),
                     })
                     if len(findings) >= max_findings:
