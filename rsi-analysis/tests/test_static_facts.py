@@ -126,6 +126,33 @@ class StaticFactsTest(unittest.TestCase):
         self.assertIn("bad", names)
         self.assertNotIn("good", names)
 
+    def test_compiled_kernel_arity_mismatch_detected(self) -> None:
+        bad_src = (
+            "import triton\n"
+            "class Plan:\n"
+            "    def prepare(self, a, b, c):\n"
+            "        self._compiled = copy_kernel[(1,)](a, b, c, BLOCK_SIZE=8192)\n"
+            "    def run(self, a, b, c):\n"
+            "        self._compiled[(4,)](a, b, c)\n"
+        )
+        good_src = (
+            "import triton\n"
+            "class Plan:\n"
+            "    def prepare(self, a, b, c):\n"
+            "        self._compiled = copy_kernel[(1,)](a, b, c, BLOCK_SIZE=8192)\n"
+            "        self._consts = (8192,) if 'constexpr' in self._compiled.src.signature.values() else ()\n"
+            "    def run(self, a, b, c):\n"
+            "        self._compiled[(4,)](a, b, c, *self._consts)\n"
+        )
+        repo = _FakeRepo({"pkg/bad.py": bad_src, "pkg/good.py": good_src})
+        comp = _FakeComparison({})
+        facts_bad = extract_pr_static_facts(repo, comp, ["pkg/bad.py"])
+        facts_good = extract_pr_static_facts(repo, comp, ["pkg/good.py"])
+        self.assertIn("triton_kernel_hazards", facts_bad)
+        self.assertEqual(facts_bad["triton_kernel_hazards"][0]["kind"], "compiled_kernel_arity_mismatch")
+        self.assertEqual(facts_bad["triton_kernel_hazards"][0]["dropped_kwargs"], ["BLOCK_SIZE"])
+        self.assertNotIn("triton_kernel_hazards", facts_good)
+
 
 if __name__ == "__main__":
     unittest.main()

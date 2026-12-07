@@ -520,10 +520,24 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             symptom=symptom,
             changed_paths=active_changed if comparison else (),
         )
+        # Also promote orthogonal cross-cutting dimensions deterministically when AST static facts
+        # detect a concrete cross-cutting hazard in the PR diff (without bloating ordinary PRs).
+        fact_driven_cc: list[str] = []
+        if static_program_facts.get("collective_asymmetry_hazards"):
+            fact_driven_cc.append("cross_replica_sync")
+        if static_program_facts.get("triton_kernel_hazards"):
+            fact_driven_cc.append("execution_mode_parity")
+        if static_program_facts.get("attribute_type_splits"):
+            fact_driven_cc.append("async_step_handoff")
+        for dim in fact_driven_cc:
+            if dim not in active_cc:
+                active_cc.append(dim)
+
         # Activate orthogonal cross-cutting phases as mandatory rotation/convergence phases
-        # whenever a deployment scenario or runtime symptom is supplied.
-        enforce_cc = bool(scenario or symptom) and bool(active_cc)
-        active_phases = list(LIFECYCLE_PHASES) + (active_cc if enforce_cc else [])
+        # whenever a deployment scenario, runtime symptom, or concrete cross-cutting AST fact is present.
+        required_cc = active_cc if (scenario or symptom) else fact_driven_cc
+        enforce_cc = bool(required_cc)
+        active_phases = list(LIFECYCLE_PHASES) + (required_cc if enforce_cc else [])
         active_phase_map = {p: ALL_PHASES[p] for p in active_phases}
         topo_leads = topology_leads(sources, active_cc) if active_cc else {}
         effective_mode = "incident_attribution" if symptom else investigation_mode
@@ -552,7 +566,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             **({"topology_leads": topo_leads} if topo_leads else {}),
             "lifecycle_phases": active_phase_map,
             "active_phases": active_phases,
-            **({"required_cross_cutting_phases": active_cc} if enforce_cc else {}),
+            **({"required_cross_cutting_phases": required_cc} if enforce_cc else {}),
             "handoff_guide": {phase: phase_guide(phase) for phase in active_phases},
             "analysis_methods": method_summaries,
             "community_lookup": {"enabled": community.enabled, "repositories": community.repositories,
@@ -564,7 +578,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             investigation_mode=effective_mode,
             scenario=scenario,
             symptom=symptom,
-            active_cross_cutting=active_cc if enforce_cc else (),
+            active_cross_cutting=required_cc if enforce_cc else (),
         )
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,

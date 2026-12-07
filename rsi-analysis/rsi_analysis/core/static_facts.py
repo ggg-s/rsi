@@ -464,6 +464,66 @@ def _detect_triton_kernel_hazards(
                     if len(findings) >= max_findings:
                         break
 
+        # General AST check: cached compiled-kernel relaunch arity/constexpr parity.
+        # When `target = kernel[grid](*pos, KEY=val)` caches a compiled launcher and later
+        # calls `target[grid](*relaunch_pos)` dropping keyword/constexpr args without
+        # adapting via `.signature` or starred `*args`, runtime ABI/arity can mismatch.
+        def _target_key(node: ast.AST) -> str | None:
+            if isinstance(node, ast.Name):
+                return node.id
+            if isinstance(node, ast.Attribute):
+                return f".{node.attr}"
+            return None
+
+        cached_launches: dict[str, dict[str, Any]] = {}
+        file_checks_signature = ".signature" in src
+        for sub in ast.walk(tree):
+            if isinstance(sub, (ast.Assign, ast.AnnAssign)):
+                val = sub.value
+                if (
+                    isinstance(val, ast.Call)
+                    and isinstance(val.func, ast.Subscript)
+                    and val.keywords
+                ):
+                    targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                    for tgt in targets:
+                        tkey = _target_key(tgt)
+                        if tkey:
+                            cached_launches[tkey] = {
+                                "line": getattr(sub, "lineno", 0),
+                                "pos_count": len(val.args),
+                                "kw_names": [k.arg for k in val.keywords if k.arg],
+                            }
+        if cached_launches and not file_checks_signature:
+            for sub in ast.walk(tree):
+                if not (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Subscript)):
+                    continue
+                callee_key = _target_key(sub.func.value)
+                if not callee_key or callee_key not in cached_launches:
+                    continue
+                if any(isinstance(a, ast.Starred) for a in sub.args) or sub.keywords:
+                    continue
+                init_info = cached_launches[callee_key]
+                expected_total = init_info["pos_count"] + len(init_info["kw_names"])
+                if len(sub.args) < expected_total:
+                    findings.append({
+                        "kind": "compiled_kernel_arity_mismatch",
+                        "path": path,
+                        "target": callee_key,
+                        "warmup_line": init_info["line"],
+                        "relaunch_line": getattr(sub, "lineno", 0),
+                        "dropped_kwargs": init_info["kw_names"],
+                        "detail": (
+                            f"`{callee_key}` is compiled at line {init_info['line']} with "
+                            f"{init_info['pos_count']} positional + keyword/constexpr arg(s) {init_info['kw_names']}, "
+                            f"but directly relaunched at line {getattr(sub, 'lineno', 0)} with only "
+                            f"{len(sub.args)} positional arg(s) and no `.signature` ABI adaptation; "
+                            f"verify whether the compiled launcher retains constexpr slots in its runtime ABI."
+                        ),
+                    })
+                    if len(findings) >= max_findings:
+                        break
+
     return findings
 
 
@@ -514,7 +574,7 @@ def _detect_context_guard_hazards(
 
 
 _COLLECTIVE_CALL_RE = re.compile(
-    r"\b(?:all_reduce|all_gather|reduce_scatter|all_to_all|broadcast|barrier|"
+    r"\b(?:maybe_all_reduce|all_reduce|all_gather|reduce_scatter|all_to_all|broadcast|barrier|"
     r"tensor_model_parallel_all_reduce|tensor_model_parallel_all_gather|"
     r"dp_all_reduce|ep_all_to_all)\b"
 )
