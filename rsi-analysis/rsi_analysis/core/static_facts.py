@@ -513,6 +513,77 @@ def _detect_context_guard_hazards(
     return findings
 
 
+_COLLECTIVE_CALL_RE = re.compile(
+    r"\b(?:all_reduce|all_gather|reduce_scatter|all_to_all|broadcast|barrier|"
+    r"tensor_model_parallel_all_reduce|tensor_model_parallel_all_gather|"
+    r"dp_all_reduce|ep_all_to_all)\b"
+)
+_DYNAMIC_PER_RANK_COND_RE = re.compile(
+    r"\b(?:num_tokens|num_reqs|num_scheduled|is_prefill|is_decode|has_prefill|"
+    r"skip|empty|cudagraph|aclgraph|draft|spec|batch|len\()\b",
+    re.I,
+)
+
+
+def _detect_collective_asymmetry_hazards(
+    read_text,
+    read_diff,
+    changed_py: list[str],
+    *,
+    max_findings: int = 6,
+) -> list[dict[str, Any]]:
+    """Detect collective communication calls guarded by per-rank dynamic conditions (DP/EP deadlock risk)."""
+    findings: list[dict[str, Any]] = []
+    for path in changed_py:
+        if len(findings) >= max_findings:
+            break
+        src = read_text(path)
+        if not src or not _COLLECTIVE_CALL_RE.search(src):
+            continue
+        changed_lines = _extract_changed_line_numbers(read_diff(path) or "")
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            f_start = getattr(node, "lineno", 0)
+            f_end = getattr(node, "end_lineno", f_start)
+            if changed_lines and not any(f_start <= ln <= f_end for ln in changed_lines):
+                continue
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.If):
+                    continue
+                cond_txt = ast.unparse(sub.test) if hasattr(ast, "unparse") else ""
+                if not _DYNAMIC_PER_RANK_COND_RE.search(cond_txt):
+                    continue
+                body_txt = "\n".join(ast.unparse(s) for s in sub.body) if hasattr(ast, "unparse") else ""
+                else_txt = "\n".join(ast.unparse(s) for s in sub.orelse) if hasattr(ast, "unparse") else ""
+                body_ops = sorted(set(_COLLECTIVE_CALL_RE.findall(body_txt)))
+                else_ops = sorted(set(_COLLECTIVE_CALL_RE.findall(else_txt)))
+                if body_ops != else_ops and (body_ops or else_ops):
+                    findings.append({
+                        "kind": "asymmetric_collective_branch",
+                        "path": path,
+                        "function": node.name,
+                        "line": getattr(sub, "lineno", f_start),
+                        "condition": cond_txt[:120],
+                        "then_collectives": body_ops,
+                        "else_collectives": else_ops,
+                        "detail": (
+                            f"`{node.name}` (line {getattr(sub, 'lineno', f_start)}) gates collective op(s) "
+                            f"{body_ops or else_ops} behind per-rank dynamic condition `{cond_txt[:80]}` "
+                            f"with asymmetric branches (then={body_ops}, else={else_ops}); verify whether "
+                            f"active vs idle/dummy ranks in DP/EP can diverge and hang."
+                        ),
+                    })
+                    if len(findings) >= max_findings:
+                        break
+    return findings
+
+
 def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[str, Any]:
     """Extract deterministic AST static program facts for a PR diff (zero LLM cost)."""
     changed_py = [p for p in changed_paths if p.endswith(".py")][:40]
@@ -561,6 +632,7 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
     attr_splits = _detect_attribute_type_splits(_read_text, _read_diff, changed_py)
     triton_hazards = _detect_triton_kernel_hazards(_read_text, changed_py)
     ctx_hazards = _detect_context_guard_hazards(_read_text, _read_diff, changed_py)
+    coll_hazards = _detect_collective_asymmetry_hazards(_read_text, _read_diff, changed_py)
 
     facts: dict[str, Any] = {}
     if import_cycles:
@@ -571,4 +643,6 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
         facts["triton_kernel_hazards"] = triton_hazards
     if ctx_hazards:
         facts["context_guard_hazards"] = ctx_hazards
+    if coll_hazards:
+        facts["collective_asymmetry_hazards"] = coll_hazards
     return facts

@@ -9,7 +9,7 @@ import tempfile
 import time
 from collections import Counter, deque
 
-from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, call_chain, items, text_field
+from rsi_analysis.core.lifecycle import ALL_PHASES, LIFECYCLE_PHASES, call_chain, items, text_field
 from rsi_analysis.core.evidence_protocol import behavior_line, canonical_reference, normalize_record
 
 
@@ -58,9 +58,10 @@ def observed_reads(sources, value):
 class WorkRotation:
     """Alternate pending phases and issues while the model chooses source locations."""
 
-    def __init__(self, saved=None):
+    def __init__(self, saved=None, phases=None):
         saved = saved or {}
-        self.phases = deque(saved.get("phases", LIFECYCLE_PHASES))
+        default_phases = list(phases) if phases else list(LIFECYCLE_PHASES)
+        self.phases = deque(saved.get("phases", default_phases))
         self.issues = deque(saved.get("issues", []))
         self.last_kind = saved.get("last_kind", "issue")
 
@@ -155,7 +156,7 @@ def blocker(value):
 
 
 def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
-    if not isinstance(raw, dict) or raw.get("phase") not in LIFECYCLE_PHASES:
+    if not isinstance(raw, dict) or raw.get("phase") not in ALL_PHASES:
         raise ValueError("Use a known lifecycle phase")
     status = raw.get("status")
     if status not in (ISSUE_STATES if issue else COVERAGE_STATES):
@@ -191,6 +192,8 @@ def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
             if attr not in ("introduced_by_pr", "amplified_by_pr", "pre_existing"):
                 raise ValueError("attribution must be introduced_by_pr, amplified_by_pr or pre_existing")
             row["attribution"] = attr
+        if raw.get("explains_symptom") not in (None, ""):
+            row["explains_symptom"] = text_field(raw["explains_symptom"], "explains_symptom")
     else:
         row["boundaries"] = [text_field(entry, "boundary") for entry in
                              items(raw.get("boundaries", []), "boundaries", minimum=int(status == "checked"), maximum=16)]
@@ -521,13 +524,16 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     repositories = sources.repositories
     fingerprints = {name: repo.commit for name, repo in repositories.items()}
     scope = {key: context.get(key) for key in ("scenario", "scope", "comparison")}
+    active_phases = list(context.get("active_phases") or LIFECYCLE_PHASES)
+    required_cc = set(context.get("required_cross_cutting_phases") or ())
+    symptom_text = str(context.get("symptom") or "").strip()
     histories = {}
     feedback = {}
     total_calls = calls = errors = transport_errors = 0
     tool_history = {}
     repeated_rounds = 0
     stagnant_rounds = 0
-    rotation = WorkRotation()
+    rotation = WorkRotation(phases=active_phases)
     work_history = []
     evidence_history, observations, item_feedback = {}, {}, {}
     repair_focus, repair_streak = None, 0
@@ -623,7 +629,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
 
     def result(status, review=None, reason=None):
         counts = Counter(row["status"] for row in issues.values())
-        rows = [coverage.get(phase, {"phase": phase, "status": "unexamined"}) for phase in LIFECYCLE_PHASES]
+        rows = [coverage.get(phase, {"phase": phase, "status": "unexamined"}) for phase in active_phases]
         incomplete = any(row["status"] in ("blocked", "open", "unexamined") for row in rows)
         inspected = {name: sorted({row["path"] for row in repo.reads.values()}) for name, repo in repositories.items()}
         return {
@@ -666,16 +672,43 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             **({"interruption_reason": reason} if reason else {}),
         }
 
+    def _has_symptom_explanation(arguments=None) -> bool:
+        if not symptom_text:
+            return True
+        if any(
+            row["status"] in ("supported", "blocked") and bool(row.get("explains_symptom"))
+            for row in issues.values()
+        ):
+            return True
+        if isinstance(arguments, dict) and str(arguments.get("symptom_resolution") or "").strip():
+            return True
+        return False
+
     def complete(arguments):
         pending = [row["id"] for row in issues.values() if row["status"] == "open"]
-        unexamined = [phase for phase in LIFECYCLE_PHASES
+        unexamined = [phase for phase in active_phases
                       if phase not in coverage or coverage[phase]["status"] == "open"]
         if pending or unexamined:
             raise ValueError(f"Continue investigation. Open issues: {pending}. Open or unexamined phases: {unexamined}")
-        final = items(arguments.get("coverage_review"), "coverage_review", minimum=len(LIFECYCLE_PHASES),
-                      maximum=len(LIFECYCLE_PHASES))
-        if any(not isinstance(row, dict) for row in final) or {row.get("phase") for row in final} != set(LIFECYCLE_PHASES):
-            raise ValueError("Final coverage_review must account for each lifecycle phase once")
+        unverified_cc = [
+            phase for phase in required_cc
+            if phase in coverage and coverage[phase]["status"] == "not_applicable" and not coverage[phase].get("evidence")
+        ]
+        if unverified_cc:
+            raise ValueError(
+                f"Required cross-cutting dimension(s) {unverified_cc} cannot be marked not_applicable without "
+                "source-backed evidence verifying equivalent paths (e.g. active rank vs dummy_run, eager vs graph, step t vs t+1)."
+            )
+        if not _has_symptom_explanation(arguments):
+            raise ValueError(
+                "Incident attribution mode (--symptom) cannot converge until at least one supported/blocked issue "
+                "includes explains_symptom explaining how it causes the reported symptom (or provide a source-verified "
+                "symptom_resolution explaining why no in-tree defect accounts for it)."
+            )
+        final = items(arguments.get("coverage_review"), "coverage_review", minimum=len(active_phases),
+                      maximum=max(len(active_phases), 9))
+        if any(not isinstance(row, dict) for row in final) or {row.get("phase") for row in final} != set(active_phases):
+            raise ValueError("Final coverage_review must account for each active lifecycle phase once")
         return [{"phase": row["phase"], "observation": text_field(row.get("observation"), "final coverage observation")}
                 for row in final]
 
@@ -691,13 +724,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             all_issues_decided = all(row["status"] != "open" for row in issues.values())
             all_phases_accounted = all(
                 phase in coverage and coverage[phase]["status"] != "open"
-                for phase in LIFECYCLE_PHASES
+                for phase in active_phases
             )
             has_pending_errors = any(pending.get("update_errors") for pending in item_feedback.values())
-            if all_issues_decided and all_phases_accounted and not has_pending_errors:
+            if all_issues_decided and all_phases_accounted and not has_pending_errors and _has_symptom_explanation():
                 review = [
                     {"phase": phase, "observation": coverage[phase]["observation"]}
-                    for phase in LIFECYCLE_PHASES
+                    for phase in active_phases
                 ]
                 persist()
                 return result("converged", review=review)

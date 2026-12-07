@@ -11,6 +11,15 @@ LIFECYCLE_PHASES = {
     "response_cleanup": "响应与清理",
 }
 
+# Orthogonal cross-cutting system dimensions activated on demand by topology/scenario/symptom/diff.
+CROSS_CUTTING_PHASES = {
+    "cross_replica_sync": "跨副本与集合通信一致性",
+    "execution_mode_parity": "执行态与图编译等价性",
+    "async_step_handoff": "跨步异步与状态机交接",
+}
+
+ALL_PHASES = {**LIFECYCLE_PHASES, **CROSS_CUTTING_PHASES}
+
 # Reading prompts for a handoff. The model chooses the route and can use any method.
 PHASE_GUIDES = {
     "ingress": ("请求进入调度前，身份、长度和结束条件由谁转换或校验？", ["producer_consumer", "state_transitions"]),
@@ -19,7 +28,65 @@ PHASE_GUIDES = {
     "kv_transfer": ("谁把传输成功或部分失败映射回同一请求的块，何时允许消费？", ["participant_consistency", "producer_consumer", "event_ordering"]),
     "decode": ("首个或后续解码步实际读哪一代 KV、哪个有效位置？", ["producer_consumer", "ownership"]),
     "response_cleanup": ("最后输出、取消、迟到回调分别由谁收尾，何时允许资源复用？", ["state_transitions", "ownership", "event_ordering"]),
+    "cross_replica_sync": (
+        "同一 step 内不同并行副本（有活 rank vs dummy_run 空转、prefill vs decode、DP/EP/TP/PP）发起的集合通信"
+        "（all_reduce/all_gather/reduce_scatter/all_to_all/broadcast）次数、顺序、形状与条件守卫是否严格对称？",
+        ["participant_consistency", "event_ordering", "state_transitions"],
+    ),
+    "execution_mode_parity": (
+        "eager、ACL/CUDA Graph capture/replay、torch.compile/piecewise 与 padding/dummy 路径在 ForwardContext、"
+        "缓冲区形状、无效/负槽位（如 -1）与状态副作用上是否严格等价？",
+        ["producer_consumer", "state_transitions", "ownership"],
+    ),
+    "async_step_handoff": (
+        "跨步异步调度（Step t -> Step t+1）、抢占、跳过（skip/fallback）或早退时，持久化状态类型/形状、"
+        "异步流事件同步与物理块复用时机是否一致？",
+        ["state_transitions", "event_ordering", "ownership"],
+    ),
 }
+
+_CROSS_REPLICA_TEXT_RE = re.compile(
+    r"(?:--data-parallel-size\s+(?:[2-9]|\d{2,})|data_parallel_size\s*[=:]\s*(?:[2-9]|\d{2,})|"
+    r"--enable-expert-parallel|expert_parallel|dp_size\s*[=:]\s*(?:[2-9]|\d{2,})|"
+    r"--tensor-parallel-size\s+(?:[2-9]|\d{2,})|--pipeline-parallel-size\s+(?:[2-9]|\d{2,})|"
+    r"\b(?:all_reduce|all_gather|reduce_scatter|all_to_all|hccl|nccl|dummy_run|deadlock|hang|挂死|卡死|多卡|跨\s*rank)\b)",
+    re.I,
+)
+_EXEC_MODE_TEXT_RE = re.compile(
+    r"(?:FULL_DECODE_ONLY|FULL_AND_PIECEWISE|PIECEWISE|cudagraph|aclgraph|acl_graph|"
+    r"torch\.compile|compilation|triton|enforce[-_]eager|dspark|dflash)",
+    re.I,
+)
+_ASYNC_STEP_TEXT_RE = re.compile(
+    r"(?:--async-scheduling|async_scheduling|kv_offload|SIMPLE_KV_OFFLOAD|offload|"
+    r"preempt|speculative|spec_decode|draft|dspark|dflash|\bmtp\b|抢占|异步调度)",
+    re.I,
+)
+
+_CROSS_REPLICA_PATH_CUES = ("distributed/", "parallel", "fused_moe", "eplb", "comm", "dummy_run", "model_runner")
+_EXEC_MODE_PATH_CUES = ("compilation/", "acl_graph", "cudagraph", "triton/", "spec_decode/", "attention/")
+_ASYNC_STEP_PATH_CUES = ("model_runner", "scheduler", "offload", "spec_decode/", "kv_cache")
+
+
+def active_cross_cutting_phases(*, scenario=None, symptom=None, changed_paths=()) -> list[str]:
+    """Select orthogonal cross-cutting dimensions activated by topology, symptom, or changed paths."""
+    blob = "\n".join(str(x) for x in (scenario or "", symptom or "") if x)
+    paths_low = [str(p).lower() for p in (changed_paths or ())]
+    active: list[str] = []
+
+    if _CROSS_REPLICA_TEXT_RE.search(blob) or any(
+        any(cue in p for cue in _CROSS_REPLICA_PATH_CUES) for p in paths_low
+    ):
+        active.append("cross_replica_sync")
+    if _EXEC_MODE_TEXT_RE.search(blob) or any(
+        any(cue in p for cue in _EXEC_MODE_PATH_CUES) for p in paths_low
+    ):
+        active.append("execution_mode_parity")
+    if _ASYNC_STEP_TEXT_RE.search(blob) or any(
+        any(cue in p for cue in _ASYNC_STEP_PATH_CUES) for p in paths_low
+    ):
+        active.append("async_step_handoff")
+    return active
 
 
 def phase_guide(phase):

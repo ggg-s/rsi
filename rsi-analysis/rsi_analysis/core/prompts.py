@@ -127,12 +127,45 @@ BROAD_BLIND_DIRECTIVE = (
     "the current phase (or mark them not_applicable with a brief code-backed note).\n"
 )
 
+CROSS_CUTTING_DIRECTIVE = (
+    "\n\n## Orthogonal Cross-Cutting System Invariants Directive\n"
+    "One or more orthogonal cross-cutting dimensions have been activated by the deployment topology "
+    "or runtime symptom (`cross_replica_sync`, `execution_mode_parity`, `async_step_handoff`). "
+    "Do NOT treat this as a single-request, single-replica scan:\n"
+    "1. `cross_replica_sync`: pair active ranks (normal prefill/decode/propose) against idle/padded "
+    "ranks (`dummy_run`, `_skip_drafting`, zero-token steps) and verify that every collective "
+    "(`all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `broadcast`) matches in call count, "
+    "order, shape, and guard condition across all ranks in the DP/EP/TP/PP group.\n"
+    "2. `execution_mode_parity`: compare `eager` vs `ACL/CUDA Graph capture/replay` vs `torch.compile/piecewise` "
+    "vs padded/dummy paths for `ForwardContext` availability, negative/padding slots (`-1`), and state side effects.\n"
+    "3. `async_step_handoff`: trace Step t -> Step t+1 state handoffs under async scheduling, preemption, "
+    "skip/fallback, and offload DMA synchronization to ensure persistent state types, counts, and block reuse "
+    "never corrupt the next step.\n"
+    "4. Use `topology_leads` to inspect worker/model_runner/graph/collective files directly; required "
+    "cross-cutting dimensions cannot be dismissed as `not_applicable` without source-backed evidence.\n"
+)
+
+INCIDENT_ATTRIBUTION_DIRECTIVE = (
+    "\n\n## Incident Attribution Directive (symptom-driven root-cause mode)\n"
+    "A concrete runtime symptom / incident description was supplied in `symptom`. Your primary goal "
+    "is **root-cause attribution**, NOT generic scanning:\n"
+    "1. Anchor every hypothesis on how the code can produce the exact observed symptom (affected ranks, "
+    "timeline/hang/crash mode, stack trace, or silent misbehavior) under the given topology.\n"
+    "2. Any issue that accounts for the incident MUST include a non-empty `explains_symptom` field "
+    "mapping the code mechanism directly to the observed symptom.\n"
+    "3. The controller will reject convergence until at least one `supported` or `blocked` issue "
+    "explains the symptom (or you provide a source-verified `symptom_resolution` proving why no "
+    "in-tree defect can produce it).\n"
+)
+
 
 def build_investigation_prompt(
     base_prompt: str,
     *,
     investigation_mode: str,
     scenario: str | None = None,
+    symptom: str | None = None,
+    active_cross_cutting: list[str] | tuple[str, ...] = (),
 ) -> str:
     """Compose the full investigation system prompt from converge.md plus mode directives."""
     prompt = base_prompt
@@ -142,4 +175,8 @@ def build_investigation_prompt(
         prompt += TARGETED_SCENARIO_DIRECTIVE
     elif investigation_mode == "broad_blind":
         prompt += BROAD_BLIND_DIRECTIVE
+    if active_cross_cutting:
+        prompt += CROSS_CUTTING_DIRECTIVE
+    if symptom:
+        prompt += INCIDENT_ATTRIBUTION_DIRECTIVE
     return prompt

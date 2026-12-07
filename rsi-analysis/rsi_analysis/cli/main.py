@@ -21,11 +21,22 @@ from rsi_analysis.models.codex_model import CodexModel
 from rsi_analysis.evolution.community import Community, DEFAULT_REPOSITORIES
 from rsi_analysis.evolution.community_followup import investigate_community
 from rsi_analysis.core.convergence import ModelServiceError, decode_action, evidence_excerpt, investigate
-from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, call_chain, items, lifecycle_plan, phase_guide, report_plan, stage_coverage, text_field
+from rsi_analysis.core.lifecycle import (
+    ALL_PHASES,
+    LIFECYCLE_PHASES,
+    active_cross_cutting_phases,
+    call_chain,
+    items,
+    lifecycle_plan,
+    phase_guide,
+    report_plan,
+    stage_coverage,
+    text_field,
+)
 from rsi_analysis.core.lifecycle_survey import survey_lifecycle
 from rsi_analysis.evolution.method_library import MethodLibrary
 from rsi_analysis.core.model_context import INVESTIGATION_TOOL, compact_messages
-from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads
+from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, topology_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from rsi_analysis.core.prompts import build_investigation_prompt
 from rsi_analysis.core.static_facts import extract_pr_static_facts
@@ -315,7 +326,7 @@ def merge_stage_reviews(saved, incoming):
     return [*reviews, *(review for stage, review in saved.items() if stage not in updated)]
 
 
-def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=None, previous_release=None,
+def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, symptom=None, base=None, previous_release=None,
             community=None, library=None, max_seconds=None, max_stagnant_rounds=None,
             checkpoint=None, resume=False, legacy_fixed_rounds=False, pr_metadata=None,
             model_factory=None, _shard_scope=None):
@@ -328,7 +339,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
     offered_patterns = {}
 
     def phase_context(phase):
-        if phase not in LIFECYCLE_PHASES:
+        if phase not in ALL_PHASES:
             raise ValueError("Use a phase from lifecycle_phases")
         relevant = [p for p in patterns if phase in p["phases"]]
         offered_patterns[phase] = [p["id"] for p in relevant]
@@ -500,9 +511,22 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
                 static_program_facts = extract_pr_static_facts(repo, comparison, active_changed)
             except Exception:
                 static_program_facts = {}
+        active_cc = active_cross_cutting_phases(
+            scenario=scenario,
+            symptom=symptom,
+            changed_paths=active_changed if comparison else (),
+        )
+        # Activate orthogonal cross-cutting phases as mandatory rotation/convergence phases
+        # whenever a deployment scenario or runtime symptom is supplied.
+        enforce_cc = bool(scenario or symptom) and bool(active_cc)
+        active_phases = list(LIFECYCLE_PHASES) + (active_cc if enforce_cc else [])
+        active_phase_map = {p: ALL_PHASES[p] for p in active_phases}
+        topo_leads = topology_leads(sources, active_cc) if active_cc else {}
+        effective_mode = "incident_attribution" if symptom else investigation_mode
         context = {
             "scenario": scenario,
-            "investigation_mode": investigation_mode,
+            **({"symptom": symptom} if symptom else {}),
+            "investigation_mode": effective_mode,
             "scope": "joint_runtime" if upstream else "target_snapshot",
             "snapshots": snapshots,
             "comparison": comparison.description if comparison else None,
@@ -521,8 +545,11 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
             "candidate_paths": candidates,
             "contract_leads": {} if investigation_mode == "pr_diff" else contract_leads(repo, changed_set),
             **({"scenario_leads": scenario_leads(sources, scenario)} if scenario else {}),
-            "lifecycle_phases": LIFECYCLE_PHASES,
-            "handoff_guide": {phase: phase_guide(phase) for phase in LIFECYCLE_PHASES},
+            **({"topology_leads": topo_leads} if topo_leads else {}),
+            "lifecycle_phases": active_phase_map,
+            "active_phases": active_phases,
+            **({"required_cross_cutting_phases": active_cc} if enforce_cc else {}),
+            "handoff_guide": {phase: phase_guide(phase) for phase in active_phases},
             "analysis_methods": method_summaries,
             "community_lookup": {"enabled": community.enabled, "repositories": community.repositories,
                                  "public_queries": community.public_queries},
@@ -530,8 +557,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, base=N
         extra_tools["get_evidence"] = lambda read_id, start, end: evidence_excerpt(sources, read_id, start, end)
         converge_prompt = build_investigation_prompt(
             (RESOURCES_DIR / "converge.md").read_text(encoding="utf-8"),
-            investigation_mode=investigation_mode,
+            investigation_mode=effective_mode,
             scenario=scenario,
+            symptom=symptom,
+            active_cross_cutting=active_cc if enforce_cc else (),
         )
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
@@ -887,6 +916,7 @@ def main():
     parser.add_argument("--upstream", help="Matching upstream Git repository or extracted source directory")
     parser.add_argument("--upstream-ref", help="Matching upstream Git ref (omit for exports; Git default: HEAD)")
     parser.add_argument("--scenario", help="Deployment settings or behavior to investigate")
+    parser.add_argument("--symptom", help="Observed runtime symptom / incident / stack trace (text or @file) for incident attribution mode")
     parser.add_argument("--community", choices=("online", "off"), default="online", help="On-demand community fix lookup (default: online)")
     parser.add_argument("--community-repo", action="append", help="Searchable GitHub owner/repository (repeatable)")
     parser.add_argument("--community-budget", type=int, default=12, help="GitHub HTTP request budget per analysis (default: 12)")
@@ -983,10 +1013,14 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
 
     model = make_model()
     scenario = text_field(args.scenario, "scenario") if args.scenario is not None else None
+    raw_symptom = getattr(args, "symptom", None)
+    if isinstance(raw_symptom, str) and raw_symptom.startswith("@"):
+        raw_symptom = Path(raw_symptom[1:]).read_text(encoding="utf-8", errors="replace").strip()
+    symptom = text_field(raw_symptom, "symptom") if raw_symptom else None
     library = MethodLibrary(RESOURCES_DIR / "methods.json", args.methods_store)
     community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget,
                           args.community == "online", public_queries=args.community_public_queries)
-    report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, base=args.base,
+    report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, symptom=symptom, base=args.base,
                      previous_release=args.previous_release, community=community, library=library,
                      max_seconds=args.max_seconds or None,
                      max_stagnant_rounds=args.max_stagnant_rounds or None,

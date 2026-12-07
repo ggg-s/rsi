@@ -108,6 +108,51 @@ def scenario_leads(sources, scenario, limit=12):
     return [entry for _, entry in scored[:limit]]
 
 
+_TOPOLOGY_LEAD_PATTERNS = {
+    "cross_replica_sync": r"def\s+dummy_run|all_reduce|all_gather|all_to_all|dp_metadata|data_parallel_size",
+    "execution_mode_parity": r"class\s+ACLGraphWrapper|class\s+CUDAGraphWrapper|FULL_DECODE_ONLY|@support_torch_compile|@triton\.jit",
+    "async_step_handoff": r"use_async_scheduling|_skip_drafting|_prepare_input_ids|handle_preemptions|_flush_and_sync_all",
+}
+
+
+def topology_leads(sources, active_cc_phases, limit=12):
+    """Locate worker/model_runner/graph/collective anchor files for activated cross-cutting dimensions."""
+    phases = [p for p in (active_cc_phases or ()) if p in _TOPOLOGY_LEAD_PATTERNS]
+    if not phases:
+        return {}
+    out = {}
+    per_dim = max(3, limit // len(phases))
+    for dim in phases:
+        pat = _TOPOLOGY_LEAD_PATTERNS[dim]
+        scored = []
+        seen = set()
+        for repo_name, repo in sources.repositories.items():
+            if repo_name == "baseline":
+                continue
+            for hit in repo.grep(pat, ["-E"], SOURCE_GLOBS, per_file=2):
+                path = PurePosixPath(hit["path"])
+                preview = hit["preview"].strip()
+                if not is_source_file(path) or preview.startswith(("#", "//", "*")):
+                    continue
+                key = (repo_name, hit["path"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                score = site_score(hit) + (3 if repo_name == "target" else 1)
+                if any(k in hit["path"].lower() for k in ("model_runner", "acl_graph", "speculator", "worker")):
+                    score += 4
+                scored.append((score, {
+                    "repo": repo_name,
+                    "path": hit["path"],
+                    "line": hit["line"],
+                    "preview": preview[:160],
+                }))
+        scored.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
+        if scored:
+            out[dim] = [entry for _, entry in scored[:per_dim]]
+    return out
+
+
 def contract_leads(repo, changed=()):
     patterns = {method: re.compile(pattern, re.I) for method, pattern in METHOD_SIGNALS.items()}
     best = {method: {} for method in patterns}
