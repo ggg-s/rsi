@@ -36,6 +36,7 @@ MOCK_LAYER_ONLY_FILES: frozenset[str] = frozenset({
     "rsi-analysis/rsi_analysis/verification/active_mock_probe.py",
     "rsi-analysis/rsi_analysis/verification/auto_repro.py",
     "rsi-analysis/rsi_analysis/verification/pr_mock_e2e.py",
+    "rsi-analysis/rsi_analysis/verification/vllm_env_adapter.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
 })
@@ -103,6 +104,12 @@ def _build_failure_cases(
                 "rounds": c.get("rounds"),
                 "controller_errors": c.get("controller_errors"),
             }
+            mj = c.get("mechanism_judge")
+            if isinstance(mj, dict) and mj:
+                entry["mechanism_judge"] = {
+                    "verdict": mj.get("verdict"),
+                    "reason": str(mj.get("reason") or "")[:240],
+                }
             if runs_dir is not None and cid:
                 rep_p = runs_dir / f"{cid}_report.json"
                 if rep_p.is_file():
@@ -164,6 +171,7 @@ def _run_suite_in_isolated_worktree(
     remote_workspace_container: str = "/workspace",
     reuse_static_from: Path | None = None,
     llm_judge: bool = False,
+    upstream: Path | None = None,
 ) -> dict:
     """Evaluate a candidate methods_store (+ optional worktree code patch) without touching live repo."""
     if patch_path is None:
@@ -180,6 +188,9 @@ def _run_suite_in_isolated_worktree(
             remote_mock=remote_mock,
             remote_workspace_host=remote_workspace_host,
             remote_workspace_container=remote_workspace_container,
+            reuse_static_from=reuse_static_from,
+            llm_judge=llm_judge,
+            upstream=upstream,
         )["scorecard"]
 
     with TemporaryDirectory(prefix="rsi_outer_wt_") as tmp_dir:
@@ -220,6 +231,8 @@ def _run_suite_in_isolated_worktree(
                 cmd.extend(["--reuse-static-from", str(reuse_static_from)])
             if llm_judge:
                 cmd.append("--llm-judge")
+            if upstream is not None:
+                cmd.extend(["--upstream", str(upstream)])
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=21600)
             if proc.returncode != 0:
                 raise RuntimeError(f"Worktree suite run failed: {proc.stderr[-1000:]}")
@@ -268,6 +281,7 @@ def run_goal_driven_outer_loop(
     remote_workspace_container: str = "/workspace",
     run_tests: bool = True,
     llm_judge: bool = False,
+    upstream: Path | None = None,
     min_weekly_quota_pct: int = 0,
     min_5h_quota_pct: int = 0,
     # Injectable hooks for deterministic unit testing
@@ -317,6 +331,7 @@ def run_goal_driven_outer_loop(
                 remote_workspace_container=remote_workspace_container,
                 reuse_static_from=reuse_static_from,
                 llm_judge=llm_judge,
+                upstream=upstream,
             )
         else:
             scorecard = _run_suite_in_isolated_worktree(
@@ -336,6 +351,7 @@ def run_goal_driven_outer_loop(
                 remote_workspace_container=remote_workspace_container,
                 reuse_static_from=reuse_static_from,
                 llm_judge=llm_judge,
+                upstream=upstream,
             )
             result = {"scorecard": scorecard, "diagnosis": {}}
             diag_path = out_d / "diagnosis.json"
@@ -541,6 +557,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-workspace-container", default="/workspace")
     parser.add_argument("--skip-tests", action="store_true")
     parser.add_argument("--llm-judge", action="store_true", help="Enable frozen offline LLM mechanism-consistency judge against local git Fix PR diff")
+    parser.add_argument("--upstream", type=Path, help="Optional local upstream repository (e.g. sources/vllm) for joint_runtime base-class verification")
     parser.add_argument("--min-weekly-quota", type=int, default=20, help="Stop cleanly before starting a new generation if Antigravity weekly quota falls below this %% (0 to disable, default: 20)")
     parser.add_argument("--min-5h-quota", type=int, default=10, help="Stop cleanly before starting a new generation if Antigravity 5h quota falls below this %% (0 to disable, default: 10)")
     args = parser.parse_args(argv)
@@ -566,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
         remote_workspace_container=args.remote_workspace_container,
         run_tests=not args.skip_tests,
         llm_judge=args.llm_judge,
+        upstream=args.upstream,
         min_weekly_quota_pct=args.min_weekly_quota,
         min_5h_quota_pct=args.min_5h_quota,
     )

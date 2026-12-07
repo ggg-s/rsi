@@ -859,9 +859,10 @@ def diagnose_runs(
 
 
 CODE_EVOLUTION_ALLOWLIST: frozenset[str] = frozenset({
-    # Static analysis & convergence layer
+    # Static analysis, deterministic AST facts & convergence layer
     "rsi-analysis/rsi_analysis/core/prompts.py",
     "rsi-analysis/rsi_analysis/core/convergence.py",
+    "rsi-analysis/rsi_analysis/core/static_facts.py",
     "rsi-analysis/rsi_analysis/inputs/pr_sharding.py",
     "rsi-analysis/rsi_analysis/inputs/pr_input.py",
     "rsi-analysis/rsi_analysis/inputs/paths.py",
@@ -870,6 +871,7 @@ CODE_EVOLUTION_ALLOWLIST: frozenset[str] = frozenset({
     "rsi-analysis/rsi_analysis/verification/active_mock_probe.py",
     "rsi-analysis/rsi_analysis/verification/auto_repro.py",
     "rsi-analysis/rsi_analysis/verification/pr_mock_e2e.py",
+    "rsi-analysis/rsi_analysis/verification/vllm_env_adapter.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/kernel_hostcheck_contracts.py",
     "rsi-mock/mock-runtime/mock_packages/mock_torch_npu/triton_contract_guard.py",
 })
