@@ -416,14 +416,18 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                         shard_ckpt = ckpt_p.with_name(f"{ckpt_p.stem}_{cluster['shard_id']}{ckpt_p.suffix}")
                     with ExitStack() as shard_stack:
                         s_repo = shard_stack.enter_context(
-                            open_repository(repo.source_info["path"], repo.commit, kind=repo.source_info["kind"])
+                            open_repository(
+                                repo.source_info["path"],
+                                None if repo.source_info["kind"] == "directory" else repo.commit,
+                                kind=repo.source_info["kind"],
+                            )
                         )
                         s_up = None
                         if upstream is not None:
                             s_up = shard_stack.enter_context(
                                 open_repository(
                                     upstream.source_info["path"],
-                                    upstream.commit,
+                                    None if upstream.source_info["kind"] == "directory" else upstream.commit,
                                     name="upstream",
                                     kind=upstream.source_info["kind"],
                                 )
