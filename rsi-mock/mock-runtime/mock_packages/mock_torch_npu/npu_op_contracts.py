@@ -259,6 +259,9 @@ def _mark_sem(buf: Any) -> Any:
     惰性 import guard 防循环依赖（两者同进程共享同一集合）。
     """
     try:
+        import torch as _torch
+        if hasattr(_torch, "compiler") and _torch.compiler.is_compiling():
+            return buf
         from .std_op_npu_guard import mark_npu_semantic
         mark_npu_semantic(buf)
     except Exception:  # noqa: BLE001 - 标记失败不影响数值正确性

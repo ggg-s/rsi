@@ -208,8 +208,8 @@ def _arm_geom_deferred_install(ns: dict) -> None:
         if done_struct and done_store:
             builtins.__import__ = orig_import  # ★装完还原，零残留
 
-    def _deferred_import(name, globals_=None, locals_=None, fromlist=(), level=0):
-        mod = orig_import(name, globals_, locals_, fromlist, level)
+    def _deferred_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
+        mod = orig_import(name, globals, locals, fromlist, level)
         try:
             _maybe_finish()
         except Exception:  # noqa: BLE001 - 补装失败绝不影响 import 本身

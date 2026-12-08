@@ -1023,6 +1023,10 @@ def _patch_tensor_factory() -> None:
                         was_npu = True
                     kwargs["device"] = _resolve_npu_device(dev)
                 _drop_pin_memory(kwargs)  # F11：C 侧 PrivateUse1 拦截
+                # TorchDynamo / torch.compile tracing uses FakeTensors without host data_ptr:
+                # bypass KV-lazy/shared-buffer/mark_npu_semantic/ksm side effects during compile.
+                if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+                    return orig_fn(*args, **kwargs)
                 # 档1 KV 半记账（2026-10-26）：KV cache 超大 `torch.zeros(device="npu")`
                 #   不预清零（torch.empty 惰性、物理按写分配；mock 前向不写 KV ⟹ 物理≈0，
                 #   shape/dtype/device 仍完全一致）。结构性判据 = device='npu' 工厂 +

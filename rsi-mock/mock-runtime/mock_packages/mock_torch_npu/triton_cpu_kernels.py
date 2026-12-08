@@ -100,6 +100,8 @@ def _install_addr_registry() -> None:
 
     def _dp(self, *a, **k):
         p = _orig_dp(self, *a, **k)
+        if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+            return p
         try:
             _TENSOR_BY_ADDR[int(p)] = self
         except Exception:  # noqa: BLE001

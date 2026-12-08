@@ -35,6 +35,7 @@ def _run_e2e_phase(
     mock_hardening_root: Path,
     vllm_src: Path,
     result_file: Path,
+    target_entry: str | None = None,
 ) -> dict:
     """Execute `case_script` in a clean subprocess booted with full rsi-mock + real vllm + full PR repo."""
     rsi_analysis_root = Path(__file__).resolve().parents[2]
@@ -226,7 +227,45 @@ try:
 except Exception:
     pass
 ns = runpy.run_path({str(case_script)!r}, run_name="__rsimock_e2e__")
-res = ns["run_e2e"](phase={phase_label!r})
+_tracked_entry = {str(target_entry or "").strip()!r}
+if not _tracked_entry and isinstance(ns.get("ENTRY"), str):
+    _tracked_entry = ns["ENTRY"].strip()
+_target_hits = [0]
+_target_checked = ""
+if (
+    _tracked_entry
+    and _tracked_entry.lower() != "unknown"
+    and "/" not in _tracked_entry
+    and "\\\\" not in _tracked_entry
+    and not _tracked_entry.endswith(".py")
+    and ":" not in _tracked_entry
+):
+    _eparts = [p for p in _tracked_entry.split(".") if p]
+    if len(_eparts) >= 2 and all(p.isidentifier() for p in _eparts):
+        _target_mod_hint = ".".join(_eparts[:-1])
+        _target_fn = _eparts[-1]
+        _target_checked = _tracked_entry
+        import threading as _threading
+        def _entry_profiler(frame, event, arg):
+            if event == "call" and frame.f_code.co_name == _target_fn:
+                _gmod = frame.f_globals.get("__name__", "")
+                if (
+                    _gmod == _target_mod_hint
+                    or _gmod.endswith("." + _target_mod_hint)
+                    or _target_mod_hint.startswith(_gmod + ".")
+                ):
+                    _target_hits[0] += 1
+        sys.setprofile(_entry_profiler)
+        _threading.setprofile(_entry_profiler)
+try:
+    res = ns["run_e2e"](phase={phase_label!r})
+finally:
+    if _target_checked:
+        sys.setprofile(None)
+        _threading.setprofile(None)
+if _target_checked:
+    res["target_entry_checked"] = _target_checked
+    res["target_entry_hits"] = _target_hits[0]
 res["spi_live"] = spi_live
 if _vllm_compat_used:
     res["vllm_compat_shims"] = sorted(set(_vllm_compat_used))
@@ -452,6 +491,7 @@ def run_closed_loop(
     mock_hardening_root: Path,
     vllm_src: Path,
     before_only: bool = False,
+    target_entry: str | None = None,
 ) -> dict:
     from rsi_analysis.verification.vllm_env_adapter import (
         detect_required_vllm_spec,
@@ -486,6 +526,7 @@ def run_closed_loop(
             mock_hardening_root=mock_hardening_root,
             vllm_src=effective_vllm_src,
             result_file=tmp_dir / "before.json",
+            target_entry=target_entry,
         )
 
         if before_only or fix_patch is None:
@@ -519,6 +560,7 @@ def run_closed_loop(
             mock_hardening_root=mock_hardening_root,
             vllm_src=effective_vllm_src,
             result_file=tmp_dir / "after.json",
+            target_entry=target_entry,
         )
 
     gate_summary = _build_gate_json(
@@ -560,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fix-patch", type=Path, default=None)
     parser.add_argument("--gate-out", type=Path, default=None)
     parser.add_argument("--before-only", action="store_true", help="Run only before_fix phase without requiring fix_patch")
+    parser.add_argument("--target-entry", default=None, help="Optional dotted target symbol (module.func) for execution hit-gate tracking")
     parser.add_argument(
         "--mock-runtime-pkgs",
         type=Path,
@@ -583,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
         mock_hardening_root=args.mock_hardening_root,
         vllm_src=args.vllm_src,
         before_only=args.before_only or args.fix_patch is None,
+        target_entry=args.target_entry,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary.get("before_only"):

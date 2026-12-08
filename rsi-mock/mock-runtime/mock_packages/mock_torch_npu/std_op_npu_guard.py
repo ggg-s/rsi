@@ -180,6 +180,24 @@ def is_enforcing() -> bool:
     return _mode() == 1
 
 
+def _is_compiling() -> bool:
+    """Return True during torch.compile / TorchDynamo symbolic tracing.
+
+    Under Dynamo tracing, tensors are FakeTensor/Proxy objects without real
+    host memory addresses and mutating host-side sets (`_MOCK_NPU_STORAGES`)
+    or calling `data_ptr()` breaks graph capture. Compile-time tracing already
+    runs on FakeTensors (zero real CPU compute), so mock big-op guards must
+    transparently pass through to `orig_fn`.
+    """
+    _comp = getattr(torch, "compiler", None)
+    if _comp is not None and hasattr(_comp, "is_compiling"):
+        return bool(_comp.is_compiling())
+    _dyn = getattr(torch, "_dynamo", None)
+    if _dyn is not None and hasattr(_dyn, "is_compiling"):
+        return bool(_dyn.is_compiling())
+    return False
+
+
 def mark_npu_semantic(t: Any) -> None:
     """登记张量为「真机 NPU 语义」（结构性标记，幂等）。
 
@@ -197,6 +215,8 @@ def mark_npu_semantic(t: Any) -> None:
     但 data_ptr 带偏移 ⟹ 只登记 data_ptr 会漏判。故同 raw data_ptr 一并登记
     `untyped_storage().data_ptr()`（基址），view 参与运算仍命中。
     """
+    if _is_compiling():
+        return
     try:
         _MOCK_NPU_STORAGES.add(int(t.data_ptr()))
     except Exception:  # noqa: BLE001 - 非张量/无 storage 忽略
@@ -228,6 +248,8 @@ def model_fwd_depth_exit() -> None:
 
 
 def _is_npu_semantic(t: Any) -> bool:
+    if _is_compiling():
+        return False
     if _MODEL_FWD_DEPTH > 0:
         return True
     try:
@@ -240,6 +262,8 @@ def _is_npu_semantic(t: Any) -> bool:
 
 
 def _has_npu_semantic_arg(args: tuple) -> bool:
+    if _is_compiling():
+        return False
     for a in args:
         if a is None:
             continue
@@ -338,6 +362,8 @@ def _dbg_linear_miss(inp: Any, w: Any) -> None:
 
 def _guard_linear(orig_fn, args, kwargs):
     """`F.linear(input, weight, bias=None)`：任一输入带 NPU 语义 ⟹ 返回 zeros 同形。"""
+    if _is_compiling():
+        return orig_fn(*args, **kwargs)
     inp = args[0] if args else kwargs.get("input")
     w = args[1] if len(args) > 1 else kwargs.get("weight")
     if not _has_npu_semantic_arg((inp, w)):
@@ -355,7 +381,7 @@ def _guard_linear(orig_fn, args, kwargs):
 
 def _guard_matmul(orig_fn, op_name, args, kwargs):
     """`torch.matmul(a, b)` 等：任一输入带 NPU 语义 ⟹ 返回 zeros 同形。"""
-    if len(args) < 2:
+    if _is_compiling() or len(args) < 2:
         return orig_fn(*args, **kwargs)
     if not _has_npu_semantic_arg((args[0], args[1])):
         return orig_fn(*args, **kwargs)
@@ -370,7 +396,7 @@ def _guard_matmul(orig_fn, op_name, args, kwargs):
 
 def _guard_ewise(orig_fn, op_name, args, kwargs):
     """add/mul：elementwise broadcasting 推导输出 shape。"""
-    if len(args) < 2:
+    if _is_compiling() or len(args) < 2:
         return orig_fn(*args, **kwargs)
     a, b = args[0], args[1]
     if not _has_npu_semantic_arg((a, b)):
@@ -426,7 +452,7 @@ def _einsum_out_shape(eq, operands):
 
 def _guard_unary(orig_fn, op_name, t, args, kwargs):
     """一元逐元素（cos/sin/sqrt/…）：输入带 NPU 语义且大 ⟹ 返回 zeros 同形。"""
-    if not _has_npu_semantic_arg((t,)):
+    if _is_compiling() or not _has_npu_semantic_arg((t,)):
         return orig_fn(t, *args, **kwargs)
     try:
         if _numel(tuple(t.shape)) < _threshold_numel():
@@ -438,6 +464,8 @@ def _guard_unary(orig_fn, op_name, t, args, kwargs):
 
 def _guard_einsum(orig_fn, args, kwargs):
     """`torch.einsum(eq, *operands)`：任一 operand 带 NPU 语义 ⟹ 返回 zeros 同形。"""
+    if _is_compiling():
+        return orig_fn(*args, **kwargs)
     if args and isinstance(args[0], str):
         eq, operands = args[0], args[1:]
     elif "equation" in kwargs:

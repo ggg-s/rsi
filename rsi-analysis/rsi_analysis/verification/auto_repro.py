@@ -503,6 +503,13 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
         "`make_vllm_config`, `make_ascend_config`, `patch_attrs`) instead of hand-building empty mocks, and include "
         "BOTH the diverging trigger case AND a causal control check showing divergence disappears when the causal "
         "parameter is restored.\n"
+        "5c. When `target_introspection` is provided, ALWAYS use its verified module paths, exact function/method "
+        "signatures, and `fixture_hints` rather than guessing imports or parameters. If a constant is flagged "
+        "`import_time_bound=true`, patch the module attribute directly after import instead of setting `os.environ`.\n"
+        "5d. When `repair_context` is present, a previous probe attempt failed (`failure_kind` + `error_detail`). "
+        "Fix the specific defect in `previous_case_script` (e.g. missing fixture, wrong argument, or "
+        "`target_not_reached` meaning the target entry symbol was never actually invoked) while still executing "
+        "the real target code.\n"
         "6. When `stage2_context` is present, you are in Stage-2 closed-loop repair: a real defect was already "
         "CONFIRMED on `before_fix`. You MUST provide a surgical fix via `fix_edits` (preferred: list of "
         '{"path": "<repo-relative path>", "target": "<exact verbatim substring without line numbers>", "replacement": "<fixed substring>"}' 
@@ -525,6 +532,10 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
             "verification_plan": issue.get("_verification_plan") or {},
             "source_snippets": snippets,
         }
+        if issue.get("_target_introspection"):
+            payload["target_introspection"] = issue["_target_introspection"]
+        if issue.get("_repair_context"):
+            payload["repair_context"] = issue["_repair_context"]
         if issue.get("_stage2_context"):
             payload["stage2_context"] = issue["_stage2_context"]
         if previous_error:
@@ -555,17 +566,55 @@ def _run_local_phase(
     phase_label: str,
     result_file: Path,
     timeout: int = 120,
+    target_entry: str | None = None,
 ) -> dict:
     """Run `case_script.run_e2e(phase=phase_label)` in a clean local Python subprocess."""
     runner = f"""
-import json, runpy, sys
+import json, runpy, sys, threading
 sys.path.insert(0, {str(work_repo)!r})
 ns = runpy.run_path({str(case_script)!r}, run_name="__auto_repro__")
 if "run_e2e" not in ns or not callable(ns["run_e2e"]):
     raise RuntimeError("case_script must define callable run_e2e(phase)")
-res = ns["run_e2e"](phase={phase_label!r})
+_tracked_entry = {str(target_entry or "").strip()!r}
+if not _tracked_entry and isinstance(ns.get("ENTRY"), str):
+    _tracked_entry = ns["ENTRY"].strip()
+_target_hits = [0]
+_target_checked = ""
+if (
+    _tracked_entry
+    and _tracked_entry.lower() != "unknown"
+    and "/" not in _tracked_entry
+    and "\\\\" not in _tracked_entry
+    and not _tracked_entry.endswith(".py")
+    and ":" not in _tracked_entry
+):
+    _eparts = [p for p in _tracked_entry.split(".") if p]
+    if len(_eparts) >= 2 and all(p.isidentifier() for p in _eparts):
+        _target_mod_hint = ".".join(_eparts[:-1])
+        _target_fn = _eparts[-1]
+        _target_checked = _tracked_entry
+        def _entry_profiler(frame, event, arg):
+            if event == "call" and frame.f_code.co_name == _target_fn:
+                _gmod = frame.f_globals.get("__name__", "")
+                if (
+                    _gmod == _target_mod_hint
+                    or _gmod.endswith("." + _target_mod_hint)
+                    or _target_mod_hint.startswith(_gmod + ".")
+                ):
+                    _target_hits[0] += 1
+        sys.setprofile(_entry_profiler)
+        threading.setprofile(_entry_profiler)
+try:
+    res = ns["run_e2e"](phase={phase_label!r})
+finally:
+    if _target_checked:
+        sys.setprofile(None)
+        threading.setprofile(None)
 if not isinstance(res, dict) or "status" not in res:
     raise RuntimeError("run_e2e must return a dict containing 'status'")
+if _target_checked:
+    res["target_entry_checked"] = _target_checked
+    res["target_entry_hits"] = _target_hits[0]
 with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
     json.dump(res, _f, indent=2, ensure_ascii=False)
 """
@@ -592,6 +641,7 @@ def _execute_local_closed_loop(
     case_script: Path,
     fix_patch: Path | None,
     timeout: int = 120,
+    target_entry: str | None = None,
 ) -> dict:
     """Copy target_repo to a temp dir, run before_fix, optionally patch -p1, and run after_fix."""
     with tempfile.TemporaryDirectory(prefix="auto_repro_") as tmp:
@@ -608,6 +658,7 @@ def _execute_local_closed_loop(
             phase_label="before_fix",
             result_file=tmp_dir / "before.json",
             timeout=timeout,
+            target_entry=target_entry,
         )
         after: dict | None = None
         patch_applied = False
@@ -630,6 +681,7 @@ def _execute_local_closed_loop(
                         phase_label="after_fix",
                         result_file=tmp_dir / "after.json",
                         timeout=timeout,
+                        target_entry=target_entry,
                     )
                 else:
                     patch_error = (p_res.stdout + "\n" + p_res.stderr).strip()[-800:]
@@ -806,6 +858,7 @@ def _execute_remote_rsimock(
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
     timeout: int = 360,
+    target_entry: str | None = None,
 ) -> dict:
     """Execute pr_mock_e2e.py inside a remote SSH host/Docker rsi-mock container and pull gate.json back."""
     ssh_host, container = parse_remote_mock(remote_mock)
@@ -836,6 +889,7 @@ def _execute_remote_rsimock(
     if scp_put.returncode != 0:
         raise RuntimeError(f"Failed to scp probe artifacts to {ssh_host}: {scp_put.stderr[-600:]}")
 
+    entry_flag = f" --target-entry {shlex.quote(target_entry)}" if target_entry else ""
     if has_patch:
         inner_cmd = (
             f"python3 {shlex.quote(exec_root + '/rsi/rsi-analysis/pr_mock_e2e.py')} "
@@ -844,6 +898,7 @@ def _execute_remote_rsimock(
             f"--case-script {shlex.quote(exec_script)} "
             f"--fix-patch {shlex.quote(exec_patch)} "
             f"--gate-out {shlex.quote(exec_gate)}"
+            f"{entry_flag}"
         )
     else:
         inner_cmd = (
@@ -852,6 +907,7 @@ def _execute_remote_rsimock(
             f"--pr-repo {shlex.quote(exec_repo_dir)} "
             f"--case-script {shlex.quote(exec_script)} "
             f"--before-only"
+            f"{entry_flag}"
         )
     remote_cmd = f"docker exec {shlex.quote(container)} bash -lc {shlex.quote(inner_cmd)}" if container else inner_cmd
     proc = _run_ssh_with_retry(
@@ -1031,6 +1087,13 @@ def _classify_verdict(exec_res: dict, *, require_closed_loop: bool = False) -> t
             return "INCONCLUSIVE", f"before=CONFIRMED but missing after_fix closed-loop verification ({b_detail})"
         return "CONFIRMED", f"before=CONFIRMED ({b_detail})"
     if b_status == "NOT_TRIGGERED":
+        checked_entry = str(before.get("target_entry_checked") or "").strip()
+        entry_hits = before.get("target_entry_hits")
+        if checked_entry and isinstance(entry_hits, int) and entry_hits == 0:
+            return (
+                "INCONCLUSIVE",
+                f"TARGET_NOT_REACHED: probe returned NOT_TRIGGERED without executing {checked_entry} (hits=0); {b_detail}",
+            )
         return "REFUTED", f"before=NOT_TRIGGERED ({b_detail})"
     return "INCONCLUSIVE", f"before={b_status or 'UNKNOWN'} ({b_detail})"
 
@@ -1048,7 +1111,7 @@ def verify_report(
     synthesizer: Callable[[dict, list[dict], str | None], dict] | None = None,
     provider: str = "antigravity",
     model_name: str | None = None,
-    max_attempts: int = 2,
+    max_attempts: int = 3,
     active_mock_probe: bool = False,
     max_active_probes: int = 3,
     base_sha: str | None = None,
@@ -1188,19 +1251,32 @@ def verify_report(
             after_res = None
             probe_source = "skipped_hardware"
         else:
+            from rsi_analysis.verification.probe_introspect import (
+                introspect_issue_targets,
+                parse_trackable_entry,
+            )
             from rsi_analysis.verification.probe_library import match_probe, register_probe
 
-            snippets = _extract_issue_snippets(target_repo, issue)
-            issue_for_synth = {**issue, "_verification_plan": level_plan}
+            snippets = _extract_issue_snippets(exec_repo, issue)
+            extra_roots = [vllm_src] if vllm_src and Path(vllm_src).is_dir() else None
+            introspection = introspect_issue_targets(exec_repo, issue, snippets, extra_roots=extra_roots)
+            issue_for_synth = {
+                **issue,
+                "_verification_plan": level_plan,
+                "_target_introspection": introspection,
+            }
             last_err: str | None = None
             exec_res: dict | None = None
             entry_point = triage["entry"]
+            if parse_trackable_entry(entry_point) is None and introspection.get("primary_entry"):
+                entry_point = str(introspection["primary_entry"])
             script_path = case_dir / "case_script.py"
             patch_path = case_dir / "fix.patch"
             probe_source = "synthesized"
 
-            def _run_probe_once(use_patch: bool) -> dict:
+            def _run_probe_once(use_patch: bool, target_entry_arg: str | None = None) -> dict:
                 nonlocal remote_repo_synced
+                track_entry = target_entry_arg if parse_trackable_entry(target_entry_arg) else None
                 if resolved_executor == "remote_rsimock":
                     if not remote_mock:
                         raise RuntimeError("remote_rsimock executor requires --remote-mock")
@@ -1221,6 +1297,7 @@ def verify_report(
                         local_gate_out=case_dir / "gate.json",
                         remote_workspace_host=remote_workspace_host,
                         remote_workspace_container=remote_workspace_container,
+                        target_entry=track_entry,
                     )
                 if resolved_executor == "rsimock":
                     gate_out = case_dir / "gate.json"
@@ -1244,11 +1321,13 @@ def verify_report(
                         mock_hardening_root=mock_hardening_root or default_hard,
                         vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
                         before_only=not use_patch,
+                        target_entry=track_entry,
                     )
                 return _execute_local_closed_loop(
                     target_repo=exec_repo,
                     case_script=script_path,
                     fix_patch=patch_path if use_patch else None,
+                    target_entry=track_entry,
                 )
 
             # Tier 1: Probe-Library-First — reuse a verified probe before asking LLM to synthesize
@@ -1258,21 +1337,36 @@ def verify_report(
                     script_path.write_text(matched_probe["script_text"], encoding="utf-8")
                     if matched_probe.get("entry"):
                         entry_point = str(matched_probe["entry"])
-                    lib_res = _run_probe_once(use_patch=False)
-                    lib_st = str((lib_res.get("before_fix") or {}).get("status") or "").upper()
-                    if lib_st in ("CONFIRMED", "NOT_TRIGGERED"):
+                    lib_res = _run_probe_once(use_patch=False, target_entry_arg=entry_point)
+                    lib_before = lib_res.get("before_fix") or {}
+                    lib_st = str(lib_before.get("status") or "").upper()
+                    lib_missed_target = (
+                        lib_st == "NOT_TRIGGERED"
+                        and bool(lib_before.get("target_entry_checked"))
+                        and lib_before.get("target_entry_hits") == 0
+                    )
+                    if lib_st in ("CONFIRMED", "NOT_TRIGGERED") and not lib_missed_target:
                         exec_res = lib_res
                         probe_source = f"library:{matched_probe['id']}"
+                    elif lib_missed_target:
+                        last_err = (
+                            f"library probe `{matched_probe['id']}` did not execute target "
+                            f"{lib_before.get('target_entry_checked')} (hits=0)"
+                        )
                 except Exception as exc:  # noqa: BLE001 - fall back to LLM synthesis if library probe errors
                     last_err = f"library probe `{matched_probe['id']}` fallback: {exc}"
 
             if exec_res is None:
                 if synth_fn is None:
                     synth_fn = _build_synthesizer(provider, model_name)
-                for attempt in range(1, max(1, max_attempts) + 1):
+                attempt_snippets = list(snippets)
+                last_script_text = ""
+                total_attempts = max(1, max_attempts)
+                for attempt in range(1, total_attempts + 1):
                     try:
-                        artifact = synth_fn(issue_for_synth, snippets, last_err)
-                        script_path.write_text(artifact["case_script"], encoding="utf-8")
+                        artifact = synth_fn(issue_for_synth, attempt_snippets, last_err)
+                        last_script_text = str(artifact["case_script"])
+                        script_path.write_text(last_script_text, encoding="utf-8")
                         raw_patch, patch_build_err = _materialize_fix_patch(exec_repo, artifact)
                         if patch_build_err:
                             raise RuntimeError(f"Invalid fix_edits: {patch_build_err}")
@@ -1286,16 +1380,61 @@ def verify_report(
 
                         if resolved_executor == "rsimock" and not has_patch:
                             raise RuntimeError("rsimock executor requires a non-empty fix_patch")
-                        exec_res = _run_probe_once(use_patch=has_patch)
-                        before_st = str((exec_res.get("before_fix") or {}).get("status") or "").upper()
-                        if before_st == "ERROR" and attempt < max(1, max_attempts):
-                            raise RuntimeError(
-                                f"Probe returned status=ERROR: {(exec_res.get('before_fix') or {}).get('detail', '')}"
+                        exec_res = _run_probe_once(use_patch=has_patch, target_entry_arg=entry_point)
+                        before_obj = exec_res.get("before_fix") or {}
+                        before_st = str(before_obj.get("status") or "").upper()
+                        before_detail = str(before_obj.get("detail") or "")
+                        missed_target = (
+                            before_st == "NOT_TRIGGERED"
+                            and bool(before_obj.get("target_entry_checked"))
+                            and before_obj.get("target_entry_hits") == 0
+                        )
+                        retry_reason: tuple[str, str] | None = None
+                        if before_st == "ERROR":
+                            retry_reason = ("probe_error", f"Probe returned status=ERROR: {before_detail}")
+                        elif missed_target:
+                            retry_reason = (
+                                "target_not_reached",
+                                f"TARGET_NOT_REACHED: probe returned NOT_TRIGGERED without ever calling "
+                                f"{before_obj.get('target_entry_checked')} (hits=0). "
+                                f"Ensure run_e2e actually invokes the target symbol before concluding NOT_TRIGGERED. "
+                                f"Detail: {before_detail}",
                             )
+                        elif before_st == "CONFIRMED" and _is_harness_noise(before_detail):
+                            retry_reason = (
+                                "harness_noise",
+                                f"Probe hit mock/harness artifact instead of real defect: {before_detail}",
+                            )
+
+                        if retry_reason is not None and attempt < total_attempts:
+                            failure_kind, diag_msg = retry_reason
+                            exec_res = None
+                            attempt_snippets.extend(
+                                _extract_traceback_snippets(exec_repo, diag_msg, attempt_snippets)
+                            )
+                            issue_for_synth["_repair_context"] = {
+                                "attempt": attempt,
+                                "failure_kind": failure_kind,
+                                "error_detail": diag_msg[-2000:],
+                                "previous_case_script": last_script_text[-6000:],
+                            }
+                            last_err = f"attempt {attempt} ({failure_kind}): {diag_msg}"
+                            continue
                         last_err = None
                         break
                     except Exception as exc:  # noqa: BLE001 - bounded probe synthesis/harness retry
-                        last_err = f"attempt {attempt}: {exc}"
+                        err_text = str(exc)
+                        exec_res = None
+                        attempt_snippets.extend(
+                            _extract_traceback_snippets(exec_repo, err_text, attempt_snippets)
+                        )
+                        issue_for_synth["_repair_context"] = {
+                            "attempt": attempt,
+                            "failure_kind": "execution_exception",
+                            "error_detail": err_text[-2000:],
+                            "previous_case_script": last_script_text[-6000:],
+                        }
+                        last_err = f"attempt {attempt}: {err_text}"
 
             if exec_res is None:
                 verdict = "INCONCLUSIVE"
@@ -1820,7 +1959,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-workspace-container", default="/workspace", help="Remote container workspace path")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Synthesizer model name")
-    parser.add_argument("--max-attempts", type=int, default=2, help="Max probe synthesis/repair attempts per issue")
+    parser.add_argument("--max-attempts", type=int, default=3, help="Max probe synthesis/repair attempts per issue")
     parser.add_argument("--active-mock-probe", action="store_true", help="Run Mock-First active probing on high-risk PR diffs even when static review emitted APPROVE")
     parser.add_argument("--max-active-probes", type=int, default=3, help="Max active probe categories to execute per PR")
     parser.add_argument("--base-sha", help="Optional git base SHA for active probe diff extraction")
