@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from . import dist_backend, hccl_intercept, ledger, pyhccl_stub, uuid
+from . import collective_parity, dist_backend, hccl_intercept, ledger, pyhccl_stub, uuid
 
 
 def install_pyhccl_stub() -> None:
@@ -51,6 +51,11 @@ def install_dist_backend() -> None:
     dist_backend.install()
 
 
+def install_collective_parity() -> None:
+    """CV9：安装跨 rank 集合通信一致性账本挂点（零开销，启用 `MOCK_COLLECTIVE_PARITY_DIR` 或内存模式时生效）。"""
+    collective_parity.install()
+
+
 def install() -> None:
     """便捷入口：E2 + E1 + E3 + G5 + F6 一起装（顺序：先 env 再替换函数）。
 
@@ -66,10 +71,11 @@ def install() -> None:
     install_ledger()
     install_npu_uuid()
     install_dist_backend()
+    install_collective_parity()
 
 
 __all__ = [
     "install", "install_pyhccl_stub", "install_pg_hccl", "install_ledger",
-    "install_npu_uuid", "install_dist_backend",
-    "hccl_intercept", "ledger", "pyhccl_stub", "uuid", "dist_backend",
+    "install_npu_uuid", "install_dist_backend", "install_collective_parity",
+    "collective_parity", "hccl_intercept", "ledger", "pyhccl_stub", "uuid", "dist_backend",
 ]

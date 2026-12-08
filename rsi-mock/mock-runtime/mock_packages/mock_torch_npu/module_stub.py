@@ -198,6 +198,17 @@ def install(watermark_gb: float = 64.0) -> None:
             torch_npu._auto_stubbed_ops.append(name)
 
         def _fallback_op(*args: Any, **kwargs: Any) -> Any:
+            if "moe_distribute_dispatch" in name or "moe_distribute_combine" in name or "all_to_all" in name:
+                try:
+                    from mock_hcom import collective_parity as _cv9
+                    if _cv9.is_active():
+                        _cv9.record_collective(
+                            name,
+                            group=kwargs.get("group_ep") or kwargs.get("group") or "ep",
+                            default_group="ep",
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
             if "out" in kwargs and kwargs["out"] is not None:
                 return kwargs["out"]
             _t = sys.modules.get("torch")
