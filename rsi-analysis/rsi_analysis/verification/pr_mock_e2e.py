@@ -227,6 +227,10 @@ res = ns["run_e2e"](phase={phase_label!r})
 res["spi_live"] = spi_live
 if _vllm_compat_used:
     res["vllm_compat_shims"] = sorted(set(_vllm_compat_used))
+_tn_mod = sys.modules.get("torch_npu")
+_auto_ops = list(getattr(_tn_mod, "_auto_stubbed_ops", []) or [])
+if _auto_ops:
+    res["auto_stubbed_npu_ops"] = sorted(set(_auto_ops))
 with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
     json.dump(res, _f, indent=2, ensure_ascii=False)
 """

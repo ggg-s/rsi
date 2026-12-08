@@ -186,6 +186,37 @@ def install(watermark_gb: float = 64.0) -> None:
         if not hasattr(torch_npu, attr):
             setattr(torch_npu, attr, _make_stub(attr))
 
+    # --- 跨版本自动兜底：记录并承接新版 vllm-ascend / SGLang-NPU 新增的 torch_npu.npu_* / atb_* 算子 ---
+    torch_npu._auto_stubbed_ops = []  # type: ignore[attr-defined]
+
+    def _auto_npu_op_getattr(name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        if not name.startswith(("npu_", "_npu_", "atb_", "_atb_")):
+            raise AttributeError(f"module 'torch_npu' has no attribute {name!r}")
+        if name not in torch_npu._auto_stubbed_ops:
+            torch_npu._auto_stubbed_ops.append(name)
+
+        def _fallback_op(*args: Any, **kwargs: Any) -> Any:
+            if "out" in kwargs and kwargs["out"] is not None:
+                return kwargs["out"]
+            _t = sys.modules.get("torch")
+            if _t is not None:
+                for a in args:
+                    if isinstance(a, _t.Tensor):
+                        return a.clone()
+                for v in kwargs.values():
+                    if isinstance(v, _t.Tensor):
+                        return v.clone()
+            return None
+
+        _fallback_op.__name__ = name
+        _fallback_op._auto_stubbed = True  # type: ignore[attr-defined]
+        setattr(torch_npu, name, _fallback_op)
+        return _fallback_op
+
+    torch_npu.__getattr__ = _auto_npu_op_getattr  # type: ignore[method-assign]
+
     # --- 注册进 sys.modules ---
     sys.modules["torch_npu"] = torch_npu
     sys.modules["torch_npu._C"] = c_mod
