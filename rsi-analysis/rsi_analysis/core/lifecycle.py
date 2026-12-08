@@ -46,26 +46,27 @@ PHASE_GUIDES = {
 }
 
 _CROSS_REPLICA_TEXT_RE = re.compile(
-    r"(?:--data-parallel-size\s+(?:[2-9]|\d{2,})|data_parallel_size\s*[=:]\s*(?:[2-9]|\d{2,})|"
-    r"--enable-expert-parallel|expert_parallel|dp_size\s*[=:]\s*(?:[2-9]|\d{2,})|"
-    r"--tensor-parallel-size\s+(?:[2-9]|\d{2,})|--pipeline-parallel-size\s+(?:[2-9]|\d{2,})|"
+    r"(?:--(?:data-parallel-size|dp-size|dp)\s+(?:[2-9]|\d{2,})|data_parallel_size\s*[=:]\s*(?:[2-9]|\d{2,})|"
+    r"--enable-expert-parallel|--enable-dp-attention|--(?:ep-size|ep)\s+(?:[2-9]|\d{2,})|"
+    r"expert_parallel|dp_size\s*[=:]\s*(?:[2-9]|\d{2,})|"
+    r"--(?:tensor-parallel-size|tp-size|tp)\s+(?:[2-9]|\d{2,})|--(?:pipeline-parallel-size|pp-size|pp)\s+(?:[2-9]|\d{2,})|"
     r"\b(?:all_reduce|all_gather|reduce_scatter|all_to_all|hccl|nccl|dummy_run|deadlock|hang|挂死|卡死|多卡|跨\s*rank)\b)",
     re.I,
 )
 _EXEC_MODE_TEXT_RE = re.compile(
-    r"(?:FULL_DECODE_ONLY|FULL_AND_PIECEWISE|PIECEWISE|cudagraph|aclgraph|acl_graph|"
-    r"torch\.compile|compilation|triton|enforce[-_]eager|dspark|dflash)",
+    r"(?:FULL_DECODE_ONLY|FULL_AND_PIECEWISE|PIECEWISE|cudagraph|cuda[-_]graph|aclgraph|acl_graph|"
+    r"npugraph|npu_graph|torch\.compile|compilation|triton|enforce[-_]eager|dspark|dflash)",
     re.I,
 )
 _ASYNC_STEP_TEXT_RE = re.compile(
-    r"(?:--async-scheduling|async_scheduling|kv_offload|SIMPLE_KV_OFFLOAD|offload|"
-    r"preempt|speculative|spec_decode|draft|dspark|dflash|\bmtp\b|抢占|异步调度)",
+    r"(?:--async-scheduling|async_scheduling|overlap[-_]schedul|kv_offload|SIMPLE_KV_OFFLOAD|offload|"
+    r"preempt|speculative|spec_decode|draft|dspark|dflash|\bmtp\b|eagle|radix|抢占|异步调度)",
     re.I,
 )
 
-_CROSS_REPLICA_PATH_CUES = ("distributed/", "parallel", "fused_moe", "eplb", "comm", "dummy_run", "model_runner")
-_EXEC_MODE_PATH_CUES = ("compilation/", "acl_graph", "cudagraph", "triton/", "spec_decode/", "attention/")
-_ASYNC_STEP_PATH_CUES = ("model_runner", "scheduler", "offload", "spec_decode/", "kv_cache")
+_CROSS_REPLICA_PATH_CUES = ("distributed/", "parallel", "fused_moe", "eplb", "comm", "dummy_run", "model_runner", "tp_worker")
+_EXEC_MODE_PATH_CUES = ("compilation/", "acl_graph", "cudagraph", "cuda_graph", "npu_graph", "triton/", "spec_decode/", "speculative/", "attention/")
+_ASYNC_STEP_PATH_CUES = ("model_runner", "scheduler", "offload", "spec_decode/", "speculative/", "kv_cache", "radix_cache")
 
 
 def active_cross_cutting_phases(*, scenario=None, symptom=None, changed_paths=()) -> list[str]:

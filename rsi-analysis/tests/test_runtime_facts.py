@@ -116,6 +116,32 @@ class RuntimeFactsAndHardeningTest(unittest.TestCase):
         wrapper = Path("/Users/guoqing/Desktop/workspaces/rsi/rsi-analysis/pr_mock_e2e.py")
         self.assertTrue(wrapper.is_file())
 
+    def test_sglang_engine_compatibility(self) -> None:
+        from rsi_analysis.core.lifecycle import active_cross_cutting_phases
+
+        sglang_scenario = (
+            "python3 -m sglang.launch_server --model /model --dp-size 8 --tp-size 2 "
+            "--enable-dp-attention --enable-overlap-scheduler --watchdog-timeout 180"
+        )
+        dims = active_cross_cutting_phases(scenario=sglang_scenario)
+        self.assertEqual(dims, ["cross_replica_sync", "async_step_handoff"])
+
+        sglang_log = (
+            "2026-12-08 09:05:00 ERROR [TP0] TimeoutError after 185 seconds\n"
+            '  File "/workspace/sglang/srt/model_executor/model_runner.py", line 800, in forward_decode\n'
+            "2026-12-08 09:05:00 ERROR [TP1] TimeoutError after 185 seconds\n"
+            '  File "/workspace/sglang/srt/model_executor/model_runner.py", line 910, in forward_idle\n'
+        )
+        facts = extract_runtime_facts(sglang_log, scenario=sglang_scenario)
+        self.assertTrue(facts["rank_path_divergence"]["divergent"])
+        self.assertTrue(any(a["timeout_name"] == "WATCHDOG-TIMEOUT" and a["delta_s"] == 5.0 for a in facts["timeout_alignments"]))
+
+        fake_sg = types.ModuleType("sglang.srt.distributed.parallel_state")
+        with mock.patch.dict(sys.modules, {"sglang.srt.distributed.parallel_state": fake_sg}):
+            with patch_parallel_groups(ep_size=16, tp_size=4):
+                self.assertEqual(fake_sg.get_moe_expert_parallel_group().world_size, 16)
+                self.assertEqual(fake_sg.get_tensor_model_parallel_group().world_size, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

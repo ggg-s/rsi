@@ -32,8 +32,8 @@ _ELAPSED_SEC_RE = re.compile(
 )
 _RANK_TAG_RE = re.compile(
     r"(?:\b(?:DP|TP|EP|PP)?_?(?:Rank|rank|Worker|worker|pid|PID)[=:\s_-]*(\d+)\b|"
-    r"\(EngineCore_DP(\d+)[^)]*\)|"
-    r"\[(?:Rank|rank|Worker|worker)\s*(\d+)\])"
+    r"\((?:EngineCore|Scheduler|Worker)_(?:DP|TP|EP|PP)?(\d+)[^)]*\)|"
+    r"\[(?:Rank|rank|Worker|worker|TP|DP|EP|PP)\s*[=:]?\s*(\d+)(?:\s+(?:TP|DP|EP|PP)\s*\d+)?\])"
 )
 _PY_FRAME_RE = re.compile(
     r'File\s+"([^"]+)",\s+line\s+(\d+),\s+in\s+([A-Za-z0-9_<>.]+)'
@@ -43,8 +43,8 @@ _ERR_CODE_RE = re.compile(
     r"\b([A-Za-z]+Error|TimeoutError|RuntimeError|AssertionError)\b)"
 )
 _ENV_TIMEOUT_RE = re.compile(
-    r"\b(HCCL_EXEC_TIMEOUT|HCCL_CONNECT_TIMEOUT|NCCL_TIMEOUT|VLLM_ENGINE_ITERATION_TIMEOUT_S|"
-    r"VLLM_RPC_TIMEOUT|DIST_TIMEOUT)\s*[=:]\s*(\d+(?:\.\d+)?)",
+    r"(?:\b([A-Z][A-Z0-9_]*TIMEOUT[A-Z0-9_]*)\s*[=:]\s*(\d+(?:\.\d+)?)|"
+    r"--(watchdog-timeout|dist-timeout|rpc-timeout|timeout)\s+[=:]?\s*(\d+(?:\.\d+)?))",
     re.I,
 )
 
@@ -239,7 +239,10 @@ def _extract_timeout_alignments(
     known_timeouts: dict[str, float] = {}
     for blob in (scenario or "", "\n".join(lines[:400])):
         for m in _ENV_TIMEOUT_RE.finditer(blob):
-            known_timeouts[m.group(1).upper()] = float(m.group(2))
+            name = (m.group(1) or m.group(3) or "").upper()
+            val_s = m.group(2) or m.group(4)
+            if name and val_s:
+                known_timeouts[name] = float(val_s)
 
     # Also detect explicit elapsed durations from stall_origins and total span from stall start to crash
     observed_durations: list[tuple[float, str]] = []

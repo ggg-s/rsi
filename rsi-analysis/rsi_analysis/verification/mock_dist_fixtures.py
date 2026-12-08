@@ -43,8 +43,9 @@ def patch_parallel_groups(
     ep_rank: int = 0,
     tp_rank: int = 0,
     pp_rank: int = 0,
+    extra_modules: tuple[str, ...] = (),
 ) -> Iterator[dict[str, FakeProcessGroup]]:
-    """Temporarily stub vLLM / vllm-ascend parallel-state group getters in-process."""
+    """Temporarily stub parallel-state group getters in-process across vLLM / vllm-ascend / SGLang."""
     import importlib
 
     groups = {
@@ -58,17 +59,23 @@ def patch_parallel_groups(
         "get_ep_group": lambda: groups["ep"],
         "get_tp_group": lambda: groups["tp"],
         "get_pp_group": lambda: groups["pp"],
+        "get_moe_expert_parallel_group": lambda: groups["ep"],
+        "get_tensor_model_parallel_group": lambda: groups["tp"],
         "get_tensor_model_parallel_world_size": lambda: tp_size,
         "get_tensor_model_parallel_rank": lambda: tp_rank,
         "get_pipeline_model_parallel_world_size": lambda: pp_size,
         "get_pipeline_model_parallel_rank": lambda: pp_rank,
     }
     saved: list[tuple[Any, str, bool, Any]] = []
-    for mod_name in (
+    target_modules = (
         "vllm.distributed.parallel_state",
         "vllm.distributed",
         "vllm_ascend.distributed.parallel_state",
-    ):
+        "sglang.srt.distributed.parallel_state",
+        "sglang.srt.distributed",
+        *extra_modules,
+    )
+    for mod_name in target_modules:
         try:
             mod = importlib.import_module(mod_name)
         except Exception:

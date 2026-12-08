@@ -109,9 +109,18 @@ def scenario_leads(sources, scenario, limit=12):
 
 
 _TOPOLOGY_LEAD_PATTERNS = {
-    "cross_replica_sync": r"def\s+dummy_run|all_reduce|all_gather|all_to_all|dp_metadata|data_parallel_size",
-    "execution_mode_parity": r"class\s+ACLGraphWrapper|class\s+CUDAGraphWrapper|FULL_DECODE_ONLY|@support_torch_compile|@triton\.jit",
-    "async_step_handoff": r"use_async_scheduling|_skip_drafting|_prepare_input_ids|handle_preemptions|_flush_and_sync_all",
+    "cross_replica_sync": (
+        r"def\s+(?:dummy_run|_dummy_run|execute_dummy_batch|run_batch)|"
+        r"all_reduce|all_gather|all_to_all|dp_metadata|data_parallel_size|dp_attention"
+    ),
+    "execution_mode_parity": (
+        r"class\s+(?:ACLGraphWrapper|CUDAGraphWrapper|CudaGraphRunner|NpuGraphRunner)|"
+        r"FULL_DECODE_ONLY|@support_torch_compile|@triton\.jit"
+    ),
+    "async_step_handoff": (
+        r"use_async_scheduling|enable_overlap_schedule|_skip_drafting|_prepare_input_ids|"
+        r"handle_preemptions|_flush_and_sync_all|process_batch_result_decode"
+    ),
 }
 
 
