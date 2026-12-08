@@ -176,6 +176,7 @@ def build_investigation_prompt(
     scenario: str | None = None,
     symptom: str | None = None,
     active_cross_cutting: list[str] | tuple[str, ...] = (),
+    runtime_facts_block: str = "",
 ) -> str:
     """Compose the full investigation system prompt from converge.md plus mode directives."""
     prompt = base_prompt
@@ -188,6 +189,8 @@ def build_investigation_prompt(
     prompt += STATIC_FACTS_DIRECTIVE
     if active_cross_cutting:
         prompt += CROSS_CUTTING_DIRECTIVE
-    if symptom:
+    if symptom or runtime_facts_block:
         prompt += INCIDENT_ATTRIBUTION_DIRECTIVE
+    if runtime_facts_block:
+        prompt += runtime_facts_block
     return prompt

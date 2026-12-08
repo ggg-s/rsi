@@ -39,6 +39,7 @@ from rsi_analysis.core.model_context import INVESTIGATION_TOOL, compact_messages
 from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, symptom_leads, topology_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from rsi_analysis.core.prompts import build_investigation_prompt
+from rsi_analysis.core.runtime_facts import extract_runtime_facts, format_runtime_facts_block
 from rsi_analysis.core.static_facts import extract_pr_static_facts
 from rsi_analysis.inputs.pr_sharding import (
     cluster_pr_paths,
@@ -326,7 +327,8 @@ def merge_stage_reviews(saved, incoming):
     return [*reviews, *(review for stage, review in saved.items() if stage not in updated)]
 
 
-def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, symptom=None, base=None, previous_release=None,
+def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, symptom=None, symptom_log=None,
+            base=None, previous_release=None,
             community=None, library=None, max_seconds=None, max_stagnant_rounds=None,
             checkpoint=None, resume=False, legacy_fixed_rounds=False, pr_metadata=None,
             model_factory=None, _shard_scope=None):
@@ -337,6 +339,14 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
     community = community or Community()
     method_updates = []
     offered_patterns = {}
+    runtime_facts: dict = {}
+    symptom_log_text = ""
+    if symptom_log is not None:
+        log_p = Path(symptom_log)
+        if not log_p.is_file():
+            raise ValueError(f"--symptom-log file does not exist: {log_p}")
+        symptom_log_text = log_p.read_text(encoding="utf-8", errors="replace")
+        runtime_facts = extract_runtime_facts(symptom_log_text, scenario=scenario, log_path=str(log_p))
 
     def phase_context(phase):
         if phase not in ALL_PHASES:
@@ -517,10 +527,15 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                 static_program_facts = {}
         active_cc = active_cross_cutting_phases(
             scenario=scenario,
-            symptom=symptom,
+            symptom="\n".join(x for x in (symptom or "", symptom_log_text[:8000]) if x) or None,
             changed_paths=active_changed if comparison else (),
         )
-        sym_leads = symptom_leads(sources, symptom) if symptom else []
+        if runtime_facts.get("rank_path_divergence", {}).get("divergent") and "cross_replica_sync" not in active_cc:
+            active_cc.append("cross_replica_sync")
+        sym_leads = symptom_leads(
+            sources,
+            "\n".join(x for x in (symptom or "", symptom_log_text) if x),
+        ) if (symptom or symptom_log_text) else []
         scen_leads = scenario_leads(sources, scenario) if scenario else []
         topo_leads = topology_leads(sources, active_cc) if active_cc else {}
 
@@ -562,15 +577,22 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                 active_cc.append(dim)
 
         # Activate orthogonal cross-cutting phases as mandatory rotation/convergence phases
-        # whenever a deployment scenario, runtime symptom, or concrete cross-cutting AST fact is present.
-        required_cc = active_cc if (scenario or symptom) else fact_driven_cc
+        # whenever a deployment scenario, runtime symptom/log, or concrete cross-cutting AST fact is present.
+        has_incident = bool(symptom or runtime_facts)
+        required_cc = active_cc if (scenario or has_incident) else fact_driven_cc
         enforce_cc = bool(required_cc)
         active_phases = list(LIFECYCLE_PHASES) + (required_cc if enforce_cc else [])
         active_phase_map = {p: ALL_PHASES[p] for p in active_phases}
-        effective_mode = "incident_attribution" if symptom else investigation_mode
+        effective_mode = "incident_attribution" if has_incident else investigation_mode
+        effective_symptom = symptom or (
+            f"Runtime log forensics from {runtime_facts.get('log_summary', {}).get('path', 'symptom_log')}"
+            if runtime_facts
+            else None
+        )
         context = {
             "scenario": scenario,
-            **({"symptom": symptom} if symptom else {}),
+            **({"symptom": effective_symptom} if effective_symptom else {}),
+            **({"runtime_facts": runtime_facts} if runtime_facts else {}),
             "investigation_mode": effective_mode,
             "scope": "joint_runtime" if upstream else "target_snapshot",
             "snapshots": snapshots,
@@ -623,13 +645,16 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             (RESOURCES_DIR / "converge.md").read_text(encoding="utf-8"),
             investigation_mode=effective_mode,
             scenario=scenario,
-            symptom=symptom,
+            symptom=effective_symptom,
             active_cross_cutting=required_cc if enforce_cc else (),
+            runtime_facts_block=format_runtime_facts_block(runtime_facts),
         )
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
                              max_seconds=max_seconds, max_stagnant_rounds=max_stagnant_rounds,
                              checkpoint=checkpoint, resume=resume)
+        if runtime_facts:
+            report["runtime_facts"] = runtime_facts
         report["community_lookup"] = {"enabled": community.enabled, "requests": community.requests,
                                       "searches": community.searches,
                                       "fixes_read": [fix["url"] for fix in community.fixes.values()]}
@@ -980,7 +1005,8 @@ def main():
     parser.add_argument("--upstream", help="Matching upstream Git repository or extracted source directory")
     parser.add_argument("--upstream-ref", help="Matching upstream Git ref (omit for exports; Git default: HEAD)")
     parser.add_argument("--scenario", help="Deployment settings or behavior to investigate")
-    parser.add_argument("--symptom", help="Observed runtime symptom / incident / stack trace (text or @file) for incident attribution mode")
+    parser.add_argument("--symptom", help="Observed runtime symptom / incident summary (text or @file, up to 4000 chars) for incident attribution mode")
+    parser.add_argument("--symptom-log", type=Path, help="Arbitrarily large crash/hang log file for deterministic runtime_facts forensics (does not count toward --symptom char limit)")
     parser.add_argument("--community", choices=("online", "off"), default="online", help="On-demand community fix lookup (default: online)")
     parser.add_argument("--community-repo", action="append", help="Searchable GitHub owner/repository (repeatable)")
     parser.add_argument("--community-budget", type=int, default=12, help="GitHub HTTP request budget per analysis (default: 12)")
@@ -1084,7 +1110,8 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
     library = MethodLibrary(RESOURCES_DIR / "methods.json", args.methods_store)
     community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget,
                           args.community == "online", public_queries=args.community_public_queries)
-    report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, symptom=symptom, base=args.base,
+    report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, symptom=symptom,
+                     symptom_log=getattr(args, "symptom_log", None), base=args.base,
                      previous_release=args.previous_release, community=community, library=library,
                      max_seconds=args.max_seconds or None,
                      max_stagnant_rounds=args.max_stagnant_rounds or None,

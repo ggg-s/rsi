@@ -468,7 +468,7 @@ def run_closed_loop(
     with tempfile.TemporaryDirectory(prefix=f"pr_e2e_{pr_id}_") as tmp:
         tmp_dir = Path(tmp)
         work_repo = tmp_dir / "pr_repo"
-        shutil.copytree(pr_repo, work_repo)
+        shutil.copytree(pr_repo, work_repo, ignore_dangling_symlinks=True)
 
         # Phase 1: Full PR environment BEFORE FIX
         before = _run_e2e_phase(

@@ -497,6 +497,11 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
         "`status='NOT_TRIGGERED'`.\n"
         "5. Respect `verification_plan`: for L2/L3 `rsimock_*` runs, `torch`, `torch.npu`, `vllm`, and `vllm_ascend` "
         "are ALREADY booted by `rsi-mock` — import them directly without installing global sys.meta_path stub finders.\n"
+        "5b. For pure-function distributed selection/capacity/routing bugs (e.g. DP/EP/TP comm-method selection or "
+        "capacity derivation that only depends on local token counts or group sizes), you do NOT need multi-process "
+        "ranks: use `from rsi_analysis.verification.mock_dist_fixtures import patch_parallel_groups` (e.g. "
+        "`with patch_parallel_groups(dp_size=8, ep_size=16): ...`) and include BOTH the diverging trigger case AND "
+        "a causal control check showing the divergence disappears when the causal parameter is restored.\n"
         "6. When `stage2_context` is present, you are in Stage-2 closed-loop repair: a real defect was already "
         "CONFIRMED on `before_fix`. You MUST provide a surgical fix via `fix_edits` (preferred: list of "
         '{"path": "<repo-relative path>", "target": "<exact verbatim substring without line numbers>", "replacement": "<fixed substring>"}' 
@@ -684,6 +689,42 @@ def _run_ssh_with_retry(
     return last_proc
 
 
+def _check_remote_container_health(remote_mock: str, *, timeout: int = 15) -> dict:
+    """Verify the remote Docker container is running before executing probes (detects SIGKILL/137/stopped)."""
+    ssh_host, container = parse_remote_mock(remote_mock)
+    if not container:
+        return {"healthy": True, "ssh_host": ssh_host, "container": None, "detail": "direct SSH host"}
+    proc = _run_ssh_with_retry(
+        [
+            "ssh",
+            ssh_host,
+            f"docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Status}}}}|{{{{.State.ExitCode}}}}' {shlex.quote(container)}",
+        ],
+        timeout=timeout,
+        retries=1,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[-300:]
+        return {
+            "healthy": False,
+            "ssh_host": ssh_host,
+            "container": container,
+            "detail": f"container inspect failed ({proc.returncode}): {err}",
+        }
+    parts = (proc.stdout or "").strip().split("|")
+    running = len(parts) >= 1 and parts[0].strip().lower() == "true"
+    st = parts[1].strip() if len(parts) >= 2 else "unknown"
+    exit_code = parts[2].strip() if len(parts) >= 3 else "?"
+    if not running:
+        return {
+            "healthy": False,
+            "ssh_host": ssh_host,
+            "container": container,
+            "detail": f"container `{container}` on `{ssh_host}` is not running (status={st}, exit_code={exit_code}); restart container before verifying",
+        }
+    return {"healthy": True, "ssh_host": ssh_host, "container": container, "detail": f"running (status={st})"}
+
+
 def _sync_repo_to_remote(
     *,
     ssh_host: str,
@@ -691,24 +732,66 @@ def _sync_repo_to_remote(
     remote_host_repo_dir: str,
     timeout: int = 300,
 ) -> None:
-    """Incrementally sync target_repo to the remote host workspace (excluding .git and caches)."""
+    """Incrementally sync target_repo to the remote host workspace (excluding .git and caches).
+
+    Uses rsync on POSIX when available, with a portable Python tar-over-ssh fallback for Windows
+    (where rsync misinterprets drive letters like D:/path as remote hosts) or missing rsync.
+    """
     mk = _run_ssh_with_retry(
         ["ssh", ssh_host, f"mkdir -p {shlex.quote(remote_host_repo_dir)}"],
         timeout=60,
     )
     if mk.returncode != 0:
         raise RuntimeError(f"Failed to mkdir remote repo dir on {ssh_host}: {mk.stderr[-600:]}")
-    proc = _run_ssh_with_retry(
-        [
-            "rsync", "-az", "--delete",
-            "--exclude=.git", "--exclude=__pycache__", "--exclude=*.pyc", "--exclude=.venv",
-            f"{str(target_repo).rstrip('/')}/",
-            f"{ssh_host}:{remote_host_repo_dir.rstrip('/')}/",
-        ],
+
+    use_rsync = os.name != "nt" and shutil.which("rsync") is not None
+    if use_rsync:
+        proc = _run_ssh_with_retry(
+            [
+                "rsync", "-az", "--delete",
+                "--exclude=.git", "--exclude=__pycache__", "--exclude=*.pyc", "--exclude=.venv",
+                f"{str(target_repo).rstrip('/')}/",
+                f"{ssh_host}:{remote_host_repo_dir.rstrip('/')}/",
+            ],
+            timeout=timeout,
+        )
+        if proc.returncode == 0:
+            return
+        # Fall through to tar-over-ssh if rsync fails (e.g. path format or remote rsync missing)
+
+    import io
+    import tarfile
+
+    exclude_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for root, dirs, files in os.walk(target_repo):
+            dirs[:] = [d for d in dirs if d not in exclude_dirs]
+            for fname in files:
+                if fname.endswith(".pyc"):
+                    continue
+                fpath = Path(root) / fname
+                if fpath.is_symlink() and not fpath.exists():
+                    continue
+                rel = fpath.relative_to(target_repo).as_posix()
+                try:
+                    tf.add(fpath, arcname=rel, recursive=False)
+                except OSError:
+                    continue
+    remote_cmd = (
+        f"rm -rf {shlex.quote(remote_host_repo_dir)} && "
+        f"mkdir -p {shlex.quote(remote_host_repo_dir)} && "
+        f"tar -xzf - -C {shlex.quote(remote_host_repo_dir)}"
+    )
+    t_proc = subprocess.run(
+        ["ssh", ssh_host, remote_cmd],
+        input=buf.getvalue(),
+        capture_output=True,
         timeout=timeout,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"Failed to rsync target_repo to {ssh_host}: {proc.stderr[-800:]}")
+    if t_proc.returncode != 0:
+        err = (t_proc.stderr or b"").decode("utf-8", errors="replace")[-800:]
+        raise RuntimeError(f"Failed to tar-over-ssh target_repo to {ssh_host}: {err}")
 
 
 def _execute_remote_rsimock(
@@ -1017,6 +1100,48 @@ def verify_report(
                 exec_repo = snap_dir
 
     remote_repo_synced = False
+    if resolved_executor == "remote_rsimock" and remote_mock:
+        health = _check_remote_container_health(remote_mock)
+        if not health.get("healthy"):
+            env_note = _sanitize_tsv(f"ENV_DOWN: {health.get('detail')}", max_len=200)
+            down_results = [
+                {
+                    "issue_id": str(iss.get("id") or f"I{idx}"),
+                    "case_id": f"{target_label}-{str(iss.get('id') or f'I{idx}').lower()}",
+                    "route": "mock-e2e",
+                    "level": "L2",
+                    "execution_mode": "remote_rsimock",
+                    "level_reason": "container_health_preflight_failed",
+                    "verdict": "ENV_DOWN",
+                    "note": env_note,
+                    "before_fix": None,
+                    "after_fix": None,
+                    "gate_path": None,
+                }
+                for idx, iss in enumerate(issues, start=1)
+                if str(iss.get("status") or "").strip().lower() in ("supported", "open", "runtime_unverified", "blocked")
+            ]
+            summary = {
+                "target": target_label,
+                "requested_executor": executor,
+                "executor": resolved_executor,
+                "env_down": True,
+                "env_health": health,
+                "report": str(report_path),
+                "verified_report": str(report_path),
+                "manifest": str(out_dir / "manifest.tsv"),
+                "total_triaged": len(down_results),
+                "confirmed_ids": [],
+                "refuted_ids": [],
+                "unreachable_ids": [],
+                "inconclusive_ids": [],
+                "env_down_ids": [r["issue_id"] for r in down_results],
+                "results": down_results,
+            }
+            (out_dir / "repro_summary.json").write_text(
+                json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            return summary
 
     synth_fn = synthesizer
     manifest_rows: list[dict] = []
