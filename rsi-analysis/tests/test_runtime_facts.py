@@ -113,7 +113,7 @@ class RuntimeFactsAndHardeningTest(unittest.TestCase):
             self.assertEqual(summary["results"][0]["verdict"], "ENV_DOWN")
 
     def test_top_level_pr_mock_e2e_wrapper_exists(self) -> None:
-        wrapper = Path("/Users/guoqing/Desktop/workspaces/rsi/rsi-analysis/pr_mock_e2e.py")
+        wrapper = Path(__file__).resolve().parents[1] / "pr_mock_e2e.py"
         self.assertTrue(wrapper.is_file())
 
     def test_sglang_engine_compatibility(self) -> None:

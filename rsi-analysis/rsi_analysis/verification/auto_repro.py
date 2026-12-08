@@ -1186,6 +1186,7 @@ def verify_report(
             gate_path = None
             before_res = None
             after_res = None
+            probe_source = "skipped_hardware"
         else:
             from rsi_analysis.verification.probe_library import match_probe, register_probe
 
@@ -1373,6 +1374,7 @@ def verify_report(
             "route": triage["route"],
             "level": level_plan["level"],
             "execution_mode": level_plan["execution_mode"],
+            "probe_source": probe_source,
             "level_reason": level_plan["reason"],
             "verdict": verdict,
             "note": note,

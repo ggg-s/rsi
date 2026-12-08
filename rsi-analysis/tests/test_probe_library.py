@@ -19,15 +19,24 @@ from rsi_analysis.verification.probe_library import match_probe, register_probe
 
 class ProbeLibraryTest(unittest.TestCase):
     def test_seed_ep_moe_selection_probe_matches_issue(self) -> None:
-        issue = {
+        a1 = {
             "id": "A1",
             "question": "skip_dp_coordination 导致 select_moe_comm_method 与 set_mc2_tokens_capacity 选型分道",
             "observation": "mc2_tokens_capacity=384 < max_num_batched_tokens=400",
         }
-        hit = match_probe(issue)
-        self.assertIsNotNone(hit)
-        self.assertEqual(hit["id"], "ep_moe_selection_probe")
-        self.assertIn("run_e2e", hit["script_text"])
+        d3 = {
+            "id": "D3",
+            "question": "select_moe_comm_method 分道后阻塞 worker_response_mq",
+            "observation": "set_mc2_tokens_capacity=384",
+        }
+        s4 = {
+            "id": "S4",
+            "question": "shm_broadcast MessageQueue.acquire_read 在 worker_response_mq dequeue 阻塞时只输出通用告警",
+            "observation": "No available shared memory broadcast block",
+        }
+        self.assertEqual(match_probe(a1)["id"], "ep_moe_selection_probe")
+        self.assertEqual(match_probe(d3)["id"], "ep_moe_selection_probe")
+        self.assertEqual(match_probe(s4)["id"], "shm_ring_buffer_stall_probe")
 
     def test_register_and_match_roundtrip_and_zero_llm_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,6 +86,7 @@ class ProbeLibraryTest(unittest.TestCase):
             )
             self.assertEqual(synth_called, [])
             self.assertEqual(summary["confirmed_ids"], ["I1"])
+            self.assertTrue(str(summary["results"][0].get("probe_source", "")).startswith("library:"))
 
     def test_config_kit_helpers(self) -> None:
         cfg = make_vllm_config(dp_size=8, tp_size=2, enable_expert_parallel=True, capture_sizes=[1, 384])

@@ -12,6 +12,20 @@
         "mc2_tokens_capacity"
       ],
       "description": "Reproduces EP MoE comm-method divergence (MC2 vs ALLTOALL) when MC2 capacity is derived below max_num_batched_tokens, with capture=400 causal control."
+    },
+    {
+      "id": "shm_ring_buffer_stall_probe",
+      "entry": "vllm.distributed.device_communicators.shm_broadcast.MessageQueue.acquire_read",
+      "script": "shm_ring_buffer_stall_probe.py",
+      "triggers": [
+        "shm_broadcast",
+        "acquire_read",
+        "dequeue",
+        "no available shared memory broadcast block",
+        "worker_response_mq",
+        "vllm_ringbuffer_warning_interval"
+      ],
+      "description": "Reproduces the ring-buffer stall signature: a blocked reader yields only identical generic warnings with zero rank-specific diagnostic, with a drained-reader causal control."
     }
   ]
 }
