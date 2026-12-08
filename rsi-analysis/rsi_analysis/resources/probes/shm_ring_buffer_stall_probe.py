@@ -1,21 +1,28 @@
 """Reusable probe: ShmRingBuffer / MessageQueue reader stall produces only generic warnings.
 
-Drives real `vllm.distributed.device_communicators.shm_broadcast.MessageQueue` with:
-1. Trigger: a blocked reader fills the ring buffer; verifies that repeated warnings are
-   identical generic "No available shared memory broadcast block" messages with 0 rank-ID
-   diagnostics.
-2. Causal control: when the reader drains normally, 0 stall warnings are emitted.
+Drives real `vllm.distributed.device_communicators.shm_broadcast.MessageQueue`.
+
+Why the two details below matter (both were wrong in an earlier version that produced a
+FALSE refutation):
+
+1. `shm_broadcast.py` binds the interval at **import time**
+   (`VLLM_RINGBUFFER_WARNING_INTERVAL = envs.VLLM_RINGBUFFER_WARNING_INTERVAL`), so setting
+   `os.environ` afterwards has no effect. The module attribute must be patched.
+2. The warning is emitted from the **read** path (`acquire_read` / `dequeue`) after a reader
+   waits longer than the interval. A writer that blocks on a full ring produces no such
+   warning, so a reader thread must actually call `dequeue()` while nothing is available.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
-
+import threading
+import time
 
 ENTRY = "vllm.distributed.device_communicators.shm_broadcast.MessageQueue.acquire_read"
+WARNING_TEXT = "No available shared memory broadcast block found"
 
 
 def _bootstrap_mock():
@@ -27,74 +34,121 @@ def _bootstrap_mock():
         print(f"[warn] mock_bootstrap unavailable: {exc}", file=sys.stderr)
 
 
-class _WarnCollector(logging.Handler):
+class _Collector(logging.Handler):
     def __init__(self):
-        super().__init__(level=logging.WARNING)
+        super().__init__(level=logging.DEBUG)
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
+        try:
+            self.messages.append(record.getMessage())
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _stall_warnings(messages: list[str]) -> list[str]:
+    needle = WARNING_TEXT.lower()
+    return [m for m in messages if needle in m.lower()]
+
+
+def _trigger_blocked_reader(sb) -> None:
+    """Reader waits on an empty ring longer than the (patched) warning interval."""
+    writer = sb.MessageQueue(
+        n_reader=2, n_local_reader=1, local_reader_ranks=[1],
+        max_chunk_bytes=4096, max_chunks=8,
+    )
+    reader = sb.MessageQueue.create_from_handle(writer.export_handle(), 1)
+    stop = threading.Event()
+
+    def _drain():
+        try:
+            for _ in reader.dequeue():
+                if stop.is_set():
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+
+    thread = threading.Thread(target=_drain, daemon=True)
+    thread.start()
+    time.sleep(0.8)          # >> patched interval, so the reader warns while idle
+    stop.set()
+    try:
+        writer.enqueue(["wake"])   # unblock the generator so the thread can exit
+    except Exception:  # noqa: BLE001
+        pass
+    thread.join(timeout=1.0)
+    try:
+        reader.buffer.close()
+        writer.buffer.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _control_prompt_drain(sb) -> None:
+    """Writer feeds and reader drains promptly -> must not warn."""
+    writer = sb.MessageQueue(
+        n_reader=2, n_local_reader=1, local_reader_ranks=[1],
+        max_chunk_bytes=4096, max_chunks=8,
+    )
+    reader = sb.MessageQueue.create_from_handle(writer.export_handle(), 1)
+    try:
+        for step in range(4):
+            writer.enqueue([f"msg-{step}"])
+            for _ in reader.dequeue(timeout=1.0):
+                break
+    finally:
+        try:
+            reader.buffer.close()
+            writer.buffer.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def run_probe(phase: str = "before_fix") -> dict:
     _bootstrap_mock()
-    os.environ["VLLM_RINGBUFFER_WARNING_INTERVAL"] = "0.05"
 
-    from vllm.distributed.device_communicators import shm_broadcast
+    from vllm.distributed.device_communicators import shm_broadcast as sb
 
-    logger = logging.getLogger(shm_broadcast.__name__)
-    handler = _WarnCollector()
+    old_interval = getattr(sb, "VLLM_RINGBUFFER_WARNING_INTERVAL", None)
+    try:
+        sb.VLLM_RINGBUFFER_WARNING_INTERVAL = 0.05
+    except Exception:  # noqa: BLE001
+        pass
+
+    logger = logging.getLogger(sb.__name__)
+    handler = _Collector()
     logger.addHandler(handler)
-    old_level = logger.level
-    logger.setLevel(logging.WARNING)
+    old_level, old_disabled = logger.level, logger.disabled
+    logger.setLevel(logging.DEBUG)
+    logger.disabled = False
 
     try:
-        # 1. Trigger: writer enqueues beyond max_chunks while reader is blocked (never dequeues)
-        mq = shm_broadcast.MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=1024, max_chunks=2)
-        handle = mq.export_handle()
-        reader = shm_broadcast.MessageQueue.create_from_handle(handle, rank=0)
-        try:
-            mq.enqueue({"step": 0})
-            mq.enqueue({"step": 1})
-            try:
-                mq.enqueue({"step": 2}, timeout=0.25)
-            except TimeoutError:
-                pass
-        finally:
-            try:
-                reader.buffer.close()
-                mq.buffer.close()
-            except Exception:
-                pass
+        messages: list[str] = []
+        handler.messages = messages
+        _trigger_blocked_reader(sb)
+        trigger_warns = _stall_warnings(messages)
+        has_rank_diag = any(
+            ("rank" in m.lower() or "pid" in m.lower()) for m in trigger_warns
+        )
 
-        trigger_warns = [m for m in handler.messages if "shared memory broadcast" in m.lower() or "ring" in m.lower()]
-        has_rank_diag = any("rank" in m.lower() or "pid" in m.lower() for m in trigger_warns)
-
-        # 2. Causal control: reader drains promptly -> 0 stall warnings
-        handler.messages.clear()
-        mq2 = shm_broadcast.MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=1024, max_chunks=2)
-        reader2 = shm_broadcast.MessageQueue.create_from_handle(mq2.export_handle(), rank=0)
-        try:
-            for step in range(4):
-                mq2.enqueue({"step": step}, timeout=0.5)
-                _ = reader2.dequeue(timeout=0.5)
-        finally:
-            try:
-                reader2.buffer.close()
-                mq2.buffer.close()
-            except Exception:
-                pass
-
-        control_warns = [m for m in handler.messages if "shared memory broadcast" in m.lower() or "ring" in m.lower()]
+        handler.messages = []
+        _control_prompt_drain(sb)
+        control_warns = _stall_warnings(handler.messages)
     finally:
         logger.removeHandler(handler)
         logger.setLevel(old_level)
+        logger.disabled = old_disabled
+        if old_interval is not None:
+            try:
+                sb.VLLM_RINGBUFFER_WARNING_INTERVAL = old_interval
+            except Exception:  # noqa: BLE001
+                pass
 
     confirmed = len(trigger_warns) >= 1 and not has_rank_diag and len(control_warns) == 0
     detail = (
-        f"blocked-reader emitted {len(trigger_warns)} generic ring-buffer warning(s) "
+        f"blocked reader emitted {len(trigger_warns)} generic ring-buffer warning(s) "
         f"(rank_diagnostic_present={has_rank_diag}); "
-        f"drained control emitted {len(control_warns)} warning(s)"
+        f"prompt-drain control emitted {len(control_warns)} warning(s)"
     )
     return {
         "status": "CONFIRMED" if confirmed else "NOT_TRIGGERED",
