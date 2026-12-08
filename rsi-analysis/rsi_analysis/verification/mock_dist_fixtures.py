@@ -96,3 +96,101 @@ def patch_parallel_groups(
                     delattr(mod, attr)
                 except Exception:
                     pass
+
+
+@contextmanager
+def patch_attrs(target: Any, **overrides: Any) -> Iterator[Any]:
+    """Temporarily override multiple attributes on a module or object and restore cleanly."""
+    saved: list[tuple[str, bool, Any]] = []
+    for name, val in overrides.items():
+        existed = hasattr(target, name)
+        saved.append((name, existed, getattr(target, name, None)))
+        setattr(target, name, val)
+    try:
+        yield target
+    finally:
+        for name, existed, old_val in reversed(saved):
+            if existed:
+                setattr(target, name, old_val)
+            else:
+                try:
+                    delattr(target, name)
+                except Exception:
+                    pass
+
+
+def make_vllm_config(
+    *,
+    dp_size: int = 1,
+    tp_size: int = 1,
+    pp_size: int = 1,
+    enable_expert_parallel: bool = False,
+    max_num_batched_tokens: int = 512,
+    max_num_seqs: int = 32,
+    max_model_len: int = 4096,
+    capture_sizes: list[int] | None = None,
+    num_experts: int = 64,
+    num_experts_per_tok: int = 8,
+    extra: dict[str, Any] | None = None,
+) -> SimpleNamespace:
+    """Build a lightweight stub VllmConfig with populated sub-configs for pure-function probes."""
+    world_size = tp_size * pp_size
+    world_size_across_dp = world_size * dp_size
+    cap = list(capture_sizes) if capture_sizes is not None else [1, 2, 4, 8, 16, 32, 64, 128]
+    parallel_config = SimpleNamespace(
+        enable_expert_parallel=enable_expert_parallel,
+        tensor_parallel_size=tp_size,
+        data_parallel_size=dp_size,
+        pipeline_parallel_size=pp_size,
+        world_size=world_size,
+        world_size_across_dp=world_size_across_dp,
+    )
+    scheduler_config = SimpleNamespace(
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_num_seqs=max_num_seqs,
+        enable_chunked_prefill=True,
+    )
+    compilation_config = SimpleNamespace(
+        cudagraph_capture_sizes=cap,
+        max_cudagraph_capture_size=max(cap) if cap else 0,
+    )
+    hf_text_config = SimpleNamespace(
+        num_experts=num_experts,
+        num_experts_per_tok=num_experts_per_tok,
+        top_k_experts=num_experts_per_tok,
+    )
+    model_config = SimpleNamespace(
+        max_model_len=max_model_len,
+        hf_text_config=hf_text_config,
+        get_num_experts=lambda: num_experts,
+    )
+    cfg = SimpleNamespace(
+        parallel_config=parallel_config,
+        scheduler_config=scheduler_config,
+        compilation_config=compilation_config,
+        model_config=model_config,
+        lora_config=None,
+        speculative_config=None,
+        cache_config=SimpleNamespace(block_size=128),
+    )
+    if extra:
+        for k, v in extra.items():
+            setattr(cfg, k, v)
+    return cfg
+
+
+def make_ascend_config(
+    *,
+    enable_fused_mc2: int = 0,
+    enable_prefill_mc2: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> SimpleNamespace:
+    """Build a lightweight stub AscendConfig for pure-function probes."""
+    cfg = SimpleNamespace(
+        enable_fused_mc2=enable_fused_mc2,
+        enable_prefill_mc2=enable_prefill_mc2,
+    )
+    if extra:
+        for k, v in extra.items():
+            setattr(cfg, k, v)
+    return cfg

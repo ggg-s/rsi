@@ -499,9 +499,10 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
         "are ALREADY booted by `rsi-mock` — import them directly without installing global sys.meta_path stub finders.\n"
         "5b. For pure-function distributed selection/capacity/routing bugs (e.g. DP/EP/TP comm-method selection or "
         "capacity derivation that only depends on local token counts or group sizes), you do NOT need multi-process "
-        "ranks: use `from rsi_analysis.verification.mock_dist_fixtures import patch_parallel_groups` (e.g. "
-        "`with patch_parallel_groups(dp_size=8, ep_size=16): ...`) and include BOTH the diverging trigger case AND "
-        "a causal control check showing the divergence disappears when the causal parameter is restored.\n"
+        "ranks: import reusable fixtures from `rsi_analysis.verification.mock_dist_fixtures` (`patch_parallel_groups`, "
+        "`make_vllm_config`, `make_ascend_config`, `patch_attrs`) instead of hand-building empty mocks, and include "
+        "BOTH the diverging trigger case AND a causal control check showing divergence disappears when the causal "
+        "parameter is restored.\n"
         "6. When `stage2_context` is present, you are in Stage-2 closed-loop repair: a real defect was already "
         "CONFIRMED on `before_fix`. You MUST provide a surgical fix via `fix_edits` (preferred: list of "
         '{"path": "<repo-relative path>", "target": "<exact verbatim substring without line numbers>", "replacement": "<fixed substring>"}' 
@@ -701,7 +702,7 @@ def _check_remote_container_health(remote_mock: str, *, timeout: int = 15) -> di
             f"docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Status}}}}|{{{{.State.ExitCode}}}}' {shlex.quote(container)}",
         ],
         timeout=timeout,
-        retries=1,
+        max_retries=1,
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[-300:]
@@ -1052,6 +1053,7 @@ def verify_report(
     max_active_probes: int = 3,
     base_sha: str | None = None,
     head_sha: str | None = None,
+    probe_lib_dir: Path | None = None,
     mock_runtime_pkgs: Path | None = None,
     mock_hardening_root: Path | None = None,
     vllm_src: Path | None = None,
@@ -1185,8 +1187,8 @@ def verify_report(
             before_res = None
             after_res = None
         else:
-            if synth_fn is None:
-                synth_fn = _build_synthesizer(provider, model_name)
+            from rsi_analysis.verification.probe_library import match_probe, register_probe
+
             snippets = _extract_issue_snippets(target_repo, issue)
             issue_for_synth = {**issue, "_verification_plan": level_plan}
             last_err: str | None = None
@@ -1194,82 +1196,105 @@ def verify_report(
             entry_point = triage["entry"]
             script_path = case_dir / "case_script.py"
             patch_path = case_dir / "fix.patch"
+            probe_source = "synthesized"
 
-            for attempt in range(1, max(1, max_attempts) + 1):
-                try:
-                    artifact = synth_fn(issue_for_synth, snippets, last_err)
-                    script_path.write_text(artifact["case_script"], encoding="utf-8")
-                    raw_patch, patch_build_err = _materialize_fix_patch(exec_repo, artifact)
-                    if patch_build_err:
-                        raise RuntimeError(f"Invalid fix_edits: {patch_build_err}")
-                    has_patch = bool(raw_patch.strip())
-                    if has_patch:
-                        patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
-                    elif patch_path.exists():
-                        patch_path.unlink()
-                    if artifact.get("entry"):
-                        entry_point = str(artifact["entry"])
-
-                    if resolved_executor == "remote_rsimock":
-                        if not remote_mock:
-                            raise RuntimeError("remote_rsimock executor requires --remote-mock")
-                        if not remote_repo_synced:
-                            ssh_host, _ = parse_remote_mock(remote_mock)
-                            _sync_repo_to_remote(
-                                ssh_host=ssh_host,
-                                target_repo=exec_repo,
-                                remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
-                            )
-                            remote_repo_synced = True
-                        exec_res = _execute_remote_rsimock(
-                            remote_mock=remote_mock,
-                            target_label=target_label,
-                            case_id=case_id,
-                            case_script=script_path,
-                            fix_patch=patch_path if has_patch else None,
-                            local_gate_out=case_dir / "gate.json",
-                            remote_workspace_host=remote_workspace_host,
-                            remote_workspace_container=remote_workspace_container,
-                        )
-                    elif resolved_executor == "rsimock":
-                        if not has_patch:
-                            raise RuntimeError("rsimock executor requires a non-empty fix_patch")
-                        gate_out = case_dir / "gate.json"
-                        default_pkgs = (
-                            Path("/workspace/rsi-mock/mock-runtime/mock_packages")
-                            if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
-                            else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
-                        )
-                        default_hard = (
-                            Path("/workspace/rsi-mock/mock-hardening")
-                            if Path("/workspace/rsi-mock/mock-hardening").is_dir()
-                            else HERE.parent / "rsi-mock/mock-hardening"
-                        )
-                        exec_res = run_rsimock_closed_loop(
-                            pr_id=case_id,
-                            pr_repo=exec_repo,
-                            case_script=script_path,
-                            fix_patch=patch_path,
-                            gate_out=gate_out,
-                            mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
-                            mock_hardening_root=mock_hardening_root or default_hard,
-                            vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
-                        )
-                    else:
-                        exec_res = _execute_local_closed_loop(
+            def _run_probe_once(use_patch: bool) -> dict:
+                nonlocal remote_repo_synced
+                if resolved_executor == "remote_rsimock":
+                    if not remote_mock:
+                        raise RuntimeError("remote_rsimock executor requires --remote-mock")
+                    if not remote_repo_synced:
+                        ssh_host, _ = parse_remote_mock(remote_mock)
+                        _sync_repo_to_remote(
+                            ssh_host=ssh_host,
                             target_repo=exec_repo,
-                            case_script=script_path,
-                            fix_patch=patch_path if has_patch else None,
+                            remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{target_label}/repo",
                         )
-                    before_st = str((exec_res.get("before_fix") or {}).get("status") or "").upper()
-                    if before_st == "ERROR" and attempt < max(1, max_attempts):
-                        raise RuntimeError(
-                            f"Probe returned status=ERROR: {(exec_res.get('before_fix') or {}).get('detail', '')}"
-                        )
-                    last_err = None
-                    break
-                except Exception as exc:  # noqa: BLE001 - bounded probe synthesis/harness retry
-                    last_err = f"attempt {attempt}: {exc}"
+                        remote_repo_synced = True
+                    return _execute_remote_rsimock(
+                        remote_mock=remote_mock,
+                        target_label=target_label,
+                        case_id=case_id,
+                        case_script=script_path,
+                        fix_patch=patch_path if use_patch else None,
+                        local_gate_out=case_dir / "gate.json",
+                        remote_workspace_host=remote_workspace_host,
+                        remote_workspace_container=remote_workspace_container,
+                    )
+                if resolved_executor == "rsimock":
+                    gate_out = case_dir / "gate.json"
+                    default_pkgs = (
+                        Path("/workspace/rsi-mock/mock-runtime/mock_packages")
+                        if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
+                        else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
+                    )
+                    default_hard = (
+                        Path("/workspace/rsi-mock/mock-hardening")
+                        if Path("/workspace/rsi-mock/mock-hardening").is_dir()
+                        else HERE.parent / "rsi-mock/mock-hardening"
+                    )
+                    return run_rsimock_closed_loop(
+                        pr_id=case_id,
+                        pr_repo=exec_repo,
+                        case_script=script_path,
+                        fix_patch=patch_path if use_patch else None,
+                        gate_out=gate_out if use_patch else None,
+                        mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
+                        mock_hardening_root=mock_hardening_root or default_hard,
+                        vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
+                        before_only=not use_patch,
+                    )
+                return _execute_local_closed_loop(
+                    target_repo=exec_repo,
+                    case_script=script_path,
+                    fix_patch=patch_path if use_patch else None,
+                )
+
+            # Tier 1: Probe-Library-First — reuse a verified probe before asking LLM to synthesize
+            matched_probe = match_probe(issue, probe_lib_dir=probe_lib_dir)
+            if matched_probe is not None:
+                try:
+                    script_path.write_text(matched_probe["script_text"], encoding="utf-8")
+                    if matched_probe.get("entry"):
+                        entry_point = str(matched_probe["entry"])
+                    lib_res = _run_probe_once(use_patch=False)
+                    lib_st = str((lib_res.get("before_fix") or {}).get("status") or "").upper()
+                    if lib_st in ("CONFIRMED", "NOT_TRIGGERED"):
+                        exec_res = lib_res
+                        probe_source = f"library:{matched_probe['id']}"
+                except Exception as exc:  # noqa: BLE001 - fall back to LLM synthesis if library probe errors
+                    last_err = f"library probe `{matched_probe['id']}` fallback: {exc}"
+
+            if exec_res is None:
+                if synth_fn is None:
+                    synth_fn = _build_synthesizer(provider, model_name)
+                for attempt in range(1, max(1, max_attempts) + 1):
+                    try:
+                        artifact = synth_fn(issue_for_synth, snippets, last_err)
+                        script_path.write_text(artifact["case_script"], encoding="utf-8")
+                        raw_patch, patch_build_err = _materialize_fix_patch(exec_repo, artifact)
+                        if patch_build_err:
+                            raise RuntimeError(f"Invalid fix_edits: {patch_build_err}")
+                        has_patch = bool(raw_patch.strip())
+                        if has_patch:
+                            patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
+                        elif patch_path.exists():
+                            patch_path.unlink()
+                        if artifact.get("entry"):
+                            entry_point = str(artifact["entry"])
+
+                        if resolved_executor == "rsimock" and not has_patch:
+                            raise RuntimeError("rsimock executor requires a non-empty fix_patch")
+                        exec_res = _run_probe_once(use_patch=has_patch)
+                        before_st = str((exec_res.get("before_fix") or {}).get("status") or "").upper()
+                        if before_st == "ERROR" and attempt < max(1, max_attempts):
+                            raise RuntimeError(
+                                f"Probe returned status=ERROR: {(exec_res.get('before_fix') or {}).get('detail', '')}"
+                            )
+                        last_err = None
+                        break
+                    except Exception as exc:  # noqa: BLE001 - bounded probe synthesis/harness retry
+                        last_err = f"attempt {attempt}: {exc}"
 
             if exec_res is None:
                 verdict = "INCONCLUSIVE"
@@ -1283,6 +1308,27 @@ def verify_report(
                 gate_path = exec_res.get("gate_path")
                 before_res = exec_res.get("before_fix")
                 after_res = exec_res.get("after_fix")
+                # Tier 3: Auto-register newly synthesized probes that pass closed-loop verification
+                # (skip writing to default global library during unit tests injecting a custom synthesizer)
+                if (
+                    probe_source == "synthesized"
+                    and (synthesizer is None or probe_lib_dir is not None)
+                    and verdict == "CONFIRMED"
+                    and isinstance(after_res, dict)
+                    and str(after_res.get("status") or "").upper() == "NOT_TRIGGERED"
+                    and script_path.is_file()
+                    and entry_point
+                ):
+                    try:
+                        register_probe(
+                            entry=entry_point,
+                            script_text=script_path.read_text(encoding="utf-8"),
+                            triggers=[entry_point.split(".")[-1]],
+                            description=str(issue.get("question") or "")[:200],
+                            probe_lib_dir=probe_lib_dir,
+                        )
+                    except Exception:
+                        pass
 
         # Annotate copy of report so benchmark_suite.py can distinguish EXTRA_REAL_BUG vs FALSE_POSITIVE
         v_issue = verified_by_id.get(issue_id)

@@ -37,6 +37,7 @@ def _run_e2e_phase(
     result_file: Path,
 ) -> dict:
     """Execute `case_script` in a clean subprocess booted with full rsi-mock + real vllm + full PR repo."""
+    rsi_analysis_root = Path(__file__).resolve().parents[2]
     bootstrap_code = f"""
 import json, runpy, site, sys
 sys.path.insert(0, {str(mock_runtime_pkgs)!r})
@@ -44,6 +45,8 @@ sys.path.insert(1, {str(mock_hardening_root)!r})
 sys.path.insert(2, {str(pr_repo)!r})
 if {str(vllm_src)!r} not in sys.path:
     sys.path.insert(3, {str(vllm_src)!r})
+if {str(rsi_analysis_root)!r} not in sys.path:
+    sys.path.append({str(rsi_analysis_root)!r})
 for _sp in site.getsitepackages():
     if _sp not in sys.path:
         sys.path.append(_sp)

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "probes": [
+    {
+      "id": "ep_moe_selection_probe",
+      "entry": "vllm_ascend.ascend_forward_context.select_moe_comm_method",
+      "script": "ep_moe_selection_probe.py",
+      "triggers": [
+        "select_moe_comm_method",
+        "set_mc2_tokens_capacity",
+        "skip_dp_coordination",
+        "mc2_tokens_capacity"
+      ],
+      "description": "Reproduces EP MoE comm-method divergence (MC2 vs ALLTOALL) when MC2 capacity is derived below max_num_batched_tokens, with capture=400 causal control."
+    }
+  ]
+}
