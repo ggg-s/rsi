@@ -110,11 +110,11 @@ def scenario_leads(sources, scenario, limit=12):
 
 _TOPOLOGY_LEAD_PATTERNS = {
     "cross_replica_sync": (
-        r"def\s+(?:dummy_run|_dummy_run|execute_dummy_batch|run_batch)|"
+        r"def[[:space:]]+(dummy_run|_dummy_run|execute_dummy_batch|run_batch)|"
         r"all_reduce|all_gather|all_to_all|dp_metadata|data_parallel_size|dp_attention"
     ),
     "execution_mode_parity": (
-        r"class\s+(?:ACLGraphWrapper|CUDAGraphWrapper|CudaGraphRunner|NpuGraphRunner)|"
+        r"class[[:space:]]+(ACLGraphWrapper|CUDAGraphWrapper|CudaGraphRunner|NpuGraphRunner)|"
         r"FULL_DECODE_ONLY|@support_torch_compile|@triton\.jit"
     ),
     "async_step_handoff": (
