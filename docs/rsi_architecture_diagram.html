@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSI 架构图 — 双循环共用同一套分析 / 验证 / 自进化主体</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      background: #ffffff;
+      color: #0f172a;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px 20px 30px;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 1340px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+      color: #0f172a;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      font-size: 13px;
+      color: #475569;
+    }
+    .canvas {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 14px;
+      padding: 14px;
+      box-shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+      overflow-x: auto;
+    }
+    svg {
+      width: 100%;
+      min-width: 1060px;
+      height: auto;
+      display: block;
+    }
+    .flow-bar {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    @media (max-width: 900px) {
+      .flow-bar { grid-template-columns: 1fr; }
+    }
+    .step-pill {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12.2px;
+      color: #334155;
+      line-height: 1.5;
+    }
+    .step-pill b {
+      display: block;
+      font-size: 13px;
+      margin-bottom: 3px;
+      color: #0f172a;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>RSI 全景架构图：内/外双循环共用同一套分析 · 验证 · 自进化主体与知识库</h1>
+      <div class="subtitle">vLLM / vLLM-Ascend / SGLang / SGLang-NPU · 双驱动入口（上）→ 唯一共用主体引擎（中）↔ 共享知识沉淀池（右）</div>
+    </header>
+
+    <div class="canvas">
+      <svg viewBox="0 0 1260 810" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+          </marker>
+          <marker id="arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed" />
+          </marker>
+          <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669" />
+          </marker>
+          <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
+          </marker>
+          <marker id="arr-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#e11d48" />
+          </marker>
+        </defs>
+
+        <!-- Pure white SVG backdrop -->
+        <rect x="0" y="0" width="1260" height="810" fill="#ffffff" />
+
+        <!-- ==================== TOP: TWO LOOP DRIVERS ==================== -->
+        <rect x="70" y="12" width="424" height="96" rx="13" fill="#eff6ff" stroke="#2563eb" stroke-width="2" />
+        <text x="88" y="37" fill="#1d4ed8" font-size="13.5" font-weight="700">🔄 内循环驱动（inner_loop.py）</text>
+        <text x="88" y="59" fill="#0f172a" font-size="11.5">输入：单仓 / 单 PR / 线上崩溃日志（--symptom-log）</text>
+        <text x="88" y="79" fill="#334155" font-size="11.2">信号：rsi-mock 实测裁决（manifest.tsv + gate.json）</text>
+        <text x="88" y="97" fill="#2563eb" font-size="10.8" font-weight="600">目标：单目标迭代至 0 误报收敛</text>
+
+        <rect x="524" y="12" width="440" height="96" rx="13" fill="#fffbeb" stroke="#d97706" stroke-width="2" />
+        <text x="542" y="37" fill="#b45309" font-size="13.5" font-weight="700">🚀 外循环驱动（outer_loop.py + benchmark_suite）</text>
+        <text x="542" y="59" fill="#0f172a" font-size="11.5">输入：离线多 PR 真值基准集（mine-git，--community off）</text>
+        <text x="542" y="79" fill="#334155" font-size="11.2">信号：冻结机制裁判（--llm-judge）+ 批量实测漏报簇</text>
+        <text x="542" y="97" fill="#b45309" font-size="10.8" font-weight="600">目标：跨版本泛化召回提升 + 额度守卫</text>
+
+        <!-- Both drivers feed into ONE shared core stack -->
+        <line x1="282" y1="108" x2="282" y2="148" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)" />
+        <line x1="744" y1="108" x2="744" y2="148" stroke="#d97706" stroke-width="2.2" marker-end="url(#arr-amber)" />
+        <text x="513" y="135" fill="#1e293b" font-size="11.5" font-weight="700" text-anchor="middle">⬇ 均调用下方同一套共用主体引擎（0 代码分叉） ⬇</text>
+
+        <!-- ==================== SHARED CORE OUTER CONTAINER ==================== -->
+        <rect x="70" y="150" width="894" height="644" rx="16" fill="#ffffff" stroke="#64748b" stroke-width="1.8" stroke-dasharray="6 4" />
+        <rect x="86" y="140" width="404" height="22" rx="6" fill="#0f172a" />
+        <text x="98" y="155" fill="#ffffff" font-size="12" font-weight="700">⚙️ 共用主体引擎（内/外循环 100% 复用同一套流程与代码）</text>
+
+        <!-- ===== STAGE 1: SHARED ANALYSIS PIPELINE ===== -->
+        <rect x="86" y="172" width="862" height="176" rx="12" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5" />
+        <text x="102" y="193" fill="#5b21b6" font-size="12.5" font-weight="700">① 共用分析流程（main.py · 双取证 → 6 纵 3 横深查 → 硬收敛）</text>
+
+        <rect x="102" y="206" width="256" height="126" rx="9" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5" />
+        <text x="116" y="229" fill="#1d4ed8" font-size="12.8" font-weight="700">零 LLM 双取证前置</text>
+        <text x="116" y="250" fill="#0f172a" font-size="11" font-weight="600">· AST 静态事实（static_facts）</text>
+        <text x="116" y="268" fill="#475569" font-size="10.4">  环导入 / 属性分裂 / Triton / 通信</text>
+        <text x="116" y="290" fill="#0f172a" font-size="11" font-weight="600">· 运行日志取证（runtime_facts）</text>
+        <text x="116" y="308" fill="#475569" font-size="10.4">  告警突发 / 卡死倒推 / rank 分叉</text>
+
+        <rect x="386" y="206" width="280" height="126" rx="9" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5" />
+        <text x="400" y="229" fill="#6d28d9" font-size="12.8" font-weight="700">6 纵 3 横深查 &amp; 硬收敛</text>
+        <text x="400" y="250" fill="#0f172a" font-size="11">· 纵：接入→调度→Prefill→KV→Decode→清理</text>
+        <text x="400" y="268" fill="#334155" font-size="11">· 横：跨副本同步 / 图等价 / 跨步异步</text>
+        <text x="400" y="290" fill="#0f172a" font-size="11">· 5 跳源码调用链 + 反证核对</text>
+        <text x="400" y="308" fill="#334155" font-size="11">· 横切必查 + explains_symptom 门禁</text>
+
+        <rect x="694" y="206" width="238" height="126" rx="9" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5" />
+        <text x="708" y="229" fill="#6d28d9" font-size="12.8" font-weight="700">结构化报告与修法</text>
+        <text x="708" y="252" fill="#0f172a" font-size="11">· PR 裁决（REQUEST_CHANGES）</text>
+        <text x="708" y="272" fill="#334155" font-size="11">· 阻塞项 / 存量兄弟路径归因</text>
+        <text x="708" y="292" fill="#047857" font-size="11" font-weight="600">· 精确修法 repair（行号+改法）</text>
+        <text x="708" y="312" fill="#475569" font-size="10.5">· 支持 --checkpoint 断点续跑</text>
+
+        <line x1="358" y1="269" x2="384" y2="269" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-violet)" />
+        <line x1="666" y1="269" x2="692" y2="269" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-violet)" />
+        <line x1="517" y1="348" x2="517" y2="374" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)" />
+
+        <!-- ===== STAGE 2: SHARED VERIFICATION & MOCK PIPELINE ===== -->
+        <rect x="86" y="376" width="862" height="226" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.5" />
+        <text x="102" y="397" fill="#065f46" font-size="12.5" font-weight="700">② 共用验证流程（auto_repro + pr_mock_e2e + rsi-mock 仿真底座）</text>
+
+        <!-- Row 1 of Stage 2 -->
+        <rect x="102" y="408" width="174" height="84" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5" />
+        <text x="114" y="429" fill="#065f46" font-size="12.2" font-weight="700">确定性 L1–L4 选层</text>
+        <text x="114" y="448" fill="#0f172a" font-size="10.5">L1 局部 / L2 模块主力</text>
+        <text x="114" y="465" fill="#334155" font-size="10.5">L3 HTTP 服务级</text>
+        <text x="114" y="482" fill="#b45309" font-size="10.5" font-weight="600">L4 真机边界跳过</text>
+
+        <rect x="298" y="408" width="184" height="84" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5" />
+        <text x="310" y="429" fill="#065f46" font-size="12.2" font-weight="700">Tier 1 · 探针库优先</text>
+        <text x="310" y="448" fill="#0f172a" font-size="10.5">命中已验证探针直跑</text>
+        <text x="310" y="465" fill="#334155" font-size="10.5">零 LLM 合成成本</text>
+        <text x="310" y="482" fill="#047857" font-size="10.5" font-weight="600">闭环通过自动入库</text>
+
+        <rect x="504" y="408" width="218" height="84" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5" />
+        <text x="516" y="429" fill="#065f46" font-size="12.2" font-weight="700">Tier 2 · 自省合成 + 3 轮自修</text>
+        <text x="516" y="448" fill="#0f172a" font-size="10.5">AST 自省精确签名 / 常量</text>
+        <text x="516" y="465" fill="#334155" font-size="10.5">LLM + 夹具合成复现探针</text>
+        <text x="516" y="482" fill="#b45309" font-size="10.5" font-weight="600">报错带 traceback 定点修</text>
+
+        <rect x="744" y="408" width="188" height="84" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.5" />
+        <text x="756" y="429" fill="#065f46" font-size="12.2" font-weight="700">命中门禁 &amp; 动态裁决</text>
+        <text x="756" y="448" fill="#be123c" font-size="10.5" font-weight="600">未调目标禁判 REFUTED</text>
+        <text x="756" y="465" fill="#0f172a" font-size="10.5">CONFIRMED / REFUTED</text>
+        <text x="756" y="482" fill="#047857" font-size="10.5">含主动探针 Stage1/2</text>
+
+        <line x1="276" y1="450" x2="296" y2="450" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-green)" />
+        <line x1="482" y1="450" x2="502" y2="450" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-green)" />
+        <line x1="722" y1="450" x2="742" y2="450" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-green)" />
+
+        <!-- Row 2 of Stage 2: rsi-mock runtime -->
+        <rect x="102" y="510" width="830" height="78" rx="9" fill="#ffffff" stroke="#0891b2" stroke-width="1.5" />
+        <text x="118" y="532" fill="#0e7490" font-size="12.2" font-weight="700">rsi-mock 多版本 CPU 仿真底座（承载 L1–L3 真实代码执行与对账）</text>
+        <text x="118" y="553" fill="#0f172a" font-size="11">• 多版本 vLLM worktree 自动切版 &amp; 分布式进程组夹具（mock_dist_fixtures）</text>
+        <text x="118" y="573" fill="#334155" font-size="11">• mock_torch_npu（假 .so · 未知 op 兜底 · Dynamo 编译期短路） · CV4/CV7/CV9 跨 rank 通信对账 · AuditGate</text>
+
+        <line x1="517" y1="602" x2="517" y2="628" stroke="#e11d48" stroke-width="2" marker-end="url(#arr-rose)" />
+
+        <!-- ===== STAGE 3: SHARED SELF-EVOLUTION PIPELINE ===== -->
+        <rect x="86" y="630" width="862" height="148" rx="12" fill="#fff1f2" stroke="#e11d48" stroke-width="1.6" />
+        <text x="102" y="652" fill="#9f1239" font-size="12.5" font-weight="700">③ 共用自我进化流程（self_iterate.py · 内/外循环调用同一套反思、演化与门禁）</text>
+
+        <rect x="102" y="666" width="192" height="94" rx="9" fill="#ffffff" stroke="#f43f5e" stroke-width="1.5" />
+        <text x="114" y="689" fill="#be123c" font-size="12.5" font-weight="700">1. 反思归因</text>
+        <text x="114" y="709" fill="#0f172a" font-size="10.5">吸收实测 CONFIRMED /</text>
+        <text x="114" y="725" fill="#0f172a" font-size="10.5">REFUTED 与跨 PR 漏报簇</text>
+        <text x="114" y="745" fill="#475569" font-size="10.3">定位系统共性盲区</text>
+
+        <rect x="316" y="666" width="194" height="94" rx="9" fill="#ffffff" stroke="#f43f5e" stroke-width="1.5" />
+        <text x="328" y="689" fill="#be123c" font-size="12.5" font-weight="700">2. 策略决策</text>
+        <text x="328" y="709" fill="#0f172a" font-size="10.5">判定方法论缺口 vs</text>
+        <text x="328" y="725" fill="#0f172a" font-size="10.5">静态规则/代码缺口</text>
+        <text x="328" y="745" fill="#475569" font-size="10.3">严禁单 PR/单模型硬编码</text>
+
+        <rect x="532" y="666" width="194" height="94" rx="9" fill="#ffffff" stroke="#f43f5e" stroke-width="1.5" />
+        <text x="544" y="689" fill="#be123c" font-size="12.5" font-weight="700">3. 隔离演化</text>
+        <text x="544" y="709" fill="#0f172a" font-size="10.5">生成候选方法细化 /</text>
+        <text x="544" y="725" fill="#0f172a" font-size="10.5">白名单通用代码补丁</text>
+        <text x="544" y="745" fill="#475569" font-size="10.3">隔离 worktree 复测</text>
+
+        <rect x="748" y="666" width="184" height="94" rx="9" fill="#ffffff" stroke="#f43f5e" stroke-width="1.5" />
+        <text x="760" y="689" fill="#be123c" font-size="12.5" font-weight="700">4. 严苛门禁</text>
+        <text x="760" y="709" fill="#047857" font-size="10.5" font-weight="600">单测 + 0 误报 + 净增</text>
+        <text x="760" y="725" fill="#047857" font-size="10.5">→ 原子晋升写入知识库</text>
+        <text x="760" y="745" fill="#be123c" font-size="10.3">退化 / 过拟合 → 回滚</text>
+
+        <line x1="294" y1="713" x2="314" y2="713" stroke="#e11d48" stroke-width="1.6" marker-end="url(#arr-rose)" />
+        <line x1="510" y1="713" x2="530" y2="713" stroke="#e11d48" stroke-width="1.6" marker-end="url(#arr-rose)" />
+        <line x1="726" y1="713" x2="746" y2="713" stroke="#e11d48" stroke-width="1.6" marker-end="url(#arr-rose)" />
+
+        <!-- ==================== LEFT FEEDBACK ARCS: INNER vs OUTER LOOP ==================== -->
+        <!-- Inner loop return arc (blue) -->
+        <path d="M 86 700 L 42 700 L 42 60 L 68 60" fill="none" stroke="#2563eb" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-blue)" />
+        <text x="27" y="385" fill="#1d4ed8" font-size="11.5" font-weight="700" transform="rotate(-90 27 385)" text-anchor="middle">内循环迭代（单仓重跑收敛）</text>
+
+        <!-- Outer loop return arc (amber) -->
+        <path d="M 86 734 L 14 734 L 14 4 L 744 4 L 744 10" fill="none" stroke="#d97706" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)" />
+        <text x="515" y="790" fill="#b45309" font-size="11" font-weight="600" text-anchor="middle">外循环跨轮次迭代（晋升后在多 PR 离线基准集上开启下一轮评测与演进）</text>
+
+        <!-- ==================== RIGHT PILLAR: SHARED KNOWLEDGE & EXPERIENCE STORE ==================== -->
+        <rect x="990" y="12" width="258" height="782" rx="16" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" />
+        <rect x="1006" y="4" width="212" height="22" rx="6" fill="#b45309" />
+        <text x="1018" y="19" fill="#ffffff" font-size="12" font-weight="700">📚 共用知识与经验沉淀池</text>
+        <text x="1008" y="46" fill="#78350f" font-size="11" font-weight="600">内/外循环共同读写 · 持续复利</text>
+
+        <!-- Asset 1 -->
+        <rect x="1006" y="64" width="226" height="122" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.5" />
+        <text x="1020" y="88" fill="#1d4ed8" font-size="12.5" font-weight="700">1. 排障方法论库</text>
+        <text x="1020" y="109" fill="#0f172a" font-size="10.8" font-weight="600">methods.json / learned_methods</text>
+        <text x="1020" y="129" fill="#475569" font-size="10.5">社区修复经验 + 实战提炼</text>
+        <text x="1020" y="147" fill="#475569" font-size="10.5">跨引擎排查步骤与反证法则</text>
+        <text x="1020" y="167" fill="#2563eb" font-size="10.2" font-weight="600">↔ 供 ① 分析流程直接读取</text>
+
+        <!-- Asset 2 -->
+        <rect x="1006" y="212" width="226" height="122" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5" />
+        <text x="1020" y="236" fill="#6d28d9" font-size="12.5" font-weight="700">2. 历史裁决先验库</text>
+        <text x="1020" y="257" fill="#0f172a" font-size="10.8" font-weight="600">manifest.tsv → --scenario</text>
+        <text x="1020" y="277" fill="#475569" font-size="10.5">已证伪 / 不可达路径先验</text>
+        <text x="1020" y="295" fill="#475569" font-size="10.5">避免后续重复分析与验证</text>
+        <text x="1020" y="315" fill="#7c3aed" font-size="10.2" font-weight="600">↔ 供 ① 分析流程过滤噪音</text>
+
+        <!-- Asset 3 -->
+        <rect x="1006" y="360" width="226" height="134" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.5" />
+        <text x="1020" y="384" fill="#047857" font-size="12.5" font-weight="700">3. 可复用探针资产库</text>
+        <text x="1020" y="405" fill="#0f172a" font-size="10.8" font-weight="600">probe_registry + probes/</text>
+        <text x="1020" y="425" fill="#475569" font-size="10.5">闭环 CONFIRMED 自动入库</text>
+        <text x="1020" y="443" fill="#475569" font-size="10.5">同类问题直接复用、零合成</text>
+        <text x="1020" y="463" fill="#065f46" font-size="10.5">（ep_moe / shm_ring 等）</text>
+        <text x="1020" y="481" fill="#059669" font-size="10.2" font-weight="600">↔ 供 ② 验证流程优先命中</text>
+
+        <!-- Asset 4 -->
+        <rect x="1006" y="520" width="226" height="122" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.5" />
+        <text x="1020" y="544" fill="#b45309" font-size="12.5" font-weight="700">4. 通用规则与仿真能力</text>
+        <text x="1020" y="565" fill="#0f172a" font-size="10.8" font-weight="600">static_facts / runtime_facts</text>
+        <text x="1020" y="585" fill="#475569" font-size="10.5">确定性静态规则 · 分布式夹具</text>
+        <text x="1020" y="603" fill="#475569" font-size="10.5">Dynamo 短路 · CV9 通信对账</text>
+        <text x="1020" y="623" fill="#b45309" font-size="10.2" font-weight="600">↔ 经门禁直接升级 ①② 层</text>
+
+        <!-- Unified Write Gate -->
+        <rect x="1006" y="668" width="226" height="96" rx="10" fill="#ffe4e6" stroke="#e11d48" stroke-width="1.6" />
+        <text x="1020" y="695" fill="#9f1239" font-size="12.8" font-weight="700">⬆ 统一门禁沉淀入口</text>
+        <text x="1020" y="718" fill="#881337" font-size="10.8">只有通过 ③ 严苛门禁的</text>
+        <text x="1020" y="736" fill="#881337" font-size="10.8">方法 / 探针 / 规则才写入</text>
+
+        <!-- Bidirectional Arrows: Shared Core <-> Knowledge Store -->
+        <line x1="1006" y1="228" x2="950" y2="228" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-violet)" />
+        <line x1="948" y1="252" x2="1004" y2="252" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-blue)" />
+        <line x1="1006" y1="432" x2="950" y2="432" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)" />
+        <line x1="948" y1="458" x2="1004" y2="458" stroke="#059669" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arr-green)" />
+        <line x1="1006" y1="560" x2="950" y2="560" stroke="#d97706" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-amber)" />
+        <line x1="948" y1="713" x2="1004" y2="713" stroke="#e11d48" stroke-width="2.2" marker-end="url(#arr-rose)" />
+        <line x1="1119" y1="668" x2="1119" y2="644" stroke="#d97706" stroke-width="1.8" marker-end="url(#arr-amber)" />
+      </svg>
+    </div>
+
+    <div class="flow-bar">
+      <div class="step-pill"><b style="color:#0f172a">⚙️ 唯一共用主体（0 分叉）</b>分析（①）、验证与仿真（②）、自进化（③）全部只有一套实现，内/外循环 100% 复用。</div>
+      <div class="step-pill"><b style="color:#1d4ed8">🔄 内循环 vs 🚀 外循环</b>差异仅在顶部驱动与裁判信号：内循环靠单仓实测收敛，外循环靠多 PR 冻结裁判泛化。</div>
+      <div class="step-pill"><b style="color:#b45309">📚 共用知识沉淀池</b>方法论、裁决先验、探针资产与通用规则统一经门禁沉淀，实时反哺下一次分析与验证。</div>
+    </div>
+  </div>
+</body>
+</html>

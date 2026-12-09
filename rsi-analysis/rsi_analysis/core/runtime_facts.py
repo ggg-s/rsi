@@ -13,6 +13,7 @@ Extracts 4 general, high-signal runtime fact families from arbitrarily large cra
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import re
 from collections import Counter, defaultdict
@@ -285,6 +286,182 @@ def _extract_timeout_alignments(
     return alignments[:8]
 
 
+_NON_DEFAULT_ARGS_RE = re.compile(
+    r"(?:non-default\s+args\s*[:=]\s*(\{.*\})|(?:ServerArgs|Namespace)\s*(\(.*\)))",
+    re.I,
+)
+_ENUM_REPR_RE = re.compile(r"<([A-Za-z_][A-Za-z0-9_.]*):[^>]*>")
+_KEY_VAL_PAIR_RE = re.compile(
+    r"(?:['\"]([A-Za-z_][A-Za-z0-9_.]*)['\"]\s*:\s*|\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)"
+    r"('[^']*'|\"[^\"]*\"|<[^>]+>|[+-]?\d+(?:\.\d+)?|\bTrue\b|\bFalse\b|\bNone\b|\[[^\]]*\])"
+)
+
+_INTERESTING_CONFIG_KEYS = (
+    "model",
+    "tensor_parallel_size",
+    "tp_size",
+    "data_parallel_size",
+    "dp_size",
+    "pipeline_parallel_size",
+    "pp_size",
+    "enable_expert_parallel",
+    "enable_dp_attention",
+    "async_scheduling",
+    "enable_overlap_scheduler",
+    "enforce_eager",
+    "max_num_batched_tokens",
+    "max_num_seqs",
+    "max_model_len",
+    "gpu_memory_utilization",
+    "kv_role",
+    "kv_connector",
+    "cudagraph_mode",
+    "cudagraph_capture_sizes",
+    "max_cudagraph_capture_size",
+    "num_speculative_tokens",
+    "speculative_method",
+    "recompute_scheduler_enable",
+)
+
+
+def _sanitize_py_literal(raw: str) -> str:
+    """Replace non-literal enum reprs like `<CUDAGraphMode.FULL_DECODE_ONLY: (2, 0)>` with quoted names."""
+    def _enum_sub(m: re.Match[str]) -> str:
+        name = m.group(1).rsplit(".", 1)[-1]
+        return repr(name)
+
+    return _ENUM_REPR_RE.sub(_enum_sub, raw)
+
+
+def _coerce_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if s.startswith("<") and s.endswith(">"):
+        m = _ENUM_REPR_RE.match(s)
+        if m:
+            return m.group(1).rsplit(".", 1)[-1]
+        return s
+    try:
+        return ast.literal_eval(s)
+    except Exception:
+        if s.lower() == "true":
+            return True
+        if s.lower() == "false":
+            return False
+        if s.lower() == "none":
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                return float(s)
+            except ValueError:
+                return s.strip("'\"")
+
+
+def _flatten_config(obj: Any, prefix: str = "", out: dict[str, Any] | None = None) -> dict[str, Any]:
+    if out is None:
+        out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                _flatten_config(v, key, out)
+            else:
+                out[key] = v
+    return out
+
+
+def _parse_log_config_blob(blob: str) -> dict[str, Any]:
+    """Parse a Python dict / constructor dump from startup logs into flat key-value pairs."""
+    sanitized = _sanitize_py_literal(blob)
+    if sanitized.startswith("{") and sanitized.endswith("}"):
+        try:
+            parsed = ast.literal_eval(sanitized)
+            if isinstance(parsed, dict):
+                return _flatten_config(parsed)
+        except Exception:
+            pass
+    # Fallback regex extraction handles mixed dict + constructor calls like KVTransferConfig(kv_role='kv_consumer')
+    extracted: dict[str, Any] = {}
+    for m in _KEY_VAL_PAIR_RE.finditer(sanitized):
+        key = m.group(1) or m.group(2)
+        val_raw = m.group(3)
+        if not key or val_raw is None:
+            continue
+        if key not in extracted:
+            extracted[key] = _coerce_scalar(val_raw)
+    return extracted
+
+
+def _extract_deployment_config(lines: list[str]) -> dict[str, Any]:
+    """Extract deployment configuration and general topology facts from startup args dumps in logs."""
+    raw_cfg: dict[str, Any] = {}
+    source_line: int | None = None
+    for idx, ln in enumerate(lines[:600], start=1):
+        m = _NON_DEFAULT_ARGS_RE.search(ln)
+        if not m:
+            continue
+        blob = m.group(1) or m.group(2) or ""
+        parsed = _parse_log_config_blob(blob)
+        if parsed:
+            if source_line is None:
+                source_line = idx
+            for k, v in parsed.items():
+                raw_cfg.setdefault(k, v)
+
+    if not raw_cfg:
+        return {}
+
+    selected: dict[str, Any] = {}
+    for full_k, val in raw_cfg.items():
+        leaf = full_k.rsplit(".", 1)[-1]
+        if leaf in _INTERESTING_CONFIG_KEYS or full_k in _INTERESTING_CONFIG_KEYS:
+            selected[full_k] = val
+    if not selected:
+        selected = dict(list(raw_cfg.items())[:20])
+
+    # General topology derivations only (no incident-specific heuristics)
+    def _int_opt(*keys: str) -> int | None:
+        for k in keys:
+            for fk, v in raw_cfg.items():
+                if fk == k or fk.rsplit(".", 1)[-1] == k:
+                    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                        return v
+        return None
+
+    def _bool_opt(*keys: str) -> bool | None:
+        for k in keys:
+            for fk, v in raw_cfg.items():
+                if fk == k or fk.rsplit(".", 1)[-1] == k:
+                    if isinstance(v, bool):
+                        return v
+        return None
+
+    derived: dict[str, Any] = {}
+    dp = _int_opt("data_parallel_size", "dp_size") or 1
+    tp = _int_opt("tensor_parallel_size", "tp_size") or 1
+    if dp > 1 or tp > 1:
+        derived["dp_x_tp"] = dp * tp
+    ep_enabled = _bool_opt("enable_expert_parallel")
+    if ep_enabled:
+        derived["ep_world_size"] = dp * tp
+    has_capture_sizes = any(
+        fk.rsplit(".", 1)[-1] in ("cudagraph_capture_sizes", "max_cudagraph_capture_size") and v
+        for fk, v in raw_cfg.items()
+    )
+    has_cg_mode = any(fk.rsplit(".", 1)[-1] == "cudagraph_mode" for fk in raw_cfg)
+    if has_cg_mode and not has_capture_sizes:
+        derived["cudagraph_capture_sizes_unset"] = True
+
+    out: dict[str, Any] = {
+        "source_line": source_line,
+        "config": selected,
+    }
+    if derived:
+        out["derived"] = derived
+    return out
+
+
 def extract_runtime_facts(
     log_text: str,
     *,
@@ -295,6 +472,7 @@ def extract_runtime_facts(
     if not log_text or not log_text.strip():
         return {}
     lines = log_text.splitlines()
+    deploy_cfg = _extract_deployment_config(lines)
     warning_bursts = _extract_warning_bursts(lines)
     stall_origins = _extract_stall_origins(lines)
     rank_div = _extract_rank_path_divergence(lines)
@@ -307,6 +485,8 @@ def extract_runtime_facts(
             "total_bytes": len(log_text.encode("utf-8", errors="replace")),
         }
     }
+    if deploy_cfg:
+        facts["deployment_config"] = deploy_cfg
     if warning_bursts:
         facts["warning_bursts"] = warning_bursts
     if stall_origins:
@@ -329,6 +509,13 @@ def format_runtime_facts_block(facts: dict[str, Any]) -> str:
             f"- Log source: `{summary.get('path') or 'inline'}` "
             f"({summary.get('total_lines', 0)} lines, {summary.get('total_bytes', 0)} bytes)."
         )
+    dep = facts.get("deployment_config") or {}
+    if dep.get("config"):
+        cfg_items = ", ".join(f"{k}={v!r}" for k, v in list(dep["config"].items())[:20])
+        parts.append(f"- **Extracted Deployment Config** (line {dep.get('source_line') or '?'}): {cfg_items}")
+        if dep.get("derived"):
+            der_items = ", ".join(f"{k}={v!r}" for k, v in dep["derived"].items())
+            parts.append(f"  - Derived topology: {der_items}")
     if facts.get("stall_origins"):
         st_lines = [
             f"  - observed={s.get('observed_at') or '?'} elapsed={s.get('elapsed_s')}s -> "

@@ -142,6 +142,48 @@ class RuntimeFactsAndHardeningTest(unittest.TestCase):
                 self.assertEqual(fake_sg.get_moe_expert_parallel_group().world_size, 16)
                 self.assertEqual(fake_sg.get_tensor_model_parallel_group().world_size, 4)
 
+    def test_extract_deployment_config_non_literal_dump_and_topology(self) -> None:
+        log = (
+            "2026-12-09 01:00:00 INFO [cli] non-default args: "
+            "{'model': '/models/dsv4', 'data_parallel_size': 8, 'tensor_parallel_size': 2, "
+            "'enable_expert_parallel': True, 'async_scheduling': True, 'max_num_batched_tokens': 400, "
+            "'compilation_config': {'cudagraph_mode': <CUDAGraphMode.FULL_DECODE_ONLY: (2, 0)>}, "
+            "'kv_transfer_config': KVTransferConfig(kv_role='kv_consumer', kv_connector='MooncakeConnector')}\n"
+        )
+        facts = extract_runtime_facts(log)
+        dep = facts.get("deployment_config") or {}
+        cfg = dep.get("config") or {}
+        self.assertEqual(cfg.get("data_parallel_size"), 8)
+        self.assertEqual(cfg.get("tensor_parallel_size"), 2)
+        self.assertEqual(cfg.get("enable_expert_parallel"), True)
+        self.assertEqual(cfg.get("async_scheduling"), True)
+        self.assertEqual(cfg.get("max_num_batched_tokens"), 400)
+        self.assertEqual(cfg.get("cudagraph_mode"), "FULL_DECODE_ONLY")
+        self.assertEqual(cfg.get("kv_role"), "kv_consumer")
+        self.assertEqual(cfg.get("kv_connector"), "MooncakeConnector")
+        derived = dep.get("derived") or {}
+        self.assertEqual(derived.get("dp_x_tp"), 16)
+        self.assertEqual(derived.get("ep_world_size"), 16)
+        self.assertTrue(derived.get("cudagraph_capture_sizes_unset"))
+        block = format_runtime_facts_block(facts)
+        self.assertIn("Extracted Deployment Config", block)
+        self.assertIn("FULL_DECODE_ONLY", block)
+        self.assertIn("ep_world_size=16", block)
+
+    def test_extract_deployment_config_sglang_and_empty_noop(self) -> None:
+        sg_log = (
+            "2026-12-09 01:00:00 INFO ServerArgs(dp_size=4, tp_size=2, "
+            "enable_dp_attention=True, enable_overlap_scheduler=True)\n"
+        )
+        facts = extract_runtime_facts(sg_log)
+        dep = facts.get("deployment_config") or {}
+        self.assertEqual(dep["config"].get("dp_size"), 4)
+        self.assertEqual(dep["config"].get("enable_overlap_scheduler"), True)
+        self.assertEqual(dep["derived"].get("dp_x_tp"), 8)
+
+        plain_facts = extract_runtime_facts("2026-12-09 01:00:00 INFO Server ready\n")
+        self.assertNotIn("deployment_config", plain_facts)
+
 
 if __name__ == "__main__":
     unittest.main()

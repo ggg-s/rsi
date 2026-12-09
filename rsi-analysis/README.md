@@ -18,10 +18,10 @@ rsi-analysis/
 │   │   └── prompts.py          # 全模式静态事实指令、PR Diff / 场景 / 横切 / 症状归因指令
 │   ├── inputs/                 # Git/目录快照、PR diff 分片、scenario/topology/symptom 日志锚点
 │   ├── models/                 # Chat / Codex / Antigravity 模型适配层
-│   ├── verification/           # auto_repro、active_mock_probe、pr_mock_e2e、vllm_env_adapter、mock_dist_fixtures
+│   ├── verification/           # auto_repro、active_mock_probe、pr_mock_e2e、probe_library、probe_introspect、vllm_env_adapter、mock_dist_fixtures
 │   ├── evolution/              # benchmark_suite（含离线 --llm-judge）、outer_loop、self_iterate
-│   └── resources/              # converge.md、methods.json、learned_methods.json、patterns.json
-└── tests/                      # 175 项单元测试
+│   └── resources/              # converge.md、methods.json、learned_methods.json、patterns.json、probes/（可复用探针库）
+└── tests/                      # 182 项单元测试
 ```
 
 ## 核心分析维度（6 纵 + 3 横 + 双取证引擎）
@@ -223,12 +223,16 @@ python3 rsi-analysis/mock_bridge.py feedback \
 
 ## 动态 Mock 闭环、基准评测与外循环自迭代
 
-### 1. 自动复现与主动探针（`auto_repro.py`）
-支持在本地或远程 `rsi-mock` 容器（如 `--remote-mock server182:gq-vllm-backup`）中自动合成复现脚本并执行闭环验证：
+### 1. 自动复现、探针库优先与防假否证闭环（`auto_repro.py`）
+支持在本地或远程 `rsi-mock` 容器（如 `--remote-mock server182:gq-vllm-backup`）中执行确定性分级验证（**L1 局部/配置守卫 → L2 完整仓库模块级 → L3 HTTP 服务级 → L4 真机硬件边界直通 `UNREACHABLE`**）：
 - 支持验证 `supported` / `open` / `blocked(runtime_evidence | missing_configuration | missing_source)`；验证 `CONFIRMED` 的 `blocked` 问题会自动晋升为 `supported`。
-- **容器健康预检（`ENV_DOWN`）与跨平台同步**：执行远端验证前先校验容器运行态（容器停止或被 SIGKILL 退出码 137 时直接报 `ENV_DOWN`，不误记为 `INCONCLUSIVE`）；仓库同步支持 POSIX `rsync` 与 Windows `tar-over-ssh` 自动兜底，并忽略坏软链。
-- **公共分布式组桩化夹具（`mock_dist_fixtures.py`）**：提供 `patch_parallel_groups(dp_size=..., ep_size=..., tp_size=...)`（兼容 vLLM / vLLM-Ascend / SGLang），纯函数型分布式选型/容量问题无需起多进程即可在单进程内完成触发 + 反证对照复现。
-- **降噪与跨版本适配**：内置 `ENV_MISMATCH` 噪音过滤、Triton 设备属性预初始化，以及 `vllm_env_adapter.py`（自动解析目标仓库声明的 `vllm` 版本/Commit，并通过只读 `git worktree` 覆盖 `PYTHONPATH`）；非 PR 模式报告自动回退到 `inspected_paths` 执行主动探针。
+- **探针库优先 + 闭环自动沉淀（`probe_library.py`）**：命中 `resources/probes/probe_registry.json` 的已验证探针（如 `ep_moe_selection_probe.py`、`shm_ring_buffer_stall_probe.py`）时直接复用、零 LLM 合成成本；未命中再走动态合成，闭环验证通过的合成探针自动沉淀回库。
+- **合成前 AST 目标自省（`probe_introspect.py`）**：零 LLM 成本，合成前自动提取目标模块路径、精确函数签名、import-time 绑定常量（如 `X = envs.X`）以及 `mock_dist_fixtures` 桩化建议，消除靠猜导入和参数。
+- **目标函数命中门禁（防假否证）**：探针子进程通过 `sys.setprofile` + `threading.setprofile` 统计目标入口符号真实调用次数；若探针返回 `NOT_TRIGGERED` 但 `target_entry_hits == 0`，**禁止判 `REFUTED`**，强制降级为 `INCONCLUSIVE (TARGET_NOT_REACHED)` 并触发修复。
+- **3 轮执行-诊断-定点修复闭环（`--max-attempts 3`）**：探针报错、`TARGET_NOT_REACHED` 或 `harness_noise` 时，自动从 traceback 补全源码片段并回喂 `repair_context` 做定点修复。
+- **容器健康预检（`ENV_DOWN`）与跨平台同步**：执行远端验证前先校验容器运行态（容器停止或被 SIGKILL 退出码 137 时直接报 `ENV_DOWN`）；仓库同步支持 POSIX `rsync` 与 Windows `tar-over-ssh` 自动兜底，并忽略坏软链。
+- **公共分布式组桩化夹具（`mock_dist_fixtures.py`）**：提供 `patch_parallel_groups` / `make_vllm_config` / `make_ascend_config` / `patch_attrs`（兼容 vLLM / vLLM-Ascend / SGLang），纯函数型分布式选型/容量问题可在单进程内完成触发 + 反证对照复现。
+- **跨版本与编译期兼容（`vllm_env_adapter.py` + `rsi-mock`）**：自动按目标仓库声明的 `vllm` 版本切换只读 `git worktree`；`rsi-mock` 内置 `torch.compile` / Dynamo 编译期守卫短路，以及 **CV9 跨 rank 集合通信一致性账本（`mock_hcom.collective_parity`）**——设置 `MOCK_COLLECTIVE_PARITY_DIR` 后按 `(group, step)` 毫秒级捕获 `ALLTOALL vs MC2` 或漏调 `all_reduce` 等分布式不对称死锁。
 
 ### 2. 离线基准挖掘与严格机制裁判（`benchmark_suite.py`）
 ```sh
@@ -259,5 +263,9 @@ python3 rsi-analysis/outer_loop.py \
 
 ### 4. 运行单元测试
 ```sh
+# rsi-analysis 单元测试（182 项）
 PYTHONPATH=rsi-analysis python3 -m unittest discover -s rsi-analysis/tests -p "test_*.py"
+
+# rsi-mock CV9 跨 rank 集合通信对账测试
+python3 -m unittest rsi-mock/mock-runtime/mock_packages/tests/test_collective_parity_cv9.py
 ```
