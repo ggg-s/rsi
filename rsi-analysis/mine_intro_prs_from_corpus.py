@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Strictly line-attributed introducing-PR miner from dev_corpus_v1.jsonl.
+
+For each high-confidence `REAL_BUG` fix commit in `dev_corpus_v1.jsonl`, traces the exact
+deleted/modified buggy lines on `<fix_sha>~1` via `git blame --porcelain` on full-history
+local git repositories to find the exact original bug-introducing PR commit (`intro_sha`).
+
+Strict 4-point verification guarantees every positive case is an authentic introducing PR:
+1. Non-trivial deleted/modified lines exist in `git diff <fix_sha>~1 <fix_sha> -- <file>`.
+2. Dominant `intro_sha` owns >= 70% of the blamed buggy lines (100% if <= 3 lines).
+3. `intro_sha` is a single-parent, non-revert, focused commit (1..20 files, <=1200 diff lines)
+   that is a strict ancestor of `<fix_sha>~1`.
+4. `git diff <intro_sha>~1 <intro_sha> -- <file>` literally ADDED (`+`) at least one of the
+   exact blamed buggy lines or `old_code_evidence` snippets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import subprocess
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_PR_NUM_RE = re.compile(r"\(#(\d+)\)")
+
+MODES = (
+    "HANG_DEADLOCK",
+    "MEM_OR_RESOURCE_LEAK",
+    "CRASH",
+    "SILENT_WRONG_OUTPUT",
+    "CONTRACT_VIOLATION",
+)
+
+
+def _is_runtime_src(path: str) -> bool:
+    p = path.lower()
+    if not p.endswith((".py", ".cpp", ".cu", ".h", ".hpp")):
+        return False
+    bad = ("test/", "tests/", "benchmark/", "benchmarks/", "examples/", "docs/", "setup.py")
+    return not any(b in p for b in bad)
+
+
+def _is_meaningful_code_line(text: str) -> bool:
+    s = text.strip()
+    if not s or len(s) < 6:
+        return False
+    if s.startswith(("#", "//", "/*", "*", '"""', "'''")):
+        return False
+    if s.startswith(("import ", "from ", "pass", "return None")):
+        return False
+    return True
+
+
+def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args=["git", *args], returncode=124, stdout="", stderr="timeout")
+
+
+def _extract_deleted_old_lines(repo: Path, fix_sha: str, rel_file: str) -> list[tuple[int, str]]:
+    """Return `(old_line_no, code_text)` for meaningful lines deleted/modified by `fix_sha`."""
+    p = _git(repo, "diff", "-U0", f"{fix_sha}~1", fix_sha, "--", rel_file)
+    if p.returncode != 0 or not p.stdout:
+        return []
+    out: list[tuple[int, str]] = []
+    cur_old = 0
+    for ln in p.stdout.splitlines():
+        m = _HUNK_RE.match(ln)
+        if m:
+            cur_old = int(m.group(1))
+            continue
+        if ln.startswith("---") or ln.startswith("+++"):
+            continue
+        if ln.startswith("-"):
+            code = ln[1:]
+            if _is_meaningful_code_line(code):
+                out.append((cur_old, code.strip()))
+            cur_old += 1
+        elif not ln.startswith("+"):
+            cur_old += 1
+    return out
+
+
+def _blame_lines(repo: Path, rev: str, rel_file: str, line_nos: list[int]) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    if not line_nos:
+        return counts
+    cmd = ["blame", "--first-parent", "--porcelain"]
+    for ln in line_nos[:6]:
+        cmd.extend(["-L", f"{ln},{ln}"])
+    cmd.extend([rev, "--", rel_file])
+    p = _git(repo, *cmd, timeout=45)
+    if p.returncode != 0:
+        return counts
+    for raw in p.stdout.splitlines():
+        if re.match(r"^[0-9a-f]{40} \d+ \d+", raw):
+            sha = raw.split()[0]
+            counts[sha] += 1
+    return counts
+
+
+def _select_blame_lines(
+    del_lines: list[tuple[int, str]],
+    old_evidence: list[str],
+    limit: int = 6,
+) -> list[tuple[int, str]]:
+    """Prioritize deleted lines matching `old_code_evidence`, then longest specific lines."""
+    ev_strs = [str(e).strip() for e in old_evidence if len(str(e).strip()) >= 8]
+    matched = [item for item in del_lines if any(ev in item[1] or item[1] in ev for ev in ev_strs)]
+    if matched:
+        rest = [item for item in del_lines if item not in matched]
+        rest.sort(key=lambda x: len(x[1]), reverse=True)
+        return (matched + rest)[:limit]
+    ordered = sorted(del_lines, key=lambda x: len(x[1]), reverse=True)
+    return ordered[:limit]
+
+
+def _verify_intro_commit(
+    repo: Path,
+    intro_sha: str,
+    fix_sha: str,
+    rel_file: str,
+    blamed_texts: list[str],
+    old_evidence: list[str],
+) -> dict[str, Any] | None:
+    if intro_sha == fix_sha:
+        return None
+    # Single parent & subject check
+    meta = _git(repo, "show", "-s", "--format=%P%n%s", intro_sha)
+    if meta.returncode != 0:
+        return None
+    meta_lines = meta.stdout.splitlines()
+    if len(meta_lines) < 2:
+        return None
+    parents = meta_lines[0].strip().split()
+    subject = meta_lines[1].strip()
+    if len(parents) != 1:
+        return None
+    if subject.lower().startswith(("revert ", "merge ")):
+        return None
+
+    # Strict ancestor check
+    anc = _git(repo, "merge-base", "--is-ancestor", intro_sha, f"{fix_sha}~1")
+    if anc.returncode != 0:
+        return None
+
+    # Focused PR size check (avoid massive repo-wide reformats / initial imports)
+    ns = _git(repo, "diff", "--numstat", f"{intro_sha}~1", intro_sha)
+    if ns.returncode != 0:
+        return None
+    files: list[str] = []
+    total_churn = 0
+    for row in ns.stdout.splitlines():
+        parts = row.split("\t")
+        if len(parts) < 3:
+            continue
+        files.append(parts[2])
+        if parts[0].isdigit():
+            total_churn += int(parts[0])
+        if parts[1].isdigit():
+            total_churn += int(parts[1])
+    if not (1 <= len(files) <= 20) or not (3 <= total_churn <= 1200):
+        return None
+    if rel_file not in files:
+        return None
+
+    # Direct evidence check: `intro_sha` MUST literally add (`+`) at least one blamed buggy line
+    idiff = _git(repo, "diff", "-U0", f"{intro_sha}~1", intro_sha, "--", rel_file)
+    if idiff.returncode != 0 or not idiff.stdout:
+        return None
+    added_lines = [
+        ln[1:].strip()
+        for ln in idiff.stdout.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++") and len(ln[1:].strip()) >= 6
+    ]
+    added_set = set(added_lines)
+
+    matched_line: str | None = None
+    for bt in blamed_texts:
+        if bt in added_set or any(bt in al for al in added_lines):
+            matched_line = bt
+            break
+    if matched_line is None:
+        for ev in old_evidence:
+            evs = str(ev).strip()
+            if len(evs) >= 8 and any(evs in al for al in added_lines):
+                matched_line = evs
+                break
+    if matched_line is None:
+        return None
+
+    m_pr = _PR_NUM_RE.search(subject)
+    return {
+        "intro_sha": intro_sha,
+        "base_sha": f"{intro_sha}~1",
+        "intro_subject": subject,
+        "intro_pr_number": int(m_pr.group(1)) if m_pr else None,
+        "intro_files_count": len(files),
+        "intro_total_churn": total_churn,
+        "intro_changed_files": files,
+        "matched_buggy_line": matched_line[:160],
+    }
+
+
+def _verify_negative_commit(repo: Path, sha: str, target_files: list[str]) -> dict[str, Any] | None:
+    meta = _git(repo, "show", "-s", "--format=%P%n%s", sha)
+    if meta.returncode != 0:
+        return None
+    lines = meta.stdout.splitlines()
+    if len(lines) < 2:
+        return None
+    parents = lines[0].strip().split()
+    subject = lines[1].strip()
+    if len(parents) != 1 or subject.lower().startswith(("revert ", "merge ")):
+        return None
+    ns = _git(repo, "diff", "--numstat", f"{sha}~1", sha)
+    if ns.returncode != 0:
+        return None
+    files = [r.split("\t")[2] for r in ns.stdout.splitlines() if len(r.split("\t")) >= 3]
+    if not (1 <= len(files) <= 15):
+        return None
+    if not any(f in files for f in target_files):
+        return None
+    m_pr = _PR_NUM_RE.search(subject)
+    return {
+        "intro_sha": sha,
+        "base_sha": f"{sha}~1",
+        "intro_subject": subject,
+        "intro_pr_number": int(m_pr.group(1)) if m_pr else None,
+        "intro_files_count": len(files),
+        "intro_changed_files": files,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Mine strictly blame-verified introducing PRs from dev_corpus_v1.jsonl")
+    parser.add_argument("--corpus", type=Path, required=True)
+    parser.add_argument("--repos-root", type=Path, default=Path.home() / ".cache/rsi-analysis/full_repos")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--pos-per-repo", type=int, default=14)
+    parser.add_argument("--neg-per-repo", type=int, default=3)
+    args = parser.parse_args()
+
+    pos_candidates: dict[str, dict[str, list[tuple[dict, dict]]]] = defaultdict(lambda: defaultdict(list))
+    neg_candidates: dict[str, list[tuple[dict, list[dict]]]] = defaultdict(list)
+
+    with args.corpus.open(encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            repo = d.get("repo")
+            if repo not in ("vllm-ascend", "vllm", "sglang"):
+                continue
+            if not d.get("pre_sha_checked") or d.get("diff_truncated"):
+                continue
+            fvs = d.get("file_verdicts") or []
+            if not fvs:
+                continue
+
+            real_fvs = [
+                fv for fv in fvs
+                if fv.get("verdict") == "REAL_BUG"
+                and fv.get("confidence") == "high"
+                and not (fv.get("needed_context") or [])
+                and _is_runtime_src(fv.get("file") or "")
+                and fv.get("failure_mode") in MODES
+                and isinstance(fv.get("pre_commit_defect"), dict)
+                and len(fv["pre_commit_defect"].get("causal_chain") or []) >= 2
+                and bool(fv["pre_commit_defect"].get("violated_invariant"))
+            ]
+            if real_fvs and len(real_fvs) <= 3:
+                pos_candidates[repo][real_fvs[0]["failure_mode"]].append((d, real_fvs[0]))
+                continue
+
+            if all(fv.get("verdict") == "NOT_A_BUG" and fv.get("confidence") == "high" for fv in fvs):
+                rt = [fv for fv in fvs if _is_runtime_src(fv.get("file") or "")]
+                if 1 <= len(rt) <= 3:
+                    neg_candidates[repo].append((d, rt))
+
+    def _mine_one_repo(repo_idx: int, repo_name: str) -> tuple[str, list[dict[str, Any]], dict[str, int]]:
+        repo_path = args.repos_root / repo_name
+        if not repo_path.is_dir():
+            raise RuntimeError(f"Full bare repo not found: {repo_path}")
+
+        local_rng = random.Random(args.seed + repo_idx)
+        local_seen: set[str] = set()
+        mode_buckets = {}
+        for m in MODES:
+            b = list(pos_candidates[repo_name][m])
+            local_rng.shuffle(b)
+            mode_buckets[m] = b
+
+        chosen_pos: list[dict[str, Any]] = []
+        tried = 0
+        print(f"[{repo_name}] start mining (target {args.pos_per_repo} pos + {args.neg_per_repo} neg)", flush=True)
+        while len(chosen_pos) < args.pos_per_repo:
+            progressed = False
+            for m in MODES:
+                if len(chosen_pos) >= args.pos_per_repo:
+                    break
+                bucket = mode_buckets[m]
+                while bucket:
+                    d, fv = bucket.pop()
+                    tried += 1
+                    if tried % 10 == 0:
+                        print(
+                            f"[{repo_name}] scanned={tried} found_pos={len(chosen_pos)}/{args.pos_per_repo}",
+                            flush=True,
+                        )
+                    fix_sha = d["commit_sha"]
+                    rel_file = fv["file"]
+                    if _git(repo_path, "cat-file", "-e", f"{fix_sha}~1^{{commit}}").returncode != 0:
+                        continue
+                    del_lines = _extract_deleted_old_lines(repo_path, fix_sha, rel_file)
+                    if not del_lines:
+                        continue
+                    defect = fv["pre_commit_defect"]
+                    old_ev = defect.get("old_code_evidence") or []
+                    picked_lines = _select_blame_lines(del_lines, old_ev, limit=6)
+                    blame_counts = _blame_lines(repo_path, f"{fix_sha}~1", rel_file, [ln for ln, _ in picked_lines])
+                    if not blame_counts:
+                        continue
+                    intro_sha, top_cnt = blame_counts.most_common(1)[0]
+                    total_blamed = sum(blame_counts.values())
+                    ratio = top_cnt / total_blamed
+                    min_ratio = 1.0 if total_blamed <= 3 else 0.70
+                    if ratio < min_ratio or intro_sha in local_seen:
+                        continue
+                    verified = _verify_intro_commit(
+                        repo_path,
+                        intro_sha,
+                        fix_sha,
+                        rel_file,
+                        [txt for _, txt in picked_lines],
+                        old_ev,
+                    )
+                    if verified is None:
+                        continue
+                    local_seen.add(intro_sha)
+                    chosen_pos.append({
+                        "repo": repo_name,
+                        "repo_path": str(repo_path),
+                        "label": "positive",
+                        "failure_mode": fv["failure_mode"],
+                        "domain": fv.get("domain", "NONE"),
+                        "target_file": rel_file,
+                        "intro_sha": verified["intro_sha"],
+                        "base_sha": verified["base_sha"],
+                        "intro_subject": verified["intro_subject"],
+                        "intro_pr_number": verified["intro_pr_number"],
+                        "intro_files_count": verified["intro_files_count"],
+                        "intro_total_churn": verified["intro_total_churn"],
+                        "blame_ratio": round(ratio, 3),
+                        "blamed_lines_count": total_blamed,
+                        "matched_buggy_line": verified["matched_buggy_line"],
+                        "fix_sha": fix_sha,
+                        "fix_subject": d.get("subject", ""),
+                        "ground_truth": {
+                            "verdict": "REAL_BUG",
+                            "old_code_evidence": old_ev,
+                            "trigger_condition": defect.get("trigger_condition") or "",
+                            "causal_chain": defect.get("causal_chain") or [],
+                            "violated_invariant": defect.get("violated_invariant") or "",
+                        },
+                    })
+                    pr_tag = f"#{verified['intro_pr_number']}" if verified.get("intro_pr_number") else intro_sha[:8]
+                    print(
+                        f"[{repo_name}] +POS {len(chosen_pos)}/{args.pos_per_repo} [{m}] "
+                        f"intro={pr_tag} blame={int(ratio*100)}% ({total_blamed}L) files={verified['intro_files_count']}",
+                        flush=True,
+                    )
+                    progressed = True
+                    break
+            if not progressed:
+                break
+
+        # Negatives
+        neg_b = list(neg_candidates[repo_name])
+        local_rng.shuffle(neg_b)
+        chosen_neg: list[dict[str, Any]] = []
+        for d, rt in neg_b:
+            if len(chosen_neg) >= args.neg_per_repo:
+                break
+            sha = d["commit_sha"]
+            if sha in local_seen:
+                continue
+            if _git(repo_path, "cat-file", "-e", f"{sha}~1^{{commit}}").returncode != 0:
+                continue
+            ver = _verify_negative_commit(repo_path, sha, [x["file"] for x in rt])
+            if ver is None:
+                continue
+            local_seen.add(sha)
+            chosen_neg.append({
+                "repo": repo_name,
+                "repo_path": str(repo_path),
+                "label": "negative",
+                "failure_mode": "NONE",
+                "domain": rt[0].get("domain", "NONE"),
+                "target_file": rt[0]["file"],
+                "intro_sha": ver["intro_sha"],
+                "base_sha": ver["base_sha"],
+                "intro_subject": ver["intro_subject"],
+                "intro_pr_number": ver["intro_pr_number"],
+                "intro_files_count": ver["intro_files_count"],
+                "ground_truth": {
+                    "verdict": "NOT_A_BUG",
+                    "reject_reason": rt[0].get("reject_reason") or "",
+                },
+            })
+
+        repo_stat = {"positives": len(chosen_pos), "negatives": len(chosen_neg), "candidates_scanned": tried}
+        print(f"[{repo_name}] DONE: {len(chosen_pos)} pos + {len(chosen_neg)} neg (scanned {tried})", flush=True)
+        return repo_name, chosen_pos + chosen_neg, repo_stat
+
+    repo_order = ("vllm-ascend", "vllm", "sglang")
+    mined_items: list[dict[str, Any]] = []
+    stats: dict[str, dict[str, int]] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(_mine_one_repo, idx, r) for idx, r in enumerate(repo_order)]
+        for fut in futs:
+            rname, ritems, rstat = fut.result()
+            mined_items.extend(ritems)
+            stats[rname] = rstat
+
+    for idx, it in enumerate(mined_items, start=1):
+        it["id"] = f"PRDIFF-{idx:02d}"
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    suite = {
+        "name": "dev_corpus_verified_intro_pr_diff_suite",
+        "source": str(args.corpus),
+        "seed": args.seed,
+        "total": len(mined_items),
+        "positives": sum(1 for x in mined_items if x["label"] == "positive"),
+        "negatives": sum(1 for x in mined_items if x["label"] == "negative"),
+        "by_repo": stats,
+        "by_failure_mode": dict(Counter(x["failure_mode"] for x in mined_items if x["label"] == "positive")),
+        "cases": mined_items,
+    }
+    out_json = args.out_dir / "pr_diff_suite.json"
+    out_json.write_text(json.dumps(suite, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    md = [
+        "# 跨三仓严格 Blame 校验原始引入 PR-Diff 考卷",
+        "",
+        f"- **总计**：{suite['total']} 题（正样本 `{suite['positives']}` + 负样本 `{suite['negatives']}`）",
+        f"- **分仓库**：`{suite['by_repo']}`",
+        f"- **正样本故障模式**：`{suite['by_failure_mode']}`",
+        "",
+        "| ID | 仓库 | 类型 | 故障模式 | 原始引入 PR | Blame 占比 | 改动文件数 | 后续 Fix PR |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for it in mined_items:
+        pr_tag = f"#{it['intro_pr_number']}" if it.get("intro_pr_number") else it["intro_sha"][:10]
+        br = f"{int(it['blame_ratio'] * 100)}%" if it["label"] == "positive" else "-"
+        fix_s = (it.get("fix_subject") or "-")[:55].replace("|", "\\|")
+        md.append(
+            f"| {it['id']} | `{it['repo']}` | {it['label']} | `{it['failure_mode']}` | "
+            f"`{pr_tag}` {it['intro_subject'][:45].replace('|', ' ')} | {br} | {it['intro_files_count']} | {fix_s} |"
+        )
+    out_md = args.out_dir / "pr_diff_suite_summary.md"
+    out_md.write_text("\n".join(md) + "\n", encoding="utf-8")
+    print(f"WROTE: {out_json} and {out_md}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -55,6 +55,29 @@ def observed_reads(sources, value):
     return found
 
 
+_RUNTIME_SOURCE_EXTS = (".py", ".cpp", ".cc", ".cxx", ".cu", ".cuh", ".h", ".hpp", ".rs", ".go")
+_NON_RUNTIME_PATH_MARKERS = (
+    "test/",
+    "tests/",
+    "doc/",
+    "docs/",
+    "example/",
+    "examples/",
+    "benchmark/",
+    "benchmarks/",
+    ".github/",
+)
+
+
+def _is_runtime_changed_path(path: str) -> bool:
+    p = str(path or "").strip().lower()
+    if not p or not p.endswith(_RUNTIME_SOURCE_EXTS):
+        return False
+    if p == "setup.py" or p.endswith("/setup.py"):
+        return False
+    return not any(marker in p for marker in _NON_RUNTIME_PATH_MARKERS)
+
+
 class WorkRotation:
     """Alternate pending phases and issues while the model chooses source locations."""
 
@@ -542,6 +565,66 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     seen_observations = {}
     scope_reviews = []
     allow_unreferenced_na = context.get("investigation_mode") == "pr_diff" or bool(context.get("changed_paths"))
+    is_pr_diff = context.get("investigation_mode") == "pr_diff"
+    changed_runtime_paths = (
+        [p for p in (context.get("changed_paths") or []) if isinstance(p, str) and _is_runtime_changed_path(p)]
+        if is_pr_diff
+        else []
+    )
+    changed_hunks = (
+        [
+            h for h in (context.get("changed_hunks") or [])
+            if isinstance(h, dict) and isinstance(h.get("path"), str) and _is_runtime_changed_path(h["path"])
+        ]
+        if is_pr_diff
+        else []
+    )
+
+    def _unread_changed_runtime_paths():
+        if not changed_runtime_paths:
+            return []
+        read_paths = {
+            window["path"]
+            for repo in repositories.values()
+            for window in repo.reads.values()
+        }
+        return [p for p in changed_runtime_paths if p not in read_paths]
+
+    def _uncovered_changed_hunks():
+        if not changed_hunks:
+            return []
+        windows_by_path = {}
+        for repo in repositories.values():
+            for window in repo.reads.values():
+                windows_by_path.setdefault(window["path"], []).append((window["start"], window["end"]))
+        uncovered = []
+        for h in changed_hunks:
+            p = h["path"]
+            hs = int(h.get("start") or 1)
+            he = int(h.get("end") or hs)
+            wins = windows_by_path.get(p) or []
+            if any(ws <= he + 5 and we >= max(1, hs - 5) for ws, we in wins):
+                continue
+            func = str(h.get("func") or "").strip()
+            label = f"{p}:{hs}-{he}" + (f" ({func})" if func else "")
+            uncovered.append(label)
+        return uncovered
+
+    def _changed_file_issue_counts():
+        if not changed_runtime_paths:
+            return {}
+        counts_by_file = {}
+        for row in issues.values():
+            touched = set()
+            for ref in record_evidence(row):
+                rid = ref.get("read_id")
+                for repo in repositories.values():
+                    win = repo.reads.get(rid)
+                    if win and win.get("path") in changed_runtime_paths:
+                        touched.add(win["path"])
+            for p in touched:
+                counts_by_file[p] = counts_by_file.get(p, 0) + 1
+        return counts_by_file
 
     if resume:
         with checkpoint.open(encoding="utf-8") as file:
@@ -690,6 +773,23 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                       if phase not in coverage or coverage[phase]["status"] == "open"]
         if pending or unexamined:
             raise ValueError(f"Continue investigation. Open issues: {pending}. Open or unexamined phases: {unexamined}")
+        if is_pr_diff and 0 < len(changed_runtime_paths) <= 12:
+            unread_changed = _unread_changed_runtime_paths()
+            near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
+            if unread_changed and not near_timeout:
+                raise ValueError(
+                    f"Continue PR-diff investigation. Unread changed runtime file(s): {unread_changed}. "
+                    "Read and audit each modified runtime file before finishing."
+                )
+        if is_pr_diff and 0 < len(changed_hunks) <= 16:
+            uncovered_hunks = _uncovered_changed_hunks()
+            near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
+            if uncovered_hunks and not near_timeout:
+                raise ValueError(
+                    f"Continue PR-diff investigation. Uncovered modified hunk(s): {uncovered_hunks[:8]}. "
+                    "Read the source around each modified hunk/function before finishing (reading a different "
+                    "part of the same file does not cover an unread modified function)."
+                )
         unverified_cc = [
             phase for phase in required_cc
             if phase in coverage and coverage[phase]["status"] == "not_applicable" and not coverage[phase].get("evidence")
@@ -792,6 +892,45 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "initial_resource": selected.get("initial_resource"),
                 "initial_configuration": selected.get("initial_configuration"),
                 "instruction": "Reconcile this exact hypothesis with shared_evidence from every phase and issue before further searching. If a verified guard or implementation rules it out, return refuted now with a whole behavior-line anchor. If still open, explain why the strongest counterevidence does not rule it out and name the single remaining distinguishing edge. Close the original hypothesis before registering a different mechanism; do not move the goalposts."}
+        if changed_runtime_paths or changed_hunks:
+            unread_changed = _unread_changed_runtime_paths()
+            uncovered_hunks = _uncovered_changed_hunks()
+            file_issue_counts = _changed_file_issue_counts()
+            heavily_audited = [p for p, cnt in file_issue_counts.items() if cnt >= 3]
+            pr_cov = {
+                "changed_runtime_count": len(changed_runtime_paths),
+                "unread_changed_runtime_paths": unread_changed[:12],
+                "uncovered_changed_hunks": uncovered_hunks[:12],
+                "per_file_issue_counts": file_issue_counts,
+            }
+            if (unread_changed or uncovered_hunks) and heavily_audited:
+                pr_cov["breadth_first_warning"] = (
+                    f"File(s) {heavily_audited} already have >=3 registered issues while "
+                    f"{len(unread_changed)} file(s) and {len(uncovered_hunks)} modified hunk(s) remain uncovered "
+                    f"(e.g. {(uncovered_hunks or unread_changed)[:5]}). "
+                    "Stop opening additional secondary issues on heavily-audited files until every modified "
+                    "runtime hunk/function receives a first-pass audit."
+                )
+            elif unread_changed or uncovered_hunks:
+                pr_cov["instruction"] = (
+                    "Breadth-first PR coverage: read and audit all uncovered_changed_hunks before deep-diving "
+                    "into peripheral unchanged files."
+                )
+            payload["pr_diff_coverage_status"] = pr_cov
+        if max_seconds is not None and max_seconds > 0:
+            elapsed_s = time.monotonic() - started
+            if elapsed_s >= max_seconds * 0.65:
+                payload["time_budget_status"] = {
+                    "elapsed_seconds": round(elapsed_s, 1),
+                    "remaining_seconds": round(max(0.0, max_seconds - elapsed_s), 1),
+                    "open_issues": [row["id"] for row in issues.values() if row["status"] == "open"],
+                    "unread_changed_runtime_paths": _unread_changed_runtime_paths()[:8],
+                    "instruction": (
+                        "Time budget is >65% spent. Stop expanding into peripheral unchanged files. "
+                        "Prioritize auditing any remaining unread_changed_runtime_paths and deciding "
+                        "all currently open issues before the time limit."
+                    ),
+                }
         messages = [{"role": "system", "content": prompt + "\nCurrent controller assignment is work_item in the latest user message. " +
                      "\nPrioritize this item in your next reads and updates. Other issue and coverage records are background data. Choose source locations yourself."},
                     {"role": "user", "content": json.dumps(context, ensure_ascii=True)}]

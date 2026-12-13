@@ -223,6 +223,180 @@ class PRReviewTests(unittest.TestCase):
             self.assertEqual(len(attn_ctx["changed_paths"]), 4)
             self.assertNotIn("untouched_external_consumers", attn_ctx)
 
+    def test_pr_diff_unread_changed_runtime_file_gate_and_status(self):
+        from rsi_analysis.core.convergence import _is_runtime_changed_path, investigate
+        from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
+        from rsi_analysis.inputs.repository import Sources, open_repository
+
+        self.assertTrue(_is_runtime_changed_path("vllm_ascend/worker/worker.py"))
+        self.assertTrue(_is_runtime_changed_path("csrc/moe_kernel.cu"))
+        self.assertFalse(_is_runtime_changed_path("tests/ut/test_worker.py"))
+        self.assertFalse(_is_runtime_changed_path("docs/guide.md"))
+        self.assertFalse(_is_runtime_changed_path(".github/workflows/ci.yaml"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("def fa():\n    return 1\n", encoding="utf-8")
+            (root / "b.py").write_text("def fb():\n    return 2\n", encoding="utf-8")
+            with open_repository(root) as repo:
+                sources = Sources(repo)
+                seen_payloads = []
+                step = {"n": 0}
+
+                class FakeModel:
+                    def respond(self, messages):
+                        payload = json.loads(messages[-1]["content"])
+                        seen_payloads.append(payload)
+                        step["n"] += 1
+                        n = step["n"]
+                        if n == 1:
+                            return json.dumps({
+                                "calls": [{"tool": "read_file", "args": {"repo": "target", "path": "a.py", "start": 1, "end": 2}}],
+                                "updates": {"coverage": [], "issues": []},
+                            })
+                        if n == 2:
+                            # Premature finish while b.py is still unread -> must be rejected by controller
+                            return json.dumps({
+                                "updates": {
+                                    "coverage": [
+                                        {"phase": p, "status": "not_applicable", "observation": "unaffected", "evidence": []}
+                                        for p in LIFECYCLE_PHASES
+                                    ],
+                                    "issues": [],
+                                },
+                                "finish": {
+                                    "coverage_review": [
+                                        {"phase": p, "observation": "unaffected"} for p in LIFECYCLE_PHASES
+                                    ]
+                                },
+                            })
+                        if n == 3:
+                            # Now read b.py
+                            return json.dumps({
+                                "calls": [{"tool": "read_file", "args": {"repo": "target", "path": "b.py", "start": 1, "end": 2}}],
+                                "updates": {"coverage": [], "issues": []},
+                            })
+                        return json.dumps({
+                            "updates": {"coverage": [], "issues": []},
+                            "finish": {
+                                "coverage_review": [
+                                    {"phase": p, "observation": "audited"} for p in LIFECYCLE_PHASES
+                                ]
+                            },
+                        })
+
+                ctx = {
+                    "scenario": None,
+                    "scope": "request_and_data_lifecycle",
+                    "comparison": None,
+                    "investigation_mode": "pr_diff",
+                    "changed_paths": ["a.py", "b.py", "tests/test_ab.py"],
+                }
+                def _inspect(call):
+                    args = call["args"]
+                    return repo.read_file(args["path"], args["start"], args["end"])
+
+                report = investigate(sources, FakeModel(), "sys", ctx, _inspect, call_limit=8)
+                self.assertEqual(report["investigation_status"], "converged")
+                # Turn 1 must report both a.py and b.py (and NOT tests/test_ab.py) as unread
+                cov1 = seen_payloads[0].get("pr_diff_coverage_status") or {}
+                self.assertEqual(cov1.get("unread_changed_runtime_paths"), ["a.py", "b.py"])
+                # Turn 3 (after premature finish on turn 2) must carry the unread-file rejection error
+                fb3 = seen_payloads[2].get("feedback") or {}
+                self.assertIn("b.py", str(fb3))
+
+    def test_diff_cross_cutting_promotion_and_hunk_coverage_gate(self):
+        from rsi_analysis.cli.main import _detect_diff_cross_cutting_phases, _extract_changed_hunks
+        from rsi_analysis.core.convergence import investigate
+        from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
+        from rsi_analysis.inputs.repository import Sources, open_repository
+
+        dp_diff = (
+            "@@ -10,2 +10,5 @@ def propose(self):\n"
+            "+    num_tokens_across_dp[self.dp_rank] = num_tokens\n"
+            "@@ -80,2 +83,4 @@ def dummy_run(self):\n"
+            "+    all_reduce(x)\n"
+        )
+        self.assertIn("cross_replica_sync", _detect_diff_cross_cutting_phases(dp_diff))
+        self.assertNotIn("execution_mode_parity", _detect_diff_cross_cutting_phases(dp_diff))
+        cg_diff = "+if cudagraph_mode != NONE and is_profiling:\n+    profile_cudagraph()\n"
+        self.assertIn("execution_mode_parity", _detect_diff_cross_cutting_phases(cg_diff))
+        hunks = _extract_changed_hunks("pkg/proposer.py", dp_diff)
+        self.assertEqual(len(hunks), 2)
+        self.assertEqual(hunks[0]["start"], 10)
+        self.assertIn("propose", hunks[0]["func"])
+        self.assertEqual(hunks[1]["start"], 83)
+        self.assertIn("dummy_run", hunks[1]["func"])
+
+        # Hunk-level gate: reading lines 1-3 does NOT cover hunk at lines 40-44 of the same file
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = ["def load_back():\n", "    return 1\n"] + ["\n"] * 37 + [
+                "def _storage_hit_query():\n",
+                "    return 2\n",
+                "    # end\n",
+            ]
+            (root / "cache.py").write_text("".join(body), encoding="utf-8")
+            with open_repository(root) as repo:
+                sources = Sources(repo)
+                seen = []
+                step = {"n": 0}
+
+                class FakeModel:
+                    def respond(self, messages):
+                        seen.append(json.loads(messages[-1]["content"]))
+                        step["n"] += 1
+                        n = step["n"]
+                        if n == 1:
+                            return json.dumps({
+                                "calls": [{"tool": "read_file", "args": {"repo": "target", "path": "cache.py", "start": 1, "end": 3}}],
+                                "updates": {"coverage": [], "issues": []},
+                            })
+                        if n == 2:
+                            # Premature finish after only reading lines 1-3 -> must fail hunk gate for lines 40-42
+                            return json.dumps({
+                                "updates": {
+                                    "coverage": [
+                                        {"phase": p, "status": "not_applicable", "observation": "ok", "evidence": []}
+                                        for p in LIFECYCLE_PHASES
+                                    ],
+                                    "issues": [],
+                                },
+                                "finish": {"coverage_review": [{"phase": p, "observation": "ok"} for p in LIFECYCLE_PHASES]},
+                            })
+                        if n == 3:
+                            return json.dumps({
+                                "calls": [{"tool": "read_file", "args": {"repo": "target", "path": "cache.py", "start": 39, "end": 42}}],
+                                "updates": {"coverage": [], "issues": []},
+                            })
+                        return json.dumps({
+                            "updates": {"coverage": [], "issues": []},
+                            "finish": {"coverage_review": [{"phase": p, "observation": "ok"} for p in LIFECYCLE_PHASES]},
+                        })
+
+                ctx = {
+                    "scenario": None,
+                    "scope": "request_and_data_lifecycle",
+                    "comparison": None,
+                    "investigation_mode": "pr_diff",
+                    "changed_paths": ["cache.py"],
+                    "changed_hunks": [
+                        {"path": "cache.py", "start": 1, "end": 2, "func": "def load_back():"},
+                        {"path": "cache.py", "start": 40, "end": 42, "func": "def _storage_hit_query():"},
+                    ],
+                }
+                report = investigate(
+                    sources,
+                    FakeModel(),
+                    "sys",
+                    ctx,
+                    lambda call: repo.read_file(call["args"]["path"], call["args"]["start"], call["args"]["end"]),
+                    call_limit=8,
+                )
+                self.assertEqual(report["investigation_status"], "converged")
+                fb3 = seen[2].get("feedback") or {}
+                self.assertIn("_storage_hit_query", str(fb3))
+
 
 if __name__ == "__main__":
     unittest.main()

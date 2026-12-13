@@ -20,7 +20,13 @@ from rsi_analysis.models.antigravity_model import AntigravityModel
 from rsi_analysis.models.codex_model import CodexModel
 from rsi_analysis.evolution.community import Community, DEFAULT_REPOSITORIES
 from rsi_analysis.evolution.community_followup import investigate_community
-from rsi_analysis.core.convergence import ModelServiceError, decode_action, evidence_excerpt, investigate
+from rsi_analysis.core.convergence import (
+    ModelServiceError,
+    _is_runtime_changed_path,
+    decode_action,
+    evidence_excerpt,
+    investigate,
+)
 from rsi_analysis.core.lifecycle import (
     ALL_PHASES,
     LIFECYCLE_PHASES,
@@ -52,6 +58,53 @@ from rsi_analysis.inputs.repository import Comparison, Sources, discover_vllm_so
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@(.*)$")
+_DIFF_CROSS_REPLICA_RE = re.compile(
+    r"\b(dp_rank|dp_size|data_parallel_size|num_tokens_across_dp|dummy_run|_dummy_run|"
+    r"all_reduce|all_gather|reduce_scatter|all_to_all|get_ep_group|get_dp_group|get_tp_group)\b"
+)
+_DIFF_EXEC_MODE_RE = re.compile(
+    r"\b(cudagraph|aclgraph|CUDAGraphMode|torch\.compile|enforce_eager|"
+    r"is_profiling|profile_cudagraph|capture_model|full_cuda_graph)\b"
+)
+
+
+def _extract_changed_hunks(cpath: str, raw_diff: str, max_per_file: int = 6) -> list[dict]:
+    """Extract compact merged modified-line hunk ranges + enclosing function headers from a unified diff."""
+    if not raw_diff or not _is_runtime_changed_path(cpath):
+        return []
+    raw_hunks: list[dict] = []
+    for line in raw_diff.splitlines():
+        m = _HUNK_HEADER_RE.match(line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if count <= 0:
+            start = max(1, start)
+            end = start
+        else:
+            end = start + count - 1
+        func = m.group(3).strip()[:80]
+        if raw_hunks and start <= raw_hunks[-1]["end"] + 25 and raw_hunks[-1]["func"] == func:
+            raw_hunks[-1]["end"] = max(raw_hunks[-1]["end"], end)
+        else:
+            raw_hunks.append({"path": cpath, "start": start, "end": end, "func": func})
+    return raw_hunks[:max_per_file]
+
+
+def _detect_diff_cross_cutting_phases(pr_diff_excerpt: str) -> list[str]:
+    """Deterministically promote orthogonal cross-cutting phases from PR diff signals."""
+    if not pr_diff_excerpt:
+        return []
+    dims: list[str] = []
+    if len({m.group(1) for m in _DIFF_CROSS_REPLICA_RE.finditer(pr_diff_excerpt)}) >= 2:
+        dims.append("cross_replica_sync")
+    if len({m.group(1) for m in _DIFF_EXEC_MODE_RE.finditer(pr_diff_excerpt)}) >= 2:
+        dims.append("execution_mode_parity")
+    return dims
 
 
 class ChatModel:
@@ -486,6 +539,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         )
         candidates = [] if investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
         pr_diff_excerpt = ""
+        changed_hunks: list[dict] = []
         static_program_facts: dict = {}
         if investigation_mode == "pr_diff" and comparison is not None and active_changed:
             diff_chunks: list[str] = []
@@ -516,10 +570,13 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                     raw_diff = ""
                 if not raw_diff:
                     continue
+                if len(changed_hunks) < 24:
+                    changed_hunks.extend(_extract_changed_hunks(cpath, raw_diff))
                 remaining = diff_budget - used_chars
                 snippet = raw_diff[:remaining]
                 diff_chunks.append(f"### {cpath}\n{snippet}")
                 used_chars += len(snippet)
+            changed_hunks = changed_hunks[:24]
             pr_diff_excerpt = "\n\n".join(diff_chunks)
             try:
                 static_program_facts = extract_pr_static_facts(repo, comparison, active_changed)
@@ -572,6 +629,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             fact_driven_cc.append("execution_mode_parity")
         if static_program_facts.get("attribute_type_splits"):
             fact_driven_cc.append("async_step_handoff")
+        if investigation_mode == "pr_diff" and pr_diff_excerpt:
+            for dim in _detect_diff_cross_cutting_phases(pr_diff_excerpt):
+                if dim not in fact_driven_cc:
+                    fact_driven_cc.append(dim)
         for dim in fact_driven_cc:
             if dim not in active_cc:
                 active_cc.append(dim)
@@ -598,6 +659,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             "snapshots": snapshots,
             "comparison": comparison.description if comparison else None,
             **({"changed_paths": active_changed[:80]} if comparison else {}),
+            **({"changed_hunks": changed_hunks} if changed_hunks else {}),
             **({"pr_diff_excerpt": pr_diff_excerpt} if pr_diff_excerpt else {}),
             **({"static_program_facts": static_program_facts} if static_program_facts else {}),
             **({"deleted_paths": deleted_paths[:40]} if comparison and deleted_paths else {}),

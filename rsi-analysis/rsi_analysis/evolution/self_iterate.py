@@ -1234,6 +1234,8 @@ def evaluate_gate(
                 reasons.append(
                     f"Benchmark suite controller_errors regressed: candidate={cand_err} > allowed={allowed_err} (baseline={base_err})"
                 )
+    elif baseline_suite is not None:
+        reasons.append("Benchmark suite A/B gate missing candidate_suite")
 
     # 5. Isolated git worktree code/prompt patch gate (optional)
     worktree_res: dict | None = None
