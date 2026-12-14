@@ -97,7 +97,8 @@ def _blame_lines(repo: Path, rev: str, rel_file: str, line_nos: list[int]) -> Co
     counts: Counter[str] = Counter()
     if not line_nos:
         return counts
-    cmd = ["blame", "--first-parent", "--porcelain"]
+    # `-w` ignores pure whitespace/re-indentation commits (e.g. re-indenting existing code into an else branch).
+    cmd = ["blame", "-w", "--first-parent", "--porcelain"]
     for ln in line_nos[:6]:
         cmd.extend(["-L", f"{ln},{ln}"])
     cmd.extend([rev, "--", rel_file])
@@ -177,13 +178,22 @@ def _verify_intro_commit(
         return None
 
     # Direct evidence check: `intro_sha` MUST literally add (`+`) at least one blamed buggy line
+    # that was NOT merely re-indented/moved from an identical `-` line in the same file diff.
     idiff = _git(repo, "diff", "-U0", f"{intro_sha}~1", intro_sha, "--", rel_file)
     if idiff.returncode != 0 or not idiff.stdout:
         return None
+    removed_set = {
+        ln[1:].strip()
+        for ln in idiff.stdout.splitlines()
+        if ln.startswith("-") and not ln.startswith("---") and len(ln[1:].strip()) >= 6
+    }
     added_lines = [
         ln[1:].strip()
         for ln in idiff.stdout.splitlines()
-        if ln.startswith("+") and not ln.startswith("+++") and len(ln[1:].strip()) >= 6
+        if ln.startswith("+")
+        and not ln.startswith("+++")
+        and len(ln[1:].strip()) >= 6
+        and ln[1:].strip() not in removed_set
     ]
     added_set = set(added_lines)
 
