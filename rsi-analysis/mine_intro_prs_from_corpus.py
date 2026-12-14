@@ -18,16 +18,94 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import subprocess
+import sys
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _PR_NUM_RE = re.compile(r"\(#(\d+)\)")
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _structure_skeleton(line: str) -> str:
+    """Replace identifiers with placeholder tokens to detect pure variable-rename edits."""
+    return re.sub(r"\s+", " ", _IDENT_RE.sub("ID", line.strip()))
+
+
+def _build_intro_verifier(provider: str, model_name: str):
+    if provider == "antigravity":
+        from rsi_analysis.models.antigravity_model import AntigravityModel
+        model = AntigravityModel(model_name, timeout=90)
+    elif provider == "codex":
+        from rsi_analysis.models.codex_model import CodexModel
+        model = CodexModel(model_name, timeout=90)
+    else:
+        from rsi_analysis.cli.main import ChatModel
+        model = ChatModel(
+            os.getenv("RSI_MODEL_URL", ""),
+            model_name or os.getenv("RSI_MODEL", ""),
+            os.getenv("RSI_API_KEY"),
+            timeout=90,
+        )
+
+    sys_prompt = (
+        "You are a strict git-forensics auditor verifying whether a candidate introducing commit (`intro_sha`) "
+        "ACTUALLY introduced a known bug that was later fixed by `fix_sha`.\n\n"
+        "STRICT RULES:\n"
+        "1. Return INTRODUCED ONLY if `intro_sha`'s diff genuinely introduced or created the buggy behavior "
+        "compared to `intro_sha~1` (a code reviewer inspecting ONLY `intro_sha`'s diff + target repo could "
+        "legitimately attribute this defect as introduced/amplified by `intro_sha`).\n"
+        "2. Return NOT_INTRODUCED if `intro_sha` merely:\n"
+        "   - renamed variables or refactored without changing the buggy runtime behavior (behaviorally equivalent to `intro_sha~1`),\n"
+        "   - re-indented or moved pre-existing buggy code into an if/else branch,\n"
+        "   - was an unrelated older commit whose line happened to be edited when `fix_sha` later fixed a newer feature.\n\n"
+        "Return ONLY one raw JSON object:\n"
+        '{"verdict": "INTRODUCED"|"NOT_INTRODUCED", "reason": "concise Chinese explanation (<=100 chars)"}'
+    )
+
+    def _verify(repo: Path, intro_sha: str, fix_sha: str, rel_file: str, intro_subject: str, fix_subject: str, gt: dict) -> dict[str, Any]:
+        idiff = _git(repo, "diff", "-U3", f"{intro_sha}~1", intro_sha, "--", rel_file, timeout=45)
+        fdiff = _git(repo, "diff", "-U3", f"{fix_sha}~1", fix_sha, "--", rel_file, timeout=45)
+        payload = {
+            "target_file": rel_file,
+            "intro_subject": intro_subject,
+            "intro_diff": (idiff.stdout or "")[:8000],
+            "fix_subject": fix_subject,
+            "fix_diff": (fdiff.stdout or "")[:5000],
+            "ground_truth": {
+                "violated_invariant": gt.get("violated_invariant", ""),
+                "trigger_condition": gt.get("trigger_condition", ""),
+                "old_code_evidence": gt.get("old_code_evidence", []),
+            },
+        }
+        raw = model.respond([
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ])
+        text = str(raw or "").strip()
+        lo, hi = text.find("{"), text.rfind("}")
+        if lo != -1 and hi > lo:
+            try:
+                parsed = json.loads(text[lo : hi + 1])
+                return {
+                    "verdict": str(parsed.get("verdict") or "NOT_INTRODUCED").upper(),
+                    "reason": str(parsed.get("reason") or "")[:140],
+                }
+            except ValueError:
+                pass
+        return {"verdict": "NOT_INTRODUCED", "reason": f"parse_failed: {text[:80]}"}
+
+    return _verify
 
 MODES = (
     "HANG_DEADLOCK",
@@ -182,11 +260,13 @@ def _verify_intro_commit(
     idiff = _git(repo, "diff", "-U0", f"{intro_sha}~1", intro_sha, "--", rel_file)
     if idiff.returncode != 0 or not idiff.stdout:
         return None
-    removed_set = {
+    removed_lines = [
         ln[1:].strip()
         for ln in idiff.stdout.splitlines()
         if ln.startswith("-") and not ln.startswith("---") and len(ln[1:].strip()) >= 6
-    }
+    ]
+    removed_set = set(removed_lines)
+    removed_skeletons = {_structure_skeleton(x) for x in removed_lines}
     added_lines = [
         ln[1:].strip()
         for ln in idiff.stdout.splitlines()
@@ -194,6 +274,7 @@ def _verify_intro_commit(
         and not ln.startswith("+++")
         and len(ln[1:].strip()) >= 6
         and ln[1:].strip() not in removed_set
+        and _structure_skeleton(ln[1:].strip()) not in removed_skeletons
     ]
     added_set = set(added_lines)
 
@@ -256,13 +337,101 @@ def _verify_negative_commit(repo: Path, sha: str, target_files: list[str]) -> di
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Mine strictly blame-verified introducing PRs from dev_corpus_v1.jsonl")
-    parser.add_argument("--corpus", type=Path, required=True)
+    parser.add_argument("--corpus", type=Path, default=None)
+    parser.add_argument("--audit-suite", type=Path, default=None, help="Audit an existing pr_diff_suite.json for blame drift")
     parser.add_argument("--repos-root", type=Path, default=Path.home() / ".cache/rsi-analysis/full_repos")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--pos-per-repo", type=int, default=14)
     parser.add_argument("--neg-per-repo", type=int, default=3)
+    parser.add_argument("--verify-with-llm", action="store_true")
+    parser.add_argument("--provider", default="antigravity")
+    parser.add_argument("--model", default="gemini-4-neon-low")
+    parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+
+    if args.audit_suite is not None:
+        suite = json.loads(args.audit_suite.read_text(encoding="utf-8"))
+        verifier = _build_intro_verifier(args.provider, args.model)
+        pos_cases = [c for c in suite["cases"] if c["label"] == "positive"]
+        neg_cases = [c for c in suite["cases"] if c["label"] == "negative"]
+        audit_results: dict[str, dict[str, Any]] = {}
+
+        def _audit_one(c: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            repo = Path(c.get("repo_path") or (args.repos_root / c["repo"]))
+            try:
+                res = verifier(
+                    repo,
+                    c["intro_sha"],
+                    c["fix_sha"],
+                    c["target_file"],
+                    c.get("intro_subject", ""),
+                    c.get("fix_subject", ""),
+                    c.get("ground_truth") or {},
+                )
+            except Exception as exc:
+                res = {"verdict": "ERROR", "reason": str(exc)[:120]}
+            return c["id"], res
+
+        print(f"Auditing {len(pos_cases)} positive cases with {args.provider}:{args.model}...", flush=True)
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futs = [pool.submit(_audit_one, c) for c in pos_cases]
+            for fut in as_completed(futs):
+                cid, res = fut.result()
+                audit_results[cid] = res
+                print(f"  {cid} -> {res['verdict']} | {res['reason']}", flush=True)
+
+        clean_cases: list[dict[str, Any]] = []
+        rejected: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for c in suite["cases"]:
+            if c["label"] != "positive":
+                clean_cases.append(c)
+                continue
+            ares = audit_results.get(c["id"], {"verdict": "NOT_INTRODUCED", "reason": "missing"})
+            c2 = {**c, "intro_audit": ares}
+            if ares["verdict"] == "INTRODUCED":
+                clean_cases.append(c2)
+            else:
+                rejected.append((c2, ares))
+
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        verified_suite = {
+            **suite,
+            "name": suite.get("name", "pr_diff_suite") + "_verified",
+            "total": len(clean_cases),
+            "positives": sum(1 for x in clean_cases if x["label"] == "positive"),
+            "negatives": len(neg_cases),
+            "rejected_count": len(rejected),
+            "cases": clean_cases,
+        }
+        vjson = args.out_dir / "pr_diff_suite_verified.json"
+        vjson.write_text(json.dumps(verified_suite, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        md = [
+            "# 原始引入 PR-Diff 考卷二次入卷审计报告",
+            "",
+            f"- **审计正样本总数**：{len(pos_cases)}",
+            f"- **确认为真实引入 PR（`INTRODUCED`）**：**{verified_suite['positives']}**",
+            f"- **识别为 `git blame` 追偏/非引入（`NOT_INTRODUCED`）**：**{len(rejected)}**",
+            "",
+            "| ID | 仓库 | 故障模式 | 原始 PR | 审计判定 | 理由 |",
+            "|---|---|---|---|---|---|",
+        ]
+        for c in pos_cases:
+            ares = audit_results.get(c["id"], {})
+            pr_tag = f"#{c['intro_pr_number']}" if c.get("intro_pr_number") else c["intro_sha"][:10]
+            md.append(
+                f"| {c['id']} | `{c['repo']}` | `{c['failure_mode']}` | `{pr_tag}` | "
+                f"`{ares.get('verdict', '-')}` | {str(ares.get('reason', '')).replace('|', ' ')} |"
+            )
+        amd = args.out_dir / "audit_report.md"
+        amd.write_text("\n".join(md) + "\n", encoding="utf-8")
+        print(f"WROTE: {vjson} ({verified_suite['positives']} verified pos, {len(rejected)} rejected) and {amd}", flush=True)
+        return 0
+
+    if args.corpus is None:
+        raise ValueError("--corpus is required unless --audit-suite is specified")
+    verifier = _build_intro_verifier(args.provider, args.model) if args.verify_with_llm else None
 
     pos_candidates: dict[str, dict[str, list[tuple[dict, dict]]]] = defaultdict(lambda: defaultdict(list))
     neg_candidates: dict[str, list[tuple[dict, list[dict]]]] = defaultdict(list)
@@ -360,6 +529,18 @@ def main() -> int:
                     )
                     if verified is None:
                         continue
+                    if verifier is not None:
+                        v_res = verifier(
+                            repo_path,
+                            intro_sha,
+                            fix_sha,
+                            rel_file,
+                            verified["intro_subject"],
+                            d.get("subject", ""),
+                            defect,
+                        )
+                        if v_res.get("verdict") != "INTRODUCED":
+                            continue
                     local_seen.add(intro_sha)
                     chosen_pos.append({
                         "repo": repo_name,
