@@ -397,6 +397,21 @@ class PRReviewTests(unittest.TestCase):
                 fb3 = seen[2].get("feedback") or {}
                 self.assertIn("_storage_hit_query", str(fb3))
 
+    def test_general_methods_schema_and_when_based_triage_directive(self):
+        from rsi_analysis.core.prompts import PR_DIFF_DIRECTIVE
+        from rsi_analysis.paths_util import RESOURCES_DIR
+
+        methods = json.loads((RESOURCES_DIR / "methods.json").read_text(encoding="utf-8"))
+        ids = {m["id"] for m in methods}
+        self.assertGreaterEqual(len(methods), 10)
+        self.assertIn("parameter_and_truthiness_contract", ids)
+        self.assertIn("fast_path_precondition_parity", ids)
+        self.assertIn("polymorphic_payload_contract", ids)
+        for m in methods:
+            for field in ("id", "name", "when", "steps", "countercheck"):
+                self.assertTrue(m.get(field), f"method {m.get('id')} missing {field}")
+        self.assertIn("whose `when` condition matches", PR_DIFF_DIRECTIVE)
+
 
 if __name__ == "__main__":
     unittest.main()
