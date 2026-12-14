@@ -465,7 +465,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             investigation_mode == "pr_diff"
             and _shard_scope is None
             and not resume
-            and len(active_prod_paths) > 6
+            and len(active_prod_paths) >= 5
             and model_factory is not None
         ):
             clusters = cluster_pr_paths(active_prod_paths, max_clusters=4, deleted_paths=deleted_set)

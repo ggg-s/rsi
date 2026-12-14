@@ -412,6 +412,53 @@ class PRReviewTests(unittest.TestCase):
                 self.assertTrue(m.get(field), f"method {m.get('id')} missing {field}")
         self.assertIn("whose `when` condition matches", PR_DIFF_DIRECTIVE)
 
+    def test_upstream_discovery_supports_sglang_npu_and_bare_repos(self):
+        from rsi_analysis.inputs.repository import discover_vllm_sources
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Working tree sglang-npu -> sglang (nested under python/)
+            (root / "sglang-npu" / "python" / "sglang_npu").mkdir(parents=True)
+            (root / "sglang-npu" / "python" / "sglang_npu" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "sglang" / "python" / "sglang").mkdir(parents=True)
+            (root / "sglang" / "python" / "sglang" / "__init__.py").write_text("", encoding="utf-8")
+            pair = discover_vllm_sources(root / "sglang-npu")
+            self.assertEqual(pair, ((root / "sglang-npu").resolve(), (root / "sglang").resolve()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 2. Bare repo vllm-ascend -> vllm (with valid HEAD commit)
+            for name in ("vllm-ascend", "vllm"):
+                src = root / f"src_{name}"
+                src.mkdir()
+                subprocess.run(["git", "init", str(src)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src), "config", "user.name", "t"], check=True, capture_output=True)
+                (src / "f.py").write_text("x = 1\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(src), "add", "f.py"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src), "commit", "-m", "init"], check=True, capture_output=True)
+                subprocess.run(["git", "clone", "--bare", str(src), str(root / name)], check=True, capture_output=True)
+            pair = discover_vllm_sources(root / "vllm-ascend")
+            self.assertEqual(pair, ((root / "vllm-ascend").resolve(), (root / "vllm").resolve()))
+
+    def test_pr_sharding_separates_sglang_and_vllm_v1_subsystems(self):
+        from rsi_analysis.inputs.pr_sharding import cluster_pr_paths
+
+        clusters = cluster_pr_paths([
+            "python/sglang/srt/disaggregation/decode.py",
+            "python/sglang/srt/disaggregation/decode_hicache_mixin.py",
+            "python/sglang/srt/mem_cache/hiradix_cache.py",
+            "python/sglang/srt/managers/scheduler.py",
+        ])
+        subsystems = {c["subsystem"] for c in clusters}
+        self.assertEqual(subsystems, {"sglang/disaggregation", "sglang/mem_cache", "sglang/managers"})
+
+        v1_clusters = cluster_pr_paths([
+            "vllm/v1/attention/backends/rocm_aiter_fa.py",
+            "vllm/v1/worker/gpu_model_runner.py",
+        ])
+        self.assertEqual({c["subsystem"] for c in v1_clusters}, {"vllm/attention", "vllm/worker"})
+
 
 if __name__ == "__main__":
     unittest.main()

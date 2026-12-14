@@ -171,13 +171,22 @@ def find_untouched_consumers(
     ]
 
 
+_WRAPPER_DIR_NAMES = frozenset({"python", "src", "srt", "v1"})
+
+
 def _subsystem_key(path: str) -> str:
     parts = PurePosixPath(path).parts
-    if len(parts) >= 3:
-        return "/".join(parts[:2])
-    if len(parts) == 2:
-        return parts[0]
-    return "root"
+    dirs = list(parts[:-1])
+    if not dirs:
+        return "root"
+    meaningful = [d for d in dirs if d.lower() not in _WRAPPER_DIR_NAMES]
+    if len(meaningful) >= 2:
+        return "/".join(meaningful[:2])
+    if len(meaningful) == 1:
+        return meaningful[0]
+    if len(dirs) >= 2:
+        return "/".join(dirs[:2])
+    return dirs[0]
 
 
 def cluster_pr_paths(

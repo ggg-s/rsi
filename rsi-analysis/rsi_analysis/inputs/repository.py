@@ -14,30 +14,82 @@ from tempfile import TemporaryDirectory, TemporaryFile
 
 
 def discover_vllm_sources(directory):
-    """Find the local engine and Ascend plugin in a source bundle or beside a plugin root."""
+    """Find the local upstream engine and plugin repo (working tree or bare repo) in a bundle or beside a plugin root."""
     root = Path(directory).resolve()
 
     def contains_package(path, package):
-        package_path = path / package
-        marker = package_path / "__init__.py"
-        return not path.is_symlink() and not package_path.is_symlink() and not marker.is_symlink() and marker.is_file()
+        for base in (path, path / "python"):
+            package_path = base / package
+            marker = package_path / "__init__.py"
+            if (
+                not path.is_symlink()
+                and not package_path.is_symlink()
+                and not marker.is_symlink()
+                and marker.is_file()
+            ):
+                return True
+        return False
 
-    if contains_package(root, "vllm_ascend"):
-        plugins = [root]
-        candidates = root.parent.iterdir()
-    elif contains_package(root, "vllm"):
+    def is_bare_repo_with_head(path):
+        if not path.is_dir() or path.is_symlink():
+            return False
+        if not (path.joinpath("HEAD").is_file() and path.joinpath("objects").is_dir()):
+            return False
+        try:
+            probe = subprocess.run(
+                ["git", "-C", str(path), "rev-parse", "--verify", "HEAD"],
+                capture_output=True,
+                timeout=10,
+            )
+            return probe.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def bare_repo_kind(path):
+        if not is_bare_repo_with_head(path):
+            return None
+        name = path.name.lower()
+        if name.endswith(".git"):
+            name = name[:-4]
+        if name in ("vllm-ascend", "vllm_ascend"):
+            return ("vllm_ascend", "plugin")
+        if name == "vllm":
+            return ("vllm", "engine")
+        if name in ("sglang-npu", "sglang_npu"):
+            return ("sglang_npu", "plugin")
+        if name == "sglang":
+            return ("sglang", "engine")
         return None
-    else:
-        candidates = list(root.iterdir()) if root.is_dir() else []
-        plugins = [path for path in candidates if contains_package(path, "vllm_ascend")]
-    if not plugins:
-        return None
-    engines = [path for path in candidates if contains_package(path, "vllm")]
-    if not engines:
-        return None
-    if len(plugins) != 1 or len(engines) != 1 or plugins[0] == engines[0]:
-        raise ValueError("Multiple vLLM source trees match; choose the plugin path and pass its matching engine with --upstream")
-    return plugins[0], engines[0]
+
+    # Support both vLLM-Ascend -> vLLM and SGLang-NPU -> SGLang plugin/engine pairs.
+    pairs = (("vllm_ascend", "vllm"), ("sglang_npu", "sglang"))
+    for plugin_pkg, engine_pkg in pairs:
+        if contains_package(root, plugin_pkg) or bare_repo_kind(root) == (plugin_pkg, "plugin"):
+            plugins = [root]
+            candidates = list(root.parent.iterdir()) if root.parent.is_dir() else []
+        elif contains_package(root, engine_pkg) or bare_repo_kind(root) == (engine_pkg, "engine"):
+            return None
+        else:
+            candidates = list(root.iterdir()) if root.is_dir() else []
+            plugins = [
+                path for path in candidates
+                if contains_package(path, plugin_pkg) or bare_repo_kind(path) == (plugin_pkg, "plugin")
+            ]
+        if not plugins:
+            continue
+        engines = [
+            path for path in candidates
+            if contains_package(path, engine_pkg) or bare_repo_kind(path) == (engine_pkg, "engine")
+        ]
+        if not engines:
+            continue
+        if len(plugins) != 1 or len(engines) != 1 or plugins[0] == engines[0]:
+            label = "vLLM" if engine_pkg == "vllm" else "SGLang"
+            raise ValueError(
+                f"Multiple {label} source trees match; choose the plugin path and pass its matching engine with --upstream"
+            )
+        return plugins[0], engines[0]
+    return None
 
 
 @contextmanager
