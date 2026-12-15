@@ -1,18 +1,10 @@
-"""Unit tests for runtime_facts log forensics, ENV_DOWN healthcheck, and mock_dist_fixtures."""
+"""Unit tests for runtime_facts log forensics."""
 
 from __future__ import annotations
 
-import json
-import sys
-import tempfile
-import types
 import unittest
-from pathlib import Path
-from unittest import mock
 
 from rsi_analysis.core.runtime_facts import extract_runtime_facts, format_runtime_facts_block
-from rsi_analysis.verification import auto_repro
-from rsi_analysis.verification.mock_dist_fixtures import patch_parallel_groups
 
 
 SAMPLE_INCIDENT_LOG = """\
@@ -61,61 +53,6 @@ class RuntimeFactsAndHardeningTest(unittest.TestCase):
         self.assertIn("execute_dummy_batch", block)
         self.assertIn("HCCL_EXEC_TIMEOUT", block)
 
-    def test_patch_parallel_groups_stubs_and_restores(self) -> None:
-        fake_mod = types.ModuleType("vllm.distributed.parallel_state")
-        fake_mod.get_ep_group = lambda: "orig_ep"
-        with mock.patch.dict(sys.modules, {"vllm.distributed.parallel_state": fake_mod}):
-            with patch_parallel_groups(dp_size=8, ep_size=16, tp_size=2) as groups:
-                self.assertEqual(fake_mod.get_ep_group().world_size, 16)
-                self.assertEqual(fake_mod.get_dp_group().world_size, 8)
-                self.assertEqual(groups["tp"].world_size, 2)
-            self.assertEqual(fake_mod.get_ep_group(), "orig_ep")
-            self.assertFalse(hasattr(fake_mod, "get_dp_group"))
-
-    def test_verify_report_returns_env_down_when_container_killed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            rep = root / "report.json"
-            rep.write_text(
-                json.dumps({
-                    "issues": [
-                        {
-                            "id": "A1",
-                            "status": "supported",
-                            "phase": "decode",
-                            "question": "MC2 vs All2Allv divergence",
-                        }
-                    ]
-                }),
-                encoding="utf-8",
-            )
-            out_dir = root / "out"
-            with mock.patch.object(
-                auto_repro,
-                "_check_remote_container_health",
-                return_value={
-                    "healthy": False,
-                    "ssh_host": "server182",
-                    "container": "gq-vllm-backup",
-                    "detail": "container is not running (status=exited, exit_code=137)",
-                },
-            ):
-                summary = auto_repro.verify_report(
-                    report_path=rep,
-                    target_repo=root,
-                    out_dir=out_dir,
-                    executor="remote_rsimock",
-                    remote_mock="server182:gq-vllm-backup",
-                )
-            self.assertTrue(summary.get("env_down"))
-            self.assertEqual(summary.get("env_down_ids"), ["A1"])
-            self.assertEqual(summary.get("inconclusive_ids"), [])
-            self.assertEqual(summary["results"][0]["verdict"], "ENV_DOWN")
-
-    def test_top_level_pr_mock_e2e_wrapper_exists(self) -> None:
-        wrapper = Path(__file__).resolve().parents[1] / "pr_mock_e2e.py"
-        self.assertTrue(wrapper.is_file())
-
     def test_sglang_engine_compatibility(self) -> None:
         from rsi_analysis.core.lifecycle import active_cross_cutting_phases
 
@@ -135,12 +72,6 @@ class RuntimeFactsAndHardeningTest(unittest.TestCase):
         facts = extract_runtime_facts(sglang_log, scenario=sglang_scenario)
         self.assertTrue(facts["rank_path_divergence"]["divergent"])
         self.assertTrue(any(a["timeout_name"] == "WATCHDOG-TIMEOUT" and a["delta_s"] == 5.0 for a in facts["timeout_alignments"]))
-
-        fake_sg = types.ModuleType("sglang.srt.distributed.parallel_state")
-        with mock.patch.dict(sys.modules, {"sglang.srt.distributed.parallel_state": fake_sg}):
-            with patch_parallel_groups(ep_size=16, tp_size=4):
-                self.assertEqual(fake_sg.get_moe_expert_parallel_group().world_size, 16)
-                self.assertEqual(fake_sg.get_tensor_model_parallel_group().world_size, 4)
 
     def test_extract_deployment_config_non_literal_dump_and_topology(self) -> None:
         log = (

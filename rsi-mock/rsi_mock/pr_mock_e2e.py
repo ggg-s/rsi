@@ -1,0 +1,433 @@
+"""Execute one isolated probe on a working copy and return its observed evidence."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from rsi_mock.sglang_env_adapter import sglang_source_root
+
+MOCK_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _activate_runtime(repo):
+    root = sglang_source_root(repo)
+    if root is None:
+        return ""
+    return f"from rsi_mock.sglang_env_adapter import activate_sglang\nactivate_sglang({str(root)!r})"
+
+
+def _run_e2e_phase(
+    *,
+    pr_repo: Path,
+    case_script: Path,
+    phase_label: str,
+    mock_runtime_pkgs: Path,
+    mock_hardening_root: Path,
+    vllm_src: Path | None,
+    result_file: Path,
+    target_entry: str | None = None,
+) -> dict:
+    """Execute `case_script` in a clean subprocess booted with full rsi-mock + real vllm + full PR repo."""
+    bootstrap_code = f"""
+import json, site, sys
+sys.path.insert(0, {str(mock_runtime_pkgs)!r})
+sys.path.insert(1, {str(mock_hardening_root)!r})
+sys.path.insert(2, {str(pr_repo)!r})
+if {vllm_src is not None!r} and {str(vllm_src)!r} not in sys.path:
+    sys.path.insert(3, {str(vllm_src)!r})
+if {str(MOCK_ROOT)!r} not in sys.path:
+    sys.path.append({str(MOCK_ROOT)!r})
+for _sp in site.getsitepackages():
+    if _sp not in sys.path:
+        sys.path.append(_sp)
+
+{_activate_runtime(pr_repo)}
+from mock_bootstrap import bootstrap
+bootstrap.install()
+from hardening import attach, install as install_hardening, spi
+attach.attach_mock()
+install_hardening()
+
+# Remove any placeholder vllm_ascend stub (preserving _build_info) so real PR repo modules load cleanly
+_saved_bi = sys.modules.get("vllm_ascend._build_info")
+for _k in list(sys.modules):
+    if _k == "vllm_ascend" or (_k.startswith("vllm_ascend.") and getattr(sys.modules[_k], "__file__", None) is None and _k != "vllm_ascend._build_info"):
+        del sys.modules[_k]
+if {vllm_src is not None!r} and _saved_bi is not None:
+    import vllm_ascend as _va_real
+    sys.modules["vllm_ascend._build_info"] = _saved_bi
+    setattr(_va_real, "_build_info", _saved_bi)
+
+# Upstream vllm.* auto-compat shim (opt-out via MOCK_VLLM_AUTO_COMPAT=0):
+# Bridges minor version skew when the container's vllm predates a newer PR's upstream symbols
+# (e.g. CircularBufferSpec or vllm.v1.attention.ops.pcp) without masking vllm_ascend.* errors.
+import os as _os, types as _types, importlib.abc as _iabc, importlib.machinery as _imach
+_vllm_compat_used = []
+if _os.environ.get("MOCK_VLLM_AUTO_COMPAT", "1") != "0":
+    def _compat_passthrough_hook(*a, **k):
+        if len(a) == 1 and not k and (isinstance(a[0], type) or callable(a[0])):
+            return a[0]
+        return lambda obj=None, *_a, **_k: obj
+
+    class _CompatMeta(type):
+        def __getattr__(cls, item):
+            if item.startswith("__") and item.endswith("__"):
+                raise AttributeError(item)
+            return _compat_passthrough_hook
+
+    def _make_compat_symbol(mod_name, attr_name):
+        _vllm_compat_used.append(f"{{mod_name}}.{{attr_name}}")
+        class _CompatSymbol(metaclass=_CompatMeta):
+            def __init__(self, *a, **k): pass
+            def __call__(self, *a, **k):
+                if len(a) == 1 and not k and (isinstance(a[0], type) or callable(a[0])):
+                    return a[0]
+                return None
+            def __getitem__(self, item): return self
+            def __getattr__(self, item):
+                if item.startswith("__") and item.endswith("__"):
+                    raise AttributeError(item)
+                return lambda *a, **k: None
+            @classmethod
+            def __class_getitem__(cls, item): return cls
+        _CompatSymbol.__name__ = attr_name
+        return _CompatSymbol
+
+    class _VllmMissingSubmoduleFinder(_iabc.MetaPathFinder, _iabc.Loader):
+        def find_spec(self, fullname, path, target=None):
+            if not fullname.startswith("vllm."):
+                return None
+            # Only act as last-resort fallback after standard finders
+            return _imach.ModuleSpec(fullname, self)
+        def create_module(self, spec):
+            mod = _types.ModuleType(spec.name)
+            mod.__file__ = f"<vllm-compat:{{spec.name}}>"
+            mod.__path__ = []
+            def _getattr(attr, _m=spec.name):
+                if attr.startswith("__") and attr.endswith("__"):
+                    raise AttributeError(attr)
+                return _make_compat_symbol(_m, attr)
+            mod.__getattr__ = _getattr
+            _vllm_compat_used.append(spec.name)
+            return mod
+        def exec_module(self, module):
+            pass
+
+    sys.meta_path.append(_VllmMissingSubmoduleFinder())
+
+    import builtins as _builtins, importlib.util as _iutil
+
+    class _DeferredCircularRef:
+        def __init__(self, mod_name, attr_name):
+            self._mod_name = mod_name
+            self._attr_name = attr_name
+        def _resolve(self):
+            _m = sys.modules.get(self._mod_name)
+            _val = _m.__dict__.get(self._attr_name) if _m is not None else None
+            if _val is None or _val is self:
+                raise ImportError(f"cannot import name '{{self._attr_name}}' from '{{self._mod_name}}'")
+            return _val
+        def __call__(self, *a, **k):
+            return self._resolve()(*a, **k)
+        def __getattr__(self, item):
+            return getattr(self._resolve(), item)
+
+    def _compat_cls_register(cls, target=None, *a, **k):
+        if target is not None and (isinstance(target, type) or callable(target)):
+            return target
+        return lambda obj: obj
+
+    def _attach_vllm_getattr(_mod):
+        _mname = getattr(_mod, "__name__", "")
+        if not _mname.startswith("vllm."):
+            return
+        for _obj in list(vars(_mod).values()):
+            if (
+                isinstance(_obj, type)
+                and getattr(_obj, "__module__", "") == _mname
+                and hasattr(_obj, "register")
+                and not hasattr(_obj, "register_oot")
+            ):
+                try:
+                    setattr(_obj, "register_oot", classmethod(_compat_cls_register))
+                except Exception:
+                    pass
+        # Only attach fallback __getattr__ to leaf vllm.* modules (never packages with __path__,
+        # otherwise Python resolves `from pkg import submod` via __getattr__ before loading submod.py).
+        if hasattr(_mod, "__getattr__") or hasattr(_mod, "__path__"):
+            return
+        def _mod_getattr(attr, _m=_mname):
+            if attr.startswith("__") and attr.endswith("__"):
+                raise AttributeError(attr)
+            return _make_compat_symbol(_m, attr)
+        try:
+            _mod.__getattr__ = _mod_getattr
+        except Exception:
+            pass
+
+    for _loaded in list(sys.modules.values()):
+        _attach_vllm_getattr(_loaded)
+
+    _orig_builtin_import = _builtins.__import__
+    def _compat_builtin_import(name, globals=None, locals=None, fromlist=(), level=0):
+        _is_vllm = level == 0 and (name == "vllm" or name.startswith("vllm."))
+        if _is_vllm and fromlist:
+            try:
+                _pre = _orig_builtin_import(name, globals, locals, (), level)
+                _attach_vllm_getattr(_pre)
+                if name in sys.modules:
+                    _attach_vllm_getattr(sys.modules[name])
+            except Exception:
+                pass
+        try:
+            mod = _orig_builtin_import(name, globals, locals, fromlist, level)
+        except ImportError as _imp_err:
+            if fromlist and "partially initialized module" in str(_imp_err):
+                _target_name = name
+                if level > 0 and globals and globals.get("__package__"):
+                    try:
+                        _target_name = _iutil.resolve_name("." * level + (name or ""), globals["__package__"])
+                    except Exception:
+                        _target_name = None
+                _target_mod = sys.modules.get(_target_name) if _target_name else None
+                if _target_mod is not None:
+                    for _sym in fromlist:
+                        if isinstance(_sym, str) and _sym != "*" and _sym not in vars(_target_mod):
+                            setattr(_target_mod, _sym, _DeferredCircularRef(_target_name, _sym))
+                    mod = _target_mod
+                else:
+                    raise
+            else:
+                raise
+        if _is_vllm:
+            _attach_vllm_getattr(mod)
+            _loaded_target = sys.modules.get(name)
+            if _loaded_target is not None:
+                _attach_vllm_getattr(_loaded_target)
+        return mod
+    _builtins.__import__ = _compat_builtin_import
+
+spi_live = {{k: (type(spi.get(k)).__module__ if spi.get(k) is not None else None)
+             for k in ("comm_ledger", "engine_probe", "kv_contract", "offload_hook", "runtime_pool")}}
+# Pre-initialize vllm_ascend Triton device properties when available so standalone Triton probes
+# do not fail with "Device properties not initialized. Please call init_device_properties_triton() first."
+try:
+    if {vllm_src is not None!r}:
+        from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton as _init_triton_dev
+        _init_triton_dev()
+except Exception:
+    pass
+from rsi_mock.probe import execute_probe
+res = execute_probe({str(case_script)!r}, {phase_label!r}, {target_entry!r}, run_name="__rsimock_e2e__")
+res["spi_live"] = spi_live
+if _vllm_compat_used:
+    res["vllm_compat_shims"] = sorted(set(_vllm_compat_used))
+_tn_mod = sys.modules.get("torch_npu")
+_auto_ops = list(getattr(_tn_mod, "_auto_stubbed_ops", []) or [])
+if _auto_ops:
+    res["auto_stubbed_npu_ops"] = sorted(set(_auto_ops))
+with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
+    json.dump(res, _f, indent=2, ensure_ascii=False)
+"""
+    env = dict(os.environ)
+    if sglang_source_root(pr_repo):
+        env["MOCK_VLLM_AUTO_COMPAT"] = "0"
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env.setdefault("MOCK_TRITON_CONTRACT_GUARD", "1")
+    env.setdefault("MOCK_KERNEL_HOSTCHECK", "1")
+    # Expose fake_libtorch_npu / fake_libacl_rt / fake_libhccl / vllm_ascend_C_meta to the dynamic linker
+    so_dirs = [
+        str(p)
+        for p in (
+            mock_runtime_pkgs / "fake_libtorch_npu",
+            mock_runtime_pkgs / "fake_libacl_rt",
+            mock_runtime_pkgs / "fake_libascend_hal",
+            mock_runtime_pkgs / "fake_libascendcl",
+            mock_runtime_pkgs / "fake_libopapi",
+            mock_runtime_pkgs / "fake_cann_toolkit" / "build",
+            mock_runtime_pkgs / "mock_hcom" / "fake_libhccl",
+            mock_runtime_pkgs / "vllm_ascend_C_meta",
+        )
+        if p.is_dir()
+    ]
+    if so_dirs:
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = ":".join(so_dirs + ([existing_ld] if existing_ld else []))
+    proc = subprocess.run(
+        [sys.executable, "-B", "-S", "-c", bootstrap_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0 or not result_file.is_file():
+        raise RuntimeError(
+            f"Phase '{phase_label}' failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout[-1500:]}\nSTDERR:\n{proc.stderr[-1500:]}"
+        )
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    data["stdout_tail"] = proc.stdout.strip().splitlines()[-5:]
+    return data
+
+
+def _run_local_phase(
+    *,
+    work_repo: Path,
+    case_script: Path,
+    phase_label: str,
+    result_file: Path,
+    timeout: int = 120,
+    target_entry: str | None = None,
+) -> dict:
+    """Run `case_script.run_e2e(phase=phase_label)` in a clean local Python subprocess."""
+    runner = f"""
+import json, sys
+sys.path.insert(0, {str(work_repo)!r})
+sys.path.insert(1, {str(MOCK_ROOT)!r})
+{_activate_runtime(work_repo)}
+from rsi_mock.probe import execute_probe
+res = execute_probe({str(case_script)!r}, {phase_label!r}, {target_entry!r}, run_name="__auto_repro__")
+with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
+    json.dump(res, _f, indent=2, ensure_ascii=False)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", runner],
+        cwd=work_repo,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0 or not result_file.is_file():
+        raise RuntimeError(
+            f"Local phase '{phase_label}' failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout[-1000:]}\nSTDERR:\n{proc.stderr[-1000:]}"
+        )
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    data["stdout_tail"] = proc.stdout.strip().splitlines()[-5:]
+    return data
+
+
+def run_experiment(
+    *,
+    pr_id: str,
+    pr_repo: Path,
+    case_script: Path,
+    fix_patch: Path | None = None,
+    evidence_out: Path | None = None,
+    executor: str = "rsimock",
+    mock_runtime_pkgs: Path | None = None,
+    mock_hardening_root: Path | None = None,
+    vllm_src: Path | None = None,
+    target_entry: str | None = None,
+) -> dict:
+    """Execute the supplied phases. The caller owns interpretation and retry policy."""
+    case_script = case_script.resolve(strict=True)
+    if fix_patch is not None:
+        fix_patch = fix_patch.resolve(strict=True)
+    env_adapt = None
+    sg_root = sglang_source_root(pr_repo)
+    if executor not in ("local", "rsimock"):
+        raise ValueError(f"Unsupported executor: {executor}")
+    if executor == "rsimock" and sg_root is None:
+        from rsi_mock.vllm_env_adapter import detect_required_vllm_spec, resolve_vllm_worktree
+
+        cache = Path(os.environ.get("RSI_VLLM_CACHE_REPO", "/workspace/cache/vllm"))
+        env_adapt = resolve_vllm_worktree(
+            detect_required_vllm_spec(pr_repo),
+            vllm_cache_repo=cache if cache.is_dir() else None,
+            worktrees_root=Path(os.environ.get("RSI_VLLM_WORKTREES_ROOT", "/workspace/vllm_versions")),
+            fallback_vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
+        )
+
+    with tempfile.TemporaryDirectory(prefix="rsi_experiment_") as tmp:
+        work_repo = Path(tmp) / "repo"
+        shutil.copytree(pr_repo, work_repo, ignore_dangling_symlinks=True,
+                        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".venv", "venv"))
+
+        def run_phase(label):
+            args = dict(case_script=case_script, phase_label=label, target_entry=target_entry,
+                        result_file=Path(tmp) / (label + ".json"))
+            if executor == "local":
+                return _run_local_phase(work_repo=work_repo, **args)
+            return _run_e2e_phase(
+                pr_repo=work_repo, mock_runtime_pkgs=mock_runtime_pkgs or MOCK_ROOT / "mock-runtime/mock_packages",
+                mock_hardening_root=mock_hardening_root or MOCK_ROOT / "mock-hardening",
+                vllm_src=Path(env_adapt["resolved_path"]) if env_adapt else None, **args,
+            )
+
+        before = run_phase("before_fix")
+        after = patch_error = None
+        if fix_patch is not None:
+            patched = subprocess.run(["patch", "-p1", "-i", str(fix_patch)], cwd=work_repo,
+                                     capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+            if patched.returncode == 0:
+                after = run_phase("after_fix")
+            else:
+                patch_error = (patched.stdout + "\n" + patched.stderr).strip()[-800:]
+    evidence = {
+        "schema": "rsi.execution/v1", "pr_id": pr_id, "executor": executor,
+        "before_only": fix_patch is None, "before_fix": before, "after_fix": after,
+        "patch_applied": after is not None, "patch_error": patch_error,
+        "vllm_env_adapter": env_adapt,
+        "sglang_env_adapter": {"source_root": str(sg_root.relative_to(pr_repo))} if sg_root else None,
+    }
+    if evidence_out is not None:
+        evidence_out.parent.mkdir(parents=True, exist_ok=True)
+        evidence_out.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return evidence
+
+
+def _default_rsi_mock_dir(subpath: str, legacy_fallback: str) -> Path:
+    sibling = MOCK_ROOT / subpath
+    if sibling.is_dir():
+        return sibling
+    return Path(legacy_fallback)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Execute a probe and emit rsi.execution/v1 evidence")
+    parser.add_argument("--pr-id", required=True)
+    parser.add_argument("--pr-repo", type=Path, required=True)
+    parser.add_argument("--case-script", type=Path, required=True)
+    parser.add_argument("--fix-patch", type=Path, default=None)
+    parser.add_argument("--evidence-out", type=Path)
+    parser.add_argument("--executor", choices=("local", "rsimock"), default="rsimock")
+    parser.add_argument("--before-only", action="store_true", help="Run only before_fix phase without requiring fix_patch")
+    parser.add_argument("--target-entry", default=None, help="Optional dotted target symbol (module.func) for execution hit-gate tracking")
+    parser.add_argument(
+        "--mock-runtime-pkgs",
+        type=Path,
+        default=_default_rsi_mock_dir("mock-runtime/mock_packages", "/workspace/rsi-mock/mock-runtime/mock_packages"),
+    )
+    parser.add_argument(
+        "--mock-hardening-root",
+        type=Path,
+        default=_default_rsi_mock_dir("mock-hardening", "/workspace/rsi-mock/mock-hardening"),
+    )
+    parser.add_argument("--vllm-src", type=Path, default=Path("/vllm-workspace/vllm"))
+    args = parser.parse_args(argv)
+
+    summary = run_experiment(
+        pr_id=args.pr_id,
+        pr_repo=args.pr_repo,
+        case_script=args.case_script,
+        fix_patch=None if args.before_only else args.fix_patch,
+        evidence_out=args.evidence_out,
+        executor=args.executor,
+        mock_runtime_pkgs=args.mock_runtime_pkgs,
+        mock_hardening_root=args.mock_hardening_root,
+        vllm_src=args.vllm_src,
+        target_entry=args.target_entry,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 1 if summary["patch_error"] is not None else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

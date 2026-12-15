@@ -11,15 +11,15 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from rsi_analysis.paths_util import PROJECT_DIR, REPO_ROOT, RESOURCES_DIR
+from rsi_analysis.paths_util import RESOURCES_DIR
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from rsi_analysis.models.antigravity_model import AntigravityModel
 from rsi_analysis.models.codex_model import CodexModel
-from rsi_analysis.evolution.community import Community, DEFAULT_REPOSITORIES
-from rsi_analysis.evolution.community_followup import investigate_community
+from rsi_analysis.inputs.community import Community, DEFAULT_REPOSITORIES
+from rsi_analysis.inputs.community_followup import investigate_community
 from rsi_analysis.core.convergence import (
     ModelServiceError,
     _is_runtime_changed_path,
@@ -40,11 +40,12 @@ from rsi_analysis.core.lifecycle import (
     text_field,
 )
 from rsi_analysis.core.lifecycle_survey import survey_lifecycle
-from rsi_analysis.evolution.method_library import MethodLibrary
+from rsi_analysis.core.method_library import MethodLibrary
 from rsi_analysis.core.model_context import INVESTIGATION_TOOL, compact_messages
 from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, symptom_leads, topology_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from rsi_analysis.core.prompts import build_investigation_prompt
+from rsi_analysis.core.repo_swarm import plan_swarm_dispatch, run_critic_pass, run_full_repo_blind_audit
 from rsi_analysis.core.runtime_facts import extract_runtime_facts, format_runtime_facts_block
 from rsi_analysis.core.static_facts import extract_pr_static_facts
 from rsi_analysis.inputs.pr_sharding import (
@@ -384,13 +385,14 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             base=None, previous_release=None,
             community=None, library=None, max_seconds=None, max_stagnant_rounds=None,
             checkpoint=None, resume=False, legacy_fixed_rounds=False, pr_metadata=None,
-            model_factory=None, _shard_scope=None):
+            model_factory=None, _shard_scope=None, swarm_task=None,
+            multi_agent="auto", workers=0, enable_critic=True):
     prompt = (RESOURCES_DIR / "analyze.md").read_text(encoding="utf-8")
     patterns = json.loads((RESOURCES_DIR / "patterns.json").read_text(encoding="utf-8"))
     library = library or MethodLibrary(RESOURCES_DIR / "methods.json", RESOURCES_DIR / "learned_methods.json")
     methods = library.methods()
     community = community or Community()
-    method_updates = []
+    method_proposals = []
     offered_patterns = {}
     runtime_facts: dict = {}
     symptom_log_text = ""
@@ -411,21 +413,17 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
     def get_methods(phase):
         return {**library.get(phase), **phase_context(phase)}
 
-    def update_method(**arguments):
-        result = library.update(community, **arguments)
-        methods[:] = library.methods()
-        updated = result["method"]
-        method_updates.append({
-            "method_id": updated["id"], "refinement_id": arguments["refinement"]["id"],
-            "revision": updated["revision"], "changed": result["changed"],
-        })
-        return result
+    def propose_method(**arguments):
+        proposal = library.propose(community, **arguments)
+        if proposal not in method_proposals:
+            method_proposals.append(proposal)
+        return {"proposed": True, "saved": False}
 
     extra_tools = {
         "search_community_fixes": community.search,
         "read_community_fix": community.read_fix,
         "get_analysis_methods": get_methods,
-        "update_analysis_method": update_method,
+        "propose_analysis_method": propose_method,
     }
     method_summaries = copy.deepcopy(methods)
     for method in method_summaries:
@@ -447,7 +445,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             "source_kind": snapshot.source_info["kind"],
             "commit": snapshot.commit,
             "tracked_files": len(snapshot.files),
-            "lifecycle_hints": lifecycle_hints(snapshot, changed_set if name == "target" else ()) if name != "baseline" else {},
+            "lifecycle_hints": lifecycle_hints(snapshot, changed_set if name == "target" else ()) if name != "baseline" and not swarm_task else {},
         }
         for name, snapshot in sources.repositories.items()
     }
@@ -463,12 +461,13 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         active_prod_paths = [p for p in prod_paths if p not in deleted_set]
         if (
             investigation_mode == "pr_diff"
+            and multi_agent != "off"
             and _shard_scope is None
             and not resume
             and len(active_prod_paths) >= 5
             and model_factory is not None
         ):
-            clusters = cluster_pr_paths(active_prod_paths, max_clusters=4, deleted_paths=deleted_set)
+            clusters = cluster_pr_paths(active_prod_paths, max_clusters=6, deleted_paths=deleted_set)
             if len(clusters) >= 2:
                 per_shard_turns = max(20, (max_turns // len(clusters)) + 10) if max_turns else None
 
@@ -501,6 +500,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                             per_shard_turns,
                             upstream=s_up,
                             scenario=scenario,
+                            symptom=symptom,
+                            symptom_log=symptom_log,
                             base=base,
                             previous_release=previous_release,
                             community=community,
@@ -518,10 +519,20 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                         )
                         return {**cluster, "report": s_rep}
 
-                max_shard_workers = max(1, min(len(clusters), int(os.environ.get("RSI_MAX_SHARD_WORKERS", "2"))))
+                env_workers = os.environ.get("RSI_MAX_SHARD_WORKERS")
+                if workers and int(workers) > 0:
+                    target_workers = int(workers)
+                elif env_workers and env_workers.isdigit() and int(env_workers) > 0:
+                    target_workers = int(env_workers)
+                else:
+                    target_workers = 4
+                max_shard_workers = max(1, min(len(clusters), target_workers))
                 with ThreadPoolExecutor(max_workers=max_shard_workers) as pool:
                     shard_results = list(pool.map(_run_shard, clusters))
-                return merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
+                merged = merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
+                if enable_critic and merged.get("issue_summary", {}).get("supported"):
+                    merged = run_critic_pass(merged, model_factory())
+                return merged
 
         active_changed = (
             _shard_scope["paths"]
@@ -537,7 +548,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             if comparison
             else {}
         )
-        candidates = [] if investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
+        candidates = [] if swarm_task or investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
         pr_diff_excerpt = ""
         changed_hunks: list[dict] = []
         static_program_facts: dict = {}
@@ -583,7 +594,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             except Exception:
                 static_program_facts = {}
         active_cc = active_cross_cutting_phases(
-            scenario=scenario,
+            scenario=None if swarm_task else scenario,
             symptom="\n".join(x for x in (symptom or "", symptom_log_text[:8000]) if x) or None,
             changed_paths=active_changed if comparison else (),
         )
@@ -593,12 +604,14 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             sources,
             "\n".join(x for x in (symptom or "", symptom_log_text) if x),
         ) if (symptom or symptom_log_text) else []
-        scen_leads = scenario_leads(sources, scenario) if scenario else []
+        scen_leads = scenario_leads(sources, scenario) if scenario and not swarm_task else []
         topo_leads = topology_leads(sources, active_cc) if active_cc else {}
 
         # In non-PR modes (full branch, repo snapshot, deployment scenario, or log/symptom analysis),
         # automatically run deterministic AST static facts on anchor Python files (zero LLM cost).
-        if not static_program_facts and investigation_mode != "pr_diff":
+        if swarm_task:
+            static_program_facts = swarm_task.get("static_program_facts", {})
+        elif not static_program_facts and investigation_mode != "pr_diff":
             anchor_py: list[str] = []
             for entry in sym_leads + scen_leads:
                 if entry.get("repo") == "target" and str(entry.get("path", "")).endswith(".py"):
@@ -643,6 +656,11 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         required_cc = active_cc if (scenario or has_incident) else fact_driven_cc
         enforce_cc = bool(required_cc)
         active_phases = list(LIFECYCLE_PHASES) + (required_cc if enforce_cc else [])
+        if swarm_task:
+            active_phases = swarm_task["required_phases"]
+            required_cc = [ph for ph in active_phases if ph not in LIFECYCLE_PHASES]
+            enforce_cc = bool(required_cc)
+            investigation_mode = "swarm_task"
         active_phase_map = {p: ALL_PHASES[p] for p in active_phases}
         effective_mode = "incident_attribution" if has_incident else investigation_mode
         effective_symptom = symptom or (
@@ -652,6 +670,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         )
         context = {
             "scenario": scenario,
+            **({"swarm_task": {k: v for k, v in swarm_task.items() if k != "static_program_facts"}}
+               if swarm_task else {}),
             **({"symptom": effective_symptom} if effective_symptom else {}),
             **({"runtime_facts": runtime_facts} if runtime_facts else {}),
             "investigation_mode": effective_mode,
@@ -672,7 +692,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             ),
             **({"pr_metadata": pr_metadata} if pr_metadata else {}),
             "candidate_paths": candidates,
-            "contract_leads": {} if investigation_mode == "pr_diff" else contract_leads(repo, changed_set),
+            "contract_leads": {} if swarm_task or investigation_mode == "pr_diff" else contract_leads(repo, changed_set),
             **({"scenario_leads": scen_leads} if scen_leads else {}),
             **({"symptom_leads": sym_leads} if sym_leads else {}),
             **({"topology_leads": topo_leads} if topo_leads else {}),
@@ -706,11 +726,26 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         converge_prompt = build_investigation_prompt(
             (RESOURCES_DIR / "converge.md").read_text(encoding="utf-8"),
             investigation_mode=effective_mode,
-            scenario=scenario,
+            scenario=None if swarm_task else scenario,
             symptom=effective_symptom,
             active_cross_cutting=required_cc if enforce_cc else (),
             runtime_facts_block=format_runtime_facts_block(runtime_facts),
         )
+        if swarm_task:
+            converge_prompt += (
+                "\nYou own only swarm_task.required_phases. Cover normal execution, error and cancellation "
+                "and outgoing_edges, including direct prefill to decode without transfer, decode rescheduling "
+                "and cleanup before resource reuse where applicable. Record actual outgoing boundaries with "
+                "their source evidence. Read each assigned target phase_entries file before closing its phase. "
+                "Use focus_files, upstream_entries and priority_methods first. "
+                "Read adjacent code for a specific edge only. Other phase owners handle their own broad audits. "
+                "For a missing edge owned by another task, set handoff_phase on a source-backed open issue, "
+                "give a precise next_read, then leave that issue for the coordinator. "
+                "Only submit coverage and coverage_review for your assigned phases. "
+                "A handoff task resolves only the supplied issue IDs, keeping the original scope and phase. "
+                "Use the preloaded local citations. Submit no coverage updates and finish with coverage_review=[] "
+                "for handoff tasks."
+            )
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
                              max_seconds=max_seconds, max_stagnant_rounds=max_stagnant_rounds,
@@ -720,7 +755,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         report["community_lookup"] = {"enabled": community.enabled, "requests": community.requests,
                                       "searches": community.searches,
                                       "fixes_read": [fix["url"] for fix in community.fixes.values()]}
-        report["method_updates"] = method_updates
+        report["method_proposals"] = method_proposals
         report["analysis_mode"] = comparison.mode if comparison else "snapshot"
         if comparison:
             report["comparison"] = comparison.description
@@ -802,7 +837,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             report["lifecycle_survey"] = {"model_calls": survey_calls, "phases": survey_progress}
         if community_review is not None:
             report["community_followup"] = {**community_review, "model_calls": community_calls}
-        report["method_updates"] = method_updates
+        report["method_proposals"] = method_proposals
         report["community_lookup"] = {
             "enabled": community.enabled, "requests": community.requests,
             "fixes_read": [fix["url"] for fix in community.fixes.values()],
@@ -1073,7 +1108,7 @@ def main():
     parser.add_argument("--community-repo", action="append", help="Searchable GitHub owner/repository (repeatable)")
     parser.add_argument("--community-budget", type=int, default=12, help="GitHub HTTP request budget per analysis (default: 12)")
     parser.add_argument("--community-public-queries", action="store_true", help="Search GitHub with predefined public terms for each phase")
-    parser.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json", help="Local learned-method refinement store")
+    parser.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json", help="Read-only learned-method snapshot")
     parser.add_argument("--provider", default="chat", choices=("chat", "codex", "antigravity"), help="Model backend (default: chat)")
     parser.add_argument("--model-url", help="Full chat completions URL (or RSI_MODEL_URL)")
     parser.add_argument("--model", help="Override the selected provider's model name")
@@ -1087,10 +1122,21 @@ def main():
     parser.add_argument("--max-seconds", type=int, default=0, help="Optional total runtime limit between calls (default: 0, disabled)")
     parser.add_argument("--max-stagnant-rounds", type=int, default=0,
                         help="Optional safety cutoff after N consecutive calls without state/evidence progress (default: 0, disabled; model self-converges)")
-    parser.add_argument("--auto-evolve-manifest", type=Path,
-                        help="Optional rsi-mock manifest.tsv; after outputting the report, spawn background self_iterate.py auto to distill verified experience")
     parser.add_argument("--checkpoint", type=Path, help="Save the investigation state and source read ranges to this file")
     parser.add_argument("--resume", action="store_true", help="Resume the supplied checkpoint with the same source and scope")
+    parser.add_argument("--multi-agent", choices=("auto", "on", "off"), default="auto",
+                        help="Multi-agent dispatch policy across blind, PR, scenario, and incident modes (default: auto)")
+    parser.add_argument("--workers", type=int, default=0,
+                        help="Parallel worker threads for multi-agent analysis (default: 0 = adaptive up to 4)")
+    parser.add_argument("--full-repo-swarm", action="store_true",
+                        help="Force N+1 multi-agent audit (equivalent to --multi-agent on for non-diff runs)")
+    parser.add_argument("--swarm-shards", type=int, default=0,
+                        help="Maximum subsystem shards for N+1 swarm (default: 0 = adaptive by repo size)")
+    parser.add_argument("--swarm-workers", type=int, default=0,
+                        help="Alias for --workers in swarm mode (default: 0 = adaptive up to 4)")
+    parser.add_argument("--swarm-followup-rounds", type=int, default=1,
+                        help="Maximum rounds of targeted cross-phase follow-ups (0 disables them)")
+    parser.add_argument("--no-swarm-critic", action="store_true", help="Disable Stage-3 independent Critic pass")
     args = parser.parse_args()
     if args.reasoning_effort and args.provider not in ("codex", "antigravity"):
         parser.error("--reasoning-effort requires --provider codex or --provider antigravity")
@@ -1098,6 +1144,10 @@ def main():
         parser.error("--codex-base-url requires --provider codex")
     if args.max_turns is not None and args.max_turns < 1:
         parser.error("--max-turns must be positive")
+    if args.swarm_followup_rounds < 0:
+        parser.error("--swarm-followup-rounds must be non-negative")
+    if args.workers < 0 or args.swarm_workers < 0 or args.swarm_shards < 0:
+        parser.error("--workers, --swarm-workers, and --swarm-shards must be non-negative")
     if args.max_seconds < 0:
         parser.error("--max-seconds must be non-negative")
     if args.max_stagnant_rounds < 0:
@@ -1132,9 +1182,9 @@ def main():
                 else "auto"
             )
             if pair:
-                if not (target_path / ".git").exists():
+                if not (target_path / ".git").exists() and not (target_path / "HEAD").is_file():
                     target_kind = "directory"
-                if not (upstream_path / ".git").exists():
+                if not (upstream_path / ".git").exists() and not (upstream_path / "HEAD").is_file():
                     upstream_kind = "directory"
             if args.upstream_ref and not upstream_path:
                 parser.error("--upstream-ref requires an explicit or discovered upstream")
@@ -1172,13 +1222,77 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
     library = MethodLibrary(RESOURCES_DIR / "methods.json", args.methods_store)
     community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget,
                           args.community == "online", public_queries=args.community_public_queries)
-    report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, symptom=symptom,
-                     symptom_log=getattr(args, "symptom_log", None), base=args.base,
-                     previous_release=args.previous_release, community=community, library=library,
-                     max_seconds=args.max_seconds or None,
-                     max_stagnant_rounds=args.max_stagnant_rounds or None,
-                     checkpoint=args.checkpoint, resume=args.resume, pr_metadata=pr_metadata,
-                     model_factory=make_model)
+    effective_multi_agent = (
+        "on" if getattr(args, "full_repo_swarm", False) else getattr(args, "multi_agent", "auto")
+    )
+    effective_workers = int(getattr(args, "workers", 0) or 0) or int(getattr(args, "swarm_workers", 0) or 0)
+    explicit_shards = int(getattr(args, "swarm_shards", 0) or 0)
+    enable_critic = not getattr(args, "no_swarm_critic", False)
+    symptom_log_path = getattr(args, "symptom_log", None)
+
+    dispatch_decision = None
+    lead_paths: list[str] = []
+    if not args.base and not args.previous_release and not getattr(args, "resume", False):
+        if scenario or symptom or symptom_log_path:
+            probe_sources = Sources(repo, upstream)
+            if scenario:
+                for entry in scenario_leads(probe_sources, scenario):
+                    if entry.get("repo") == "target" and entry.get("path") and entry["path"] not in lead_paths:
+                        lead_paths.append(entry["path"])
+            if symptom or symptom_log_path:
+                log_snippet = ""
+                if symptom_log_path and Path(symptom_log_path).is_file():
+                    try:
+                        log_snippet = Path(symptom_log_path).read_text(encoding="utf-8", errors="replace")[:16000]
+                    except OSError:
+                        log_snippet = ""
+                combined_sym = "\n".join(x for x in (symptom or "", log_snippet) if x)
+                if combined_sym:
+                    for entry in symptom_leads(probe_sources, combined_sym):
+                        if entry.get("repo") == "target" and entry.get("path") and entry["path"] not in lead_paths:
+                            lead_paths.append(entry["path"])
+        dispatch_decision = plan_swarm_dispatch(
+            repo,
+            scenario=scenario,
+            symptom=symptom,
+            symptom_log=symptom_log_path,
+            lead_paths=lead_paths,
+            mode=effective_multi_agent,
+            max_shards=explicit_shards or None,
+            workers=effective_workers or None,
+        )
+
+    if dispatch_decision and dispatch_decision["use_swarm"]:
+        report = run_full_repo_blind_audit(
+            repo,
+            analyze_fn=analyze,
+            model_factory=make_model,
+            max_shards=dispatch_decision["max_shards"],
+            workers=dispatch_decision["workers"],
+            max_turns_per_shard=args.max_turns,
+            max_stagnant_rounds=args.max_stagnant_rounds or None,
+            max_followup_rounds=getattr(args, "swarm_followup_rounds", 1),
+            max_seconds_per_shard=(args.max_seconds or 600),
+            enable_critic=enable_critic,
+            upstream=upstream,
+            community=community,
+            library=library,
+            scenario=scenario,
+            symptom=symptom,
+            symptom_log=symptom_log_path,
+            lead_paths=lead_paths,
+        )
+        report["dispatch_decision"] = dispatch_decision
+    else:
+        report = analyze(repo, model, args.max_turns, upstream=upstream, scenario=scenario, symptom=symptom,
+                         symptom_log=symptom_log_path, base=args.base,
+                         previous_release=args.previous_release, community=community, library=library,
+                         max_seconds=args.max_seconds or None,
+                         max_stagnant_rounds=args.max_stagnant_rounds or None,
+                         checkpoint=args.checkpoint, resume=args.resume, pr_metadata=pr_metadata,
+                         model_factory=make_model, multi_agent=effective_multi_agent,
+                         workers=effective_workers, enable_critic=enable_critic)
+    report["analysis_schema"] = "rsi.analysis/v1"
     report["model_provider"] = args.provider
     report["model_configuration"] = {"model": model.model}
     if args.provider in ("codex", "antigravity"):
@@ -1188,22 +1302,6 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
     output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     sys.stdout.buffer.write(output.encode("utf-8", errors="backslashreplace"))
     sys.stdout.buffer.flush()
-    if getattr(args, "auto_evolve_manifest", None) and args.auto_evolve_manifest.is_file():
-        report_tmp = args.methods_store.with_name(f".last_report_{os.getpid()}.json")
-        report_tmp.parent.mkdir(parents=True, exist_ok=True)
-        report_tmp.write_text(output, encoding="utf-8")
-        cmd = [
-            sys.executable, str(PROJECT_DIR / "self_iterate.py"), "auto",
-            "--report", str(report_tmp),
-            "--manifest", str(args.auto_evolve_manifest),
-            "--provider", args.provider,
-            "--methods-store", str(args.methods_store),
-        ]
-        if model.model:
-            cmd.extend(["--model", model.model])
-        log_file = args.methods_store.with_name("iteration_auto.log")
-        with log_file.open("ab") as sink:
-            subprocess.Popen(cmd, stdout=sink, stderr=sink, start_new_session=True)
     return 0
 
 

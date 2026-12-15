@@ -2,6 +2,8 @@
 
 import json
 
+from rsi_analysis.core.lifecycle import ALL_PHASES
+
 
 CITATION_SCHEMA = {"type": "object", "properties": {
     "read_id": {"type": "string"}, "start": {"type": "integer", "minimum": 1},
@@ -13,7 +15,7 @@ COUNTERCHECK_SCHEMA = {"type": "object", "properties": {
     "reason": {"type": "string"}, "evidence": {**EVIDENCE_SCHEMA, "minItems": 1}},
     "required": ["outcome", "reason", "evidence"], "additionalProperties": False}
 RECORD_FIELDS = {
-    "phase": {"type": "string", "enum": ["ingress", "scheduling", "prefill", "kv_transfer", "decode", "response_cleanup"]},
+    "phase": {"type": "string", "enum": list(ALL_PHASES)},
     **{key: {"type": "string"} for key in ("id", "question", "resource", "configuration", "observation",
         "initial_question", "initial_resource", "initial_configuration", "next_read", "decision", "anchor", "reopen_reason")},
     "evidence": EVIDENCE_SCHEMA, "next_evidence": {**EVIDENCE_SCHEMA, "maxItems": 4},
@@ -21,6 +23,7 @@ RECORD_FIELDS = {
     "countercheck": COUNTERCHECK_SCHEMA, "blocker": {"type": "object"}, "call_chain": {"type": "object"},
 }
 ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
+    "handoff_phase": {"type": "string", "enum": list(ALL_PHASES)},
     "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]}},
     "required": ["id", "phase", "status", "question", "resource", "configuration", "observation", "evidence"],
     "allOf": [
@@ -56,7 +59,7 @@ INVESTIGATION_TOOL = {
                         "tool": {"type": "string", "enum": [
                             "list_files", "read_file", "search_code", "find_references", "find_definitions",
                             "get_evidence", "list_changes", "read_change", "get_analysis_methods",
-                            "search_community_fixes", "read_community_fix", "update_analysis_method"]},
+                            "search_community_fixes", "read_community_fix", "propose_analysis_method"]},
                         "args": {"type": "object", "properties": {
                             "repo": {"type": "string", "enum": ["target", "upstream", "both"]},
                             **{key: {"type": "string"} for key in (

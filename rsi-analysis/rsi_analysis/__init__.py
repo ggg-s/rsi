@@ -1,1 +1,1 @@
-"""RSI Reliability Analysis & Autonomous Self-Iteration package."""
+"""RSI source and incident analysis."""

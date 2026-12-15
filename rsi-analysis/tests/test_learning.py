@@ -14,11 +14,11 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
-from rsi_analysis.evolution.community import Community, VLLM_REPOSITORIES
-from rsi_analysis.evolution.community_followup import investigate_community
+from rsi_analysis.inputs.community import Community, VLLM_REPOSITORIES
+from rsi_analysis.inputs.community_followup import investigate_community
 from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
 from rsi_analysis.cli.main import analyze, run_tool
-from rsi_analysis.evolution.method_library import MethodLibrary
+from rsi_analysis.core.method_library import MethodLibrary
 from rsi_analysis.inputs.repository import Sources, open_repository
 
 
@@ -73,51 +73,6 @@ class LearningTests(unittest.TestCase):
 
     def method(self, identifier="ownership"):
         return next(method for method in self.library.methods() if method["id"] == identifier)
-
-    def test_merged_patch_required_and_only_method_is_persisted(self):
-        arguments = dict(
-            method_id="ownership", expected_revision=self.method()["revision"],
-            refinement=refinement(), evidence=self.evidence,
-        )
-        with self.assertRaisesRegex(ValueError, "patch returned"):
-            self.library.update(self.community, **arguments)
-        self.assertFalse(self.library.store.exists())
-        result = self.community.search("kv_transfer", "async release", REPOSITORY)
-        self.assertEqual(result["fixes"][0]["number"], 123)
-        self.community.read_fix(REPOSITORY, 123, ["cache.py"])
-        with self.assertRaisesRegex(ValueError, "patch returned"):
-            self.community.cite({"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": "+defer"})
-        saved = self.library.update(self.community, **arguments)
-        self.assertTrue(saved["changed"])
-        self.assertFalse(self.library.update(self.community, **arguments)["changed"])
-        text = self.library.store.read_text()
-        self.assertNotIn(PATCH, text)
-        self.assertNotIn("Fix async release", text)
-        self.assertIn("source_reviewed", text)
-        self.assertEqual(self.library.load()[0]["sources"][0]["merge_commit"], "a" * 40)
-        self.assertEqual(list(self.root.glob("*.json")), [self.library.store])
-        self.assertTrue(self.library.get("kv_transfer")["methods"][1]["refinements"])
-        self.assertFalse(self.library.get("prefill")["methods"][1]["refinements"])
-
-    def test_concurrent_updates_preserve_both_methods_and_stale_writes_fail(self):
-        self.community.read_fix(REPOSITORY, 123)
-        revisions = {name: self.method(name)["revision"] for name in ("ownership", "event_ordering")}
-
-        def update(name):
-            return self.library.update(
-                self.community, name, revisions[name], refinement(name + "_pending_write"), self.evidence,
-            )
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(update, revisions))
-        self.assertTrue(all(result["saved"] for result in results))
-        self.assertEqual(len(self.library.load()), 2)
-        with self.assertRaisesRegex(ValueError, "changed since"):
-            self.library.update(self.community, "ownership", revisions["ownership"], refinement("another_mechanism"), self.evidence)
-        changed = refinement("ownership_pending_write")
-        changed["countercheck"] = "检查实际的回收事件和引用计数"
-        self.library.update(self.community, "ownership", self.method()["revision"], changed, self.evidence)
-        self.assertEqual(len(self.library.load()), 2)
 
     def test_budget_offline_and_unmerged_fix(self):
         self.community.budget = 1
@@ -219,7 +174,7 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(sum(bool(row["error"]) for row in record["source_reads"]), 2)
         self.assertEqual({e["repo"] for e in record["verification"]["evidence"]}, {"target", "upstream"})
 
-    def test_analysis_can_learn_then_apply_and_reuse_a_method(self):
+    def test_analysis_only_proposes_a_method(self):
         source = self.root / "source"
         source.mkdir()
         (source / "app.py").write_text("def release(block):\n    return block\n")
@@ -240,13 +195,13 @@ class LearningTests(unittest.TestCase):
                     model.citation = {"read_id": response[0]["result"]["read_id"], "start": 1, "end": 2}
                     return json.dumps({"tool": "read_community_fix", "args": {"repository": REPOSITORY, "number": 123}})
                 if turn == 2:
-                    return json.dumps({"tool": "update_analysis_method", "args": {
+                    return json.dumps({"tool": "propose_analysis_method", "args": {
                         "method_id": "ownership", "expected_revision": model.old_revision,
                         "refinement": refinement(), "evidence": [{"fix_id": REPOSITORY + "#123", "path": "cache.py", "quote": PATCH}],
                     }})
                 if turn == 3:
-                    if not json.loads(messages[-1]["content"])["results"][0]["result"]["saved"]:
-                        raise AssertionError("Method not saved")
+                    if not json.loads(messages[-1]["content"])["results"][0]["result"]["proposed"]:
+                        raise AssertionError("Missing proposal")
                     model.stages = [{
                         "id": f"S{i}", "phase": phase, "name": label,
                         "kind": "entry" if i == 1 else "completion" if i == 6 else "handoff",
@@ -259,17 +214,16 @@ class LearningTests(unittest.TestCase):
                     "methods": [{"method_id": "ownership", "question": "何时回收", "observation": "fixture",
                                  "countercheck": "fixture", "outcome": "risk_refuted"}],
                 } for stage in model.stages]
-                reviews[3]["methods"][0]["refinement_ids"] = ["retain_pending_write"]
                 return json.dumps({"tool": "submit_report", "args": {"stage_reviews": reviews, "findings": [], "open_questions": []}})
 
         with open_repository(source, kind="directory") as repo:
             report = analyze(repo, Model(), 5, community=self.community, library=library, legacy_fixed_rounds=True)
         self.assertEqual(report["review_status"], "complete")
         self.assertEqual(report["community_lookup"]["requests"], 3)
-        self.assertEqual(report["coverage"][3]["methods"][0]["community_references"][0]["id"], "retain_pending_write")
-        self.assertEqual(report["method_updates"][0]["refinement_id"], "retain_pending_write")
-        restarted = MethodLibrary(Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json", self.library.store)
-        self.assertEqual(restarted.get("kv_transfer")["methods"][1]["refinements"][0]["id"], "retain_pending_write")
+        proposal = report["method_proposals"][0]
+        self.assertEqual(proposal["entry"]["id"], "retain_pending_write")
+        self.assertEqual(proposal["entry"]["sources"][0]["merge_commit"], "a" * 40)
+        self.assertFalse(self.library.store.exists())
 
 
 if __name__ == "__main__":

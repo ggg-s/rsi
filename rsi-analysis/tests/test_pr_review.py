@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rsi_analysis.evolution.community import Community
+from rsi_analysis.inputs.community import Community
 from rsi_analysis.cli.main import analyze
 from rsi_analysis.inputs.pr_input import build_pr_verdict, parse_pr_spec
 from rsi_analysis.inputs.repository import open_repository

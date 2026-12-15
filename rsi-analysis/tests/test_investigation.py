@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_analysis.evolution.community import Community
+from rsi_analysis.inputs.community import Community
 from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, lifecycle_plan, report_plan
 from rsi_analysis.core.lifecycle_survey import source_windows, survey_lifecycle
 from rsi_analysis.cli.main import ChatModel, analyze as analyze_current, finish_last_submission, main, run_tool

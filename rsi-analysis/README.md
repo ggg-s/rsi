@@ -1,28 +1,19 @@
 # RSI 分析 Agent
 
-面向 **vLLM / vLLM-Ascend / SGLang / SGLang-NPU** 等主流分布式推理引擎与插件仓库，统一支持 **PR Diff、整分支、整仓盲扫、部署场景、超大崩溃日志** 全部输入模式。融合**确定性 AST 静态程序分析（`static_facts`）**、**确定性运行日志取证（`runtime_facts`）**、**“6 纵 + 3 横”正交系统维度**、**症状驱动故障归因（`--symptom` / `--symptom-log`）**与**动态 Mock 复现闭环（`auto_repro` / `active_mock_probe`）**，提供端到端稳定性分析与外循环自迭代评测。
+`rsi-analysis` 可单独复制和运行，支持 PR、分支、整仓、部署场景和事故日志分析。分析器只读取方法快照，输出带源码引用的 JSON 报告。多 Agent 分片、跨阶段交接、合并去重和静态反证均在本模块完成。
 
-## 目录结构
+## 独立运行
 
-```text
-rsi-analysis/
-├── pyproject.toml              # Python 包配置
-├── main.py / outer_loop.py / benchmark_suite.py / auto_repro.py / pr_mock_e2e.py / ...  # 顶层薄 CLI 入口
-├── rsi_analysis/
-│   ├── cli/                    # CLI 入口（main.py, offline_review.py）
-│   ├── core/                   # 收敛控制器、生命周期与横切维度、提示词、静态/日志取证
-│   │   ├── convergence.py      # 轮转与硬收敛门禁（横切维度门禁 + --symptom 外部对应门禁）
-│   │   ├── lifecycle.py        # 6 阶段请求生命周期 + 3 条正交横切系统维度（跨引擎触发）
-│   │   ├── static_facts.py     # 确定性 AST 静态程序事实（零 LLM 成本，支持按需工具调用）
-│   │   ├── runtime_facts.py    # 确定性运行日志取证器（告警突发/卡死倒推/跨 rank 分叉/超时对齐）
-│   │   └── prompts.py          # 全模式静态事实指令、PR Diff / 场景 / 横切 / 症状归因指令
-│   ├── inputs/                 # Git/目录快照、PR diff 分片、scenario/topology/symptom 日志锚点
-│   ├── models/                 # Chat / Codex / Antigravity 模型适配层
-│   ├── verification/           # auto_repro、active_mock_probe、pr_mock_e2e、probe_library、probe_introspect、vllm_env_adapter、mock_dist_fixtures
-│   ├── evolution/              # benchmark_suite（含离线 --llm-judge）、outer_loop、self_iterate
-│   └── resources/              # converge.md、methods.json、learned_methods.json、patterns.json、probes/（可复用探针库）
-└── tests/                      # 182 项单元测试
+进入本目录，配置下文列出的模型提供方后运行。仅运行单测无需模型服务。
+
+```sh
+python3 main.py /path/to/repository --community off > analysis.json
+python3 -B -m unittest discover -s tests
 ```
+
+主入口是 `main.py`，安装包提供 `rsi-analyze`。源码读取和社区查询在 `rsi_analysis/inputs/`，分析逻辑在 `core/`，模型适配在 `models/`，内置提示词和只读方法快照在 `resources/`。下文示例从仓库根目录运行。
+
+报告带有 `analysis_schema=rsi.analysis/v1`。静态结论可供人工审阅，也可交给独立的 [编排器](../rsi-orchestrator/README.md)。验证、评测、知识写入和自迭代的脚本已迁至编排器。分析命令不再接收 `--auto-evolve-manifest`。
 
 ## 核心分析维度（6 纵 + 3 横 + 双取证引擎）
 
@@ -160,13 +151,11 @@ python3 rsi-analysis/main.py /path/to/vllm-ascend \
 - `get_analysis_methods(phase)` 读取当前环节适用的方法细化和版本号。
 - `search_community_fixes(phase, query, repository)` 根据环节和技术线索搜索已合并 PR。
 - `read_community_fix(repository, number, paths, page)` 读取说明、合并 Commit 和选定的补丁。文件列表按页读取，返回结果标记补丁是否完整。
-- `update_analysis_method(method_id, expected_revision, refinement, evidence)` 为现有方法添加或修订一个可迁移的排查步骤。程序核对本轮读到的补丁原文，并将方法细化写入本地。
+- `propose_analysis_method(method_id, expected_revision, refinement, evidence)` 为现有方法添加或修订一个可迁移的排查步骤。程序核对本轮读到的补丁原文，将候选方法放入报告的 `method_proposals`，不会修改方法文件。
 
 例如，排查 KV 传输的取消路径时，模型可搜索异步装载和资源回收的历史修复。阅读后把“追取消处理、追完成通知、核对最后回收者”提炼为所有权或状态交接方法的细化。随后检查本次分支是否有同样的交接风险。
 
-本地默认保存到 `learned_methods.json`，可用 `--methods-store /path/to/learned_methods.json` 更换位置或让多个分析共享。条目按方法及失效机制归并，包含适用环节、前提、读代码步骤、反证、小例子和来源 URL/合并 Commit/文件路径。PR 正文和补丁仅保留在本次运行内存中。保存状态 `source_reviewed` 表示已读修复依据，方法迁移效果仍需评估。
-
-更新采用文件锁和原子替换，并检查方法版本。并发修改同一方法会让模型重新读取后再合并。重复提交相同内容保持幂等。方法库旁的 `.lock` 文件用于协调写入。报告中的 `method_updates` 记录本轮修订，`community_lookup` 记录查询次数及读过的来源链接。
+默认读取内置的 `rsi_analysis/resources/learned_methods.json`。通过 `--methods-store /path/to/learned_methods.json` 可显式使用编排器发布的快照。候选项包含修订前的版本号和来源信息，`source_reviewed` 仅表示已核对社区补丁。候选项不会在本轮成为已验证知识。
 
 GitHub 无法访问或额度耗尽时，工具返回原因，模型可继续使用已有方法和本地源码。当前分支的故障结论仍须引用本轮的源码证据。
 
@@ -184,88 +173,4 @@ GitHub 无法访问或额度耗尽时，工具返回原因，模型可继续使�
 
 引文可携带已核对一致的仓库、路径等展示字段，控制器会转换成 `read_id/start/end`，并重新读取固定源码。缺失的排除锚点仅在模型自己的 `decision` 已逐字包含一整条所引源码行为行时恢复；修复记在 `protocol_repairs`，不会补造状态、决定或来源。真正越界或身份不符的引文仍然拒绝，反馈列出该文件的可用窗口。时间或 token 截止时，未接受记录在 `pending_corrections` 明示。重复空结果和仅更换 read_id 的相同工具结果不计作新进展，相关指纹随 checkpoint 保存。
 
-可用 `offline_review.py` 对带 `report.json`、`checkpoint.json`、`responses.jsonl` 及源码窗口档案的结果目录做固定回复回放。续跑目录可额外提供 `pre-transport-checkpoint.json`。源码档案包含 `snapshots` 与按仓库分组的 `windows`，每个窗口使用原始 `read_id/path/start/end/lines`。脚本只用本地 Git 中的基线校验器、归档源码和既有回复，不构造模型客户端，不请求模型服务。
-
-```sh
-python3 rsi-analysis/offline_review.py /path/to/results \
-  --archive /path/to/source_windows.json.gz \
-  --baseline-ref BASELINE_AGENT_COMMIT --output /path/to/offline_review.json
-```
-
-回放验证哪些既有记录可被正确接纳、哪些引用仍有错误，以及从最终 checkpoint 重建的关键源码是否进入上下文；它不会模拟模型看到新上下文后会如何回答，也不能代替新盲测的覆盖或准确率结论。
-
 上下文裁剪已移除，模型服务自身的窗口上限仍由服务执行；超出后保留明确服务错误和 checkpoint，不静默截短证据。累计用量不会触发停止；模型调用次数和总时长默认也不限制。停滞检测、操作员中断和真实服务错误会单独报告，不冒充分析收敛。
-
-## 与 rsi-mock 联合闭环（模式 A：先输出，再统一验证）
-
-`mock_bridge.py` 提供 `rsi-analysis` 与 `rsi-mock/mock-hardening/e2e` 之间的批处理双向桥接：
-
-1. **正向导出与能力分流（`report.json → e2e/`）**：自动将静态发现分流到 `mock-e2e`（控制面/KV/Offload/路由）、`l4-and-real-npu`（配置守卫/显存预算 + 真机复核）或 `real-npu`（硬件流死锁），生成符合 `e2e/lint.py` 门禁的 `CASE.md`、`run.sh`、`source_finding.json` 与 `manifest.tsv` 条目（`verdict=NOT_RUN`）：
-
-```sh
-python3 rsi-analysis/mock_bridge.py export \
-  --report reports/analysis.json \
-  --e2e-root rsi-mock/mock-hardening \
-  --target dsv4_flash_ascend
-
-python3 rsi-mock/mock-hardening/e2e/lint.py \
-  --manifest rsi-mock/mock-hardening/e2e/manifest.tsv \
-  --root rsi-mock/mock-hardening
-```
-
-2. **反向裁决回流（`manifest.tsv → --scenario`）**：将 `rsi-mock` 实测已定案的 `CONFIRMED` / `UNREACHABLE` / `REFUTED` 记录导出为先验约束，喂给下一轮 `rsi-analysis`，避免在已证伪或不可达路径上重复消耗 Token：
-
-```sh
-python3 rsi-analysis/mock_bridge.py feedback \
-  --manifest rsi-mock/mock-hardening/e2e/manifest.tsv \
-  --target 166_v7.2 --format scenario > prior_verdicts.txt
-```
-
-## 动态 Mock 闭环、基准评测与外循环自迭代
-
-### 1. 自动复现、探针库优先与防假否证闭环（`auto_repro.py`）
-支持在本地或远程 `rsi-mock` 容器（如 `--remote-mock server182:gq-vllm-backup`）中执行确定性分级验证（**L1 局部/配置守卫 → L2 完整仓库模块级 → L3 HTTP 服务级 → L4 真机硬件边界直通 `UNREACHABLE`**）：
-- 支持验证 `supported` / `open` / `blocked(runtime_evidence | missing_configuration | missing_source)`；验证 `CONFIRMED` 的 `blocked` 问题会自动晋升为 `supported`。
-- **探针库优先 + 闭环自动沉淀（`probe_library.py`）**：命中 `resources/probes/probe_registry.json` 的已验证探针（如 `ep_moe_selection_probe.py`、`shm_ring_buffer_stall_probe.py`）时直接复用、零 LLM 合成成本；未命中再走动态合成，闭环验证通过的合成探针自动沉淀回库。
-- **合成前 AST 目标自省（`probe_introspect.py`）**：零 LLM 成本，合成前自动提取目标模块路径、精确函数签名、import-time 绑定常量（如 `X = envs.X`）以及 `mock_dist_fixtures` 桩化建议，消除靠猜导入和参数。
-- **目标函数命中门禁（防假否证）**：探针子进程通过 `sys.setprofile` + `threading.setprofile` 统计目标入口符号真实调用次数；若探针返回 `NOT_TRIGGERED` 但 `target_entry_hits == 0`，**禁止判 `REFUTED`**，强制降级为 `INCONCLUSIVE (TARGET_NOT_REACHED)` 并触发修复。
-- **3 轮执行-诊断-定点修复闭环（`--max-attempts 3`）**：探针报错、`TARGET_NOT_REACHED` 或 `harness_noise` 时，自动从 traceback 补全源码片段并回喂 `repair_context` 做定点修复。
-- **容器健康预检（`ENV_DOWN`）与跨平台同步**：执行远端验证前先校验容器运行态（容器停止或被 SIGKILL 退出码 137 时直接报 `ENV_DOWN`）；仓库同步支持 POSIX `rsync` 与 Windows `tar-over-ssh` 自动兜底，并忽略坏软链。
-- **公共分布式组桩化夹具（`mock_dist_fixtures.py`）**：提供 `patch_parallel_groups` / `make_vllm_config` / `make_ascend_config` / `patch_attrs`（兼容 vLLM / vLLM-Ascend / SGLang），纯函数型分布式选型/容量问题可在单进程内完成触发 + 反证对照复现。
-- **跨版本与编译期兼容（`vllm_env_adapter.py` + `rsi-mock`）**：自动按目标仓库声明的 `vllm` 版本切换只读 `git worktree`；`rsi-mock` 内置 `torch.compile` / Dynamo 编译期守卫短路，以及 **CV9 跨 rank 集合通信一致性账本（`mock_hcom.collective_parity`）**——设置 `MOCK_COLLECTIVE_PARITY_DIR` 后按 `(group, step)` 毫秒级捕获 `ALLTOALL vs MC2` 或漏调 `all_reduce` 等分布式不对称死锁。
-
-### 2. 离线基准挖掘与严格机制裁判（`benchmark_suite.py`）
-```sh
-# 从本地 git 历史挖掘严格行归因真值集（零 GitHub API 调用）
-python3 rsi-analysis/benchmark_suite.py mine-git \
-  --repo-path /path/to/vllm-ascend --strict-quality --positives 50 \
-  --output reports/suite_clean.json
-
-# 并发评测（离线禁用社区搜索 + 挂载上游 vllm + 远程容器验证 + 冻结离线机制裁判）
-python3 rsi-analysis/benchmark_suite.py run \
-  --suite reports/suite_clean.json --out-dir reports/runs \
-  --provider antigravity --model gemini-4-neon-medium --workers 4 \
-  --upstream /path/to/vllm --verify-mock --active-mock-probe \
-  --remote-mock server182:gq-vllm-backup --llm-judge
-```
-
-### 3. 外循环自迭代与额度保护（`outer_loop.py`）
-外循环仅允许演化 `CODE_EVOLUTION_ALLOWLIST` 内的通用能力文件（裁判模块 `benchmark_suite.py` 冻结防作弊），并支持 Antigravity 额度安全底线守卫：
-
-```sh
-python3 rsi-analysis/outer_loop.py \
-  --suite reports/suite_clean.json --out-dir reports/outer_runs \
-  --provider antigravity --model gemini-4-neon-medium --workers 4 \
-  --upstream /path/to/vllm --verify-mock --active-mock-probe \
-  --remote-mock server182:gq-vllm-backup \
-  --llm-judge --min-weekly-quota 20 --min-5h-quota 10
-```
-
-### 4. 运行单元测试
-```sh
-# rsi-analysis 单元测试（182 项）
-PYTHONPATH=rsi-analysis python3 -m unittest discover -s rsi-analysis/tests -p "test_*.py"
-
-# rsi-mock CV9 跨 rank 集合通信对账测试
-python3 -m unittest rsi-mock/mock-runtime/mock_packages/tests/test_collective_parity_cv9.py
-```

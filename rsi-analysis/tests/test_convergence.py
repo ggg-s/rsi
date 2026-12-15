@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rsi_analysis.evolution.community import Community
+from rsi_analysis.inputs.community import Community
 from rsi_analysis.core.convergence import ModelServiceError, WorkRotation, decode_action
 from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
 from rsi_analysis.cli.main import analyze

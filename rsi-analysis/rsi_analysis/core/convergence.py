@@ -1,5 +1,6 @@
 """Follow reliability hypotheses until the model can account for remaining evidence gaps."""
 
+import copy
 import json
 import hashlib
 import os
@@ -83,7 +84,7 @@ class WorkRotation:
 
     def __init__(self, saved=None, phases=None):
         saved = saved or {}
-        default_phases = list(phases) if phases else list(LIFECYCLE_PHASES)
+        default_phases = list(phases) if phases is not None else list(LIFECYCLE_PHASES)
         self.phases = deque(saved.get("phases", default_phases))
         self.issues = deque(saved.get("issues", []))
         self.last_kind = saved.get("last_kind", "issue")
@@ -102,7 +103,7 @@ class WorkRotation:
                 identifier = queue.popleft()
                 queue.append(identifier)
                 row = coverage.get(identifier, {}) if kind == "phase" else issues[identifier]
-                if row.get("status", "open") == "open":
+                if row.get("status", "open") == "open" and not row.get("handoff_phase"):
                     self.last_kind = kind
                     return {"kind": kind, "id": identifier,
                             "instruction": "Advance this work item with a decisive source inspection or an evidence-backed update. Choose queries and locations yourself. Register independent mechanisms under separate IDs."}
@@ -335,12 +336,12 @@ def collect_observed_modes(coverage):
     return list(ledger.values())
 
 
-def state_summary(issues, coverage):
+def state_summary(issues, coverage, phases=LIFECYCLE_PHASES):
     def summary(row):
         result = {key: row[key] for key in ("status", "observation", "id", "phase", "question",
                                            "configuration", "resource", "next_read", "blocker", "boundaries",
                                            "observed_modes", "attribution", "decision", "initial_question", "initial_resource",
-                                           "initial_configuration", "next_evidence", "reopen_reason") if key in row}
+                                           "initial_configuration", "next_evidence", "reopen_reason", "handoff_phase") if key in row}
         if "countercheck" in row:
             result["countercheck"] = {**row["countercheck"], "evidence": [
                 {key: ref[key] for key in ("read_id", "start", "end")}
@@ -353,7 +354,7 @@ def state_summary(issues, coverage):
     return {
         "issues": [summary(row) for row in issues.values()],
         "coverage": [summary(coverage[phase]) if phase in coverage else {"phase": phase, "status": "unexamined"}
-                     for phase in LIFECYCLE_PHASES],
+                     for phase in phases],
         **({"active_modes_ledger": active_modes} if active_modes else {}),
     }
 
@@ -539,6 +540,30 @@ def write_checkpoint(path, value):
                 os.unlink(temporary)
 
 
+def _validate_swarm_update(task, field, row, raw, previous, target):
+    """Confine broad review to the owner and follow-ups to their original issues."""
+    if field == "coverage":
+        if row["phase"] not in task["required_phases"]:
+            raise ValueError("Only the assigned owner may update phase coverage")
+        entry = task.get("phase_entries", {}).get(row["phase"])
+        if entry and row["status"] in ("checked", "not_applicable"):
+            if not any(read["path"] == entry for read in target.reads.values()):
+                raise ValueError(f"Inspect the assigned entry {entry} before closing {row['phase']}")
+        return
+    if task["kind"] == "handoff":
+        if not previous or row["phase"] != previous["phase"]:
+            raise ValueError("Resolve the supplied issue ID and phase only")
+    elif row["phase"] not in task["required_phases"]:
+        raise ValueError("Use an owned phase and handoff_phase for an external edge")
+    destination = raw.get("handoff_phase")
+    if destination is not None:
+        owner = task["phase_owners"].get(destination)
+        current_owner = task.get("owner", task["shard_id"])
+        if not owner or owner == current_owner or row["status"] != "open":
+            raise ValueError("Delegate only open issues to another assigned phase owner")
+        row["handoff_phase"] = destination
+
+
 def investigate(sources, model, prompt, context, inspect, *, call_limit=None, max_seconds=None,
                 max_stagnant_rounds=None, checkpoint=None, resume=False):
     """The model leads discovery. The controller checks closure and preserves interruptions."""
@@ -547,7 +572,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     repositories = sources.repositories
     fingerprints = {name: repo.commit for name, repo in repositories.items()}
     scope = {key: context.get(key) for key in ("scenario", "scope", "comparison")}
+    swarm_task = context.get("swarm_task")
     active_phases = list(context.get("active_phases") or LIFECYCLE_PHASES)
+    if swarm_task and swarm_task["kind"] == "handoff":
+        active_phases = []
+        for seed in swarm_task["pending_issues"]:
+            row = checked_record(sources, seed, issue=True)
+            issues[row["id"]] = row
     required_cc = set(context.get("required_cross_cutting_phases") or ())
     symptom_text = str(context.get("symptom") or "").strip()
     histories = {}
@@ -768,7 +799,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         return False
 
     def complete(arguments):
-        pending = [row["id"] for row in issues.values() if row["status"] == "open"]
+        pending = [row["id"] for row in issues.values() if row["status"] == "open" and not row.get("handoff_phase")]
         unexamined = [phase for phase in active_phases
                       if phase not in coverage or coverage[phase]["status"] == "open"]
         if pending or unexamined:
@@ -821,7 +852,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         if max_stagnant_rounds is not None and stagnant_rounds >= max_stagnant_rounds:
             return result("interrupted", reason="marginal_gain_stagnation")
         if repeated_rounds >= 6:
-            all_issues_decided = all(row["status"] != "open" for row in issues.values())
+            all_issues_decided = all(row["status"] != "open" or row.get("handoff_phase") for row in issues.values())
             all_phases_accounted = all(
                 phase in coverage and coverage[phase]["status"] != "open"
                 for phase in active_phases
@@ -849,12 +880,12 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             assessment_focus = None
             repair_streak = 0
         else:
-            focus = rotation.choose(issues, coverage)
+            focus = rotation.choose(copy.deepcopy(issues), copy.deepcopy(coverage))
             repair_streak = 0
         work_key = (focus["kind"], focus.get("id"))
         memory_key = f"{focus['kind']}:{focus.get('id', '')}"
         history = histories.setdefault(work_key, deque())
-        payload = {**state_summary(issues, coverage), "feedback": {
+        payload = {**state_summary(issues, coverage, active_phases), "feedback": {
             **feedback, **item_feedback.get(memory_key, {})}, "work_item": focus,
             **evidence_context(sources, issues, coverage, evidence_history),
             "recent_source": [evidence_excerpt(sources, rid, window["start"], window["end"])
@@ -987,6 +1018,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         )
                         key = row["id"] if field == "issues" else row["phase"]
                         previous = state.get(key, {})
+                        if swarm_task:
+                            _validate_swarm_update(swarm_task, field, row, raw, previous, repositories["target"])
                         if field == "issues":
                             if previous.get("status") in ("supported", "refuted") and row["status"] == "open":
                                 if not row.get("reopen_reason") or not raw.get("countercheck"):
@@ -1110,8 +1143,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
         has_validation_error = bool(feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"))
         open_work_count = (
-            sum(1 for row in issues.values() if row.get("status") == "open")
-            + sum(1 for phase in LIFECYCLE_PHASES if coverage.get(phase, {}).get("status", "open") == "open")
+            sum(1 for row in issues.values() if row.get("status") == "open" and not row.get("handoff_phase"))
+            + sum(1 for phase in active_phases if coverage.get(phase, {}).get("status", "open") == "open")
         )
         # Isolate per-item repair retries so a single item's schema repair streak
         # cannot exhaust the global repeated_rounds budget while other open items remain.

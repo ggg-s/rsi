@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi-orchestrator"
+version = "0.1.0"
+description = "RSI workflow, verification and evolution"
+requires-python = ">=3.9"
+dependencies = ["rsi-analysis>=0.3", "rsi-mock>=0.1"]
+
+[project.scripts]
+rsi-inner-loop = "rsi_orchestrator.evolution.inner_loop:main"
+rsi-outer-loop = "rsi_orchestrator.evolution.outer_loop:main"
+rsi-benchmark = "rsi_orchestrator.evolution.benchmark_suite:main"
+rsi-repro = "rsi_orchestrator.verification.auto_repro:main"
+rsi-iterate = "rsi_orchestrator.evolution.self_iterate:main"
+rsi-bridge = "rsi_orchestrator.verification.mock_bridge:main"
+
+[tool.setuptools.package-data]
+rsi_orchestrator = ["resources/*.json", "resources/*.jsonl", "resources/probes/*"]
+
+[tool.setuptools.packages.find]
+include = ["rsi_orchestrator*"]

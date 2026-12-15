@@ -6,6 +6,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
+from rsi_analysis.core.method_library import merge_method_proposals
 from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
 from rsi_analysis.inputs.paths import SOURCE_EXTENSIONS, SOURCE_GLOBS, is_source_file, site_score
 from rsi_analysis.inputs.pr_input import build_pr_verdict
@@ -357,7 +358,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         "open_questions": [
             row.get("question") for row in merged_issues if row.get("status") in ("open", "blocked")
         ],
-        "method_updates": first_rep.get("method_updates", []),
+        "method_proposals": merge_method_proposals(shard_reports),
     }
     if pr_metadata:
         report["pr_metadata"] = pr_metadata
