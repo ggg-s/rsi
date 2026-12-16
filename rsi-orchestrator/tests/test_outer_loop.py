@@ -254,6 +254,67 @@ class OuterLoopAutonomousTests(unittest.TestCase):
         self.assertFalse(g_other["hit"])
         self.assertEqual(g_other["outcome"], "PARTIAL_OTHER_DEFECT")
 
+    def test_outer_loop_eval_only_and_working_pool_pruning_on_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _init_mini_rsi_repo(root, "v1")
+            live_store = root / "learned_methods.json"
+            live_store.write_text("[]\n", encoding="utf-8")
+            working_store = root / "working_methods.json"
+            working_store.write_text(
+                json.dumps([{"method_id": "ownership", "id": "bad_daily_rule", "steps": ["x"], "sources": [{"case_id": "d1"}]}]),
+                encoding="utf-8",
+            )
+            suite_path = root / "suite.json"
+            suite_path.write_text(json.dumps({"repo": "demo", "rolling_blind_pool": []}), encoding="utf-8")
+
+            def fake_runner(store: Path, out_d: Path, patch_p: Path | None) -> dict:
+                entries = json.loads(store.read_text(encoding="utf-8")) if store.is_file() else []
+                is_bad = any(e.get("id") == "bad_daily_rule" for e in entries)
+                return {
+                    "scorecard": {
+                        "total_cases": 10,
+                        "recall": 0.60 if is_bad else 0.96,
+                        "defect_recall": 0.60 if is_bad else 0.96,
+                        "false_positives": 1 if is_bad else 0,
+                        "total_controller_errors": 0,
+                        "cases": [],
+                    },
+                    "diagnosis": {},
+                }
+
+            # 1. Working pool causes FP/regression -> outer_loop automatically prunes working_store
+            s_audit = outer_loop.run_goal_driven_outer_loop(
+                suite_path=suite_path,
+                work_dir=root / "audit_work",
+                target_recall=0.95,
+                max_generations=1,
+                repo_root=repo,
+                methods_base=HERE.parent / "rsi-analysis" / "rsi_analysis" / "resources" / "methods.json",
+                methods_store=live_store,
+                working_store=working_store,
+                log_path=root / "log.jsonl",
+                run_tests=False,
+                suite_runner=fake_runner,
+            )
+            self.assertEqual(s_audit["working_pool_audit"]["status"], "pruned_on_regression")
+            self.assertEqual(json.loads(working_store.read_text()), [])
+            self.assertTrue(s_audit["goal_achieved"])
+
+            # 2. --eval-only runs single batch pass without generations
+            s_eval = outer_loop.run_goal_driven_outer_loop(
+                suite_path=suite_path,
+                work_dir=root / "eval_work",
+                eval_only=True,
+                verify_mock=True,
+                repo_root=repo,
+                methods_store=live_store,
+                suite_runner=fake_runner,
+            )
+            self.assertEqual(s_eval["stop_reason"], "eval_only_completed")
+            self.assertTrue(s_eval["verify_mock"])
+            self.assertEqual(s_eval["generations_attempted"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

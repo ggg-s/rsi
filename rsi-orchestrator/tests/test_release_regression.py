@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import eval_pr_diff_suite as exam
+from rsi_orchestrator.evolution import pr_diff_eval as exam
 from rsi_orchestrator.evolution import safeguards as guard, benchmark_suite as bench
 from rsi_orchestrator.verification import auto_repro
 
@@ -152,3 +152,33 @@ class ReleaseRegressionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 guard.check_retention(dict(total_cases=1, cases=[row]),
                                       dict(total_cases=1, cases=[dict(improved, **change)]), require_gain=True)
+
+    def test_converged_partial_report_with_blocked_issue_is_graded_not_errored(self):
+        sha = "a" * 40
+        base = sha + "~1"
+        case = {"id": "PRDIFF-03", "repo": "vllm-ascend", "label": "positive", "failure_mode": "CRASH",
+                "intro_sha": sha, "base_sha": base, "target_file": "vllm_ascend/runner.py"}
+        fake_report = {
+            "commit": sha,
+            "snapshots": {"target": sha},
+            "investigation_status": "converged",
+            "review_status": "partial",
+            "comparison": {"target_commit": sha, "requested_ref": base},
+            "pr_verdict": {"decision": "NEEDS_DYNAMIC_VERIFY"},
+            "issues": [
+                {"id": "B1", "status": "blocked", "question": "missing upstream GPUModelRunner",
+                 "blocker": {"kind": "missing_source"}}
+            ],
+        }
+        proc = subprocess.CompletedProcess(args=["main.py"], returncode=0, stdout=json.dumps(fake_report), stderr="")
+        with patch.object(exam, "_ensure_clean_intro_commit"), \
+                patch.object(exam.subprocess, "run", return_value=proc):
+            res = exam._run_one_case(
+                case, clean_cache_root=self.root, full_cache_root=self.root, out_dir=self.root / "out1",
+                provider="chat", model_name="m", max_turns=5, upstream_vllm=None,
+                judge_gt=lambda c, r, act: {"verdict": "OTHER_DEFECT", "matched_issue_ids": []},
+                audit_extra=lambda c, r, i: {"verdict": "PLAUSIBLE_EDGE_CASE"},
+                audit_extras_enabled=False, methods_store=self.root / "m.json",
+            )
+        self.assertEqual(res["outcome"], "NEEDS_VERIFY")
+        self.assertEqual(res["blocked_count"], 1)

@@ -24,6 +24,9 @@ RECORD_FIELDS = {
 }
 ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
     "handoff_phase": {"type": "string", "enum": list(ALL_PHASES)},
+    "attribution": {"type": "string", "enum": ["introduced_by_pr", "amplified_by_pr", "pre_existing"]},
+    "explains_symptom": {"type": "string"},
+    "repair": {"type": ["object", "string"]},
     "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]}},
     "required": ["id", "phase", "status", "question", "resource", "configuration", "observation", "evidence"],
     "allOf": [
@@ -33,6 +36,7 @@ ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
         {"if": {"properties": {"status": {"const": "blocked"}}}, "then": {"required": ["blocker"]}},
     ], "additionalProperties": False}
 COVERAGE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
+    "observed_modes": {"type": "array"},
     "status": {"type": "string", "enum": ["open", "checked", "not_applicable", "blocked"]}},
     "required": ["phase", "status", "observation", "evidence"],
     "allOf": [

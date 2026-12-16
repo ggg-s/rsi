@@ -19,7 +19,7 @@ Nothing is written to disk and no existing module is overwritten.
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import os
 import sys
 import types
@@ -41,6 +41,7 @@ _SOC_TO_DEVICE = {
     "ascend910_9392": "A3",
     "ascend910_9382": "A3",
     "ascend910_9362": "A3",
+    "ascend910_9363": "A3",
     "ascend310p1": "_310P",
     "ascend310p3": "_310P",
     "ascend310p5": "_310P",
@@ -61,17 +62,28 @@ def _device_type(soc_version: str) -> str:
     soc = soc_version.lower()
     if "ascend950" in soc:
         return "A5"
-    return _SOC_TO_DEVICE.get(soc, "A2")
+    if soc in _SOC_TO_DEVICE:
+        return _SOC_TO_DEVICE[soc]
+    if soc.startswith("ascend910_93"):
+        return "A3"
+    if soc.startswith("ascend310p"):
+        return "_310P"
+    return "A2"
 
 
 def _module_file_present(pkg: str, filename: str) -> bool:
-    """True if a real generated file is importable from an existing package dir."""
-    try:
-        mod = importlib.import_module(pkg)
-        root = os.path.dirname(getattr(mod, "__file__", "") or "")
+    """True if a real generated file exists in an existing package dir (without executing pkg.__init__)."""
+    existing_pkg = sys.modules.get(pkg)
+    if existing_pkg is not None:
+        root = os.path.dirname(getattr(existing_pkg, "__file__", "") or "")
         if root and os.path.exists(os.path.join(root, filename)):
             return True
-    except Exception:  # parent import may itself need the generated module
+    try:
+        spec = importlib.util.find_spec(pkg)
+        for loc in (getattr(spec, "submodule_search_locations", None) or ()):
+            if loc and os.path.exists(os.path.join(loc, filename)):
+                return True
+    except Exception:
         pass
     for entry in sys.path:
         if entry and os.path.exists(os.path.join(entry, pkg, filename)):

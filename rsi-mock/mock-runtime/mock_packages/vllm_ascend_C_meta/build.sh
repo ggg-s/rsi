@@ -13,7 +13,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PY="${MOCK_PY:-$(python3 -c 'import sys; print(sys.prefix)')}"
-SITE="${PY}/lib/python3.12/site-packages"
+SITE="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+PY_INC="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["include"])')"
 SRC="${MOCK_VLLM_ASCEND_SRC:-/vllm-workspace/vllm-ascend}"
 CSRC="${SRC}/csrc"
 CANN="${MOCK_CANN:-/usr/local/Ascend/cann-9.1.0/aarch64-linux}"
@@ -52,7 +53,7 @@ g++ -std=c++17 -O1 -fPIC -shared -o libvllm_ascend_C.so \
     -I"${SITE}/torch/include/torch/csrc/api/include" \
     -I"${SITE}/torch_npu/include" \
     -I"${CSRC}" \
-    -I"${PY}/include/python3.12" \
+    -I"${PY_INC}" \
     -I"${CANN}/include" \
     -D_GLIBCXX_USE_CXX11_ABI=1 \
     -L"${SITE}/torch/lib" \

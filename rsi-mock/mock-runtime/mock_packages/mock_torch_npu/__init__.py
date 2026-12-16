@@ -171,3 +171,9 @@ def patch_torch(torch_mod: Any, watermark_gb: float = 64.0) -> None:
     from . import npu_op_contracts
 
     npu_op_contracts.install()
+
+    import os as _os
+    if _os.environ.get("MOCK_VLLM_030_COMPAT") == "1":
+        from . import aten_shim
+
+        aten_shim.install(torch_mod)

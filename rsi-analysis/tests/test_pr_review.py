@@ -6,6 +6,7 @@ if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -458,6 +459,184 @@ class PRReviewTests(unittest.TestCase):
             "vllm/v1/worker/gpu_model_runner.py",
         ])
         self.assertEqual({c["subsystem"] for c in v1_clusters}, {"vllm/attention", "vllm/worker"})
+
+    def test_pr_diff_requires_attribution_and_tolerates_deepseek_json_quirks(self):
+        from rsi_analysis.core.convergence import checked_record, decode_action, investigate
+        from rsi_analysis.core.lifecycle import CALL_CHAIN_EDGES, LIFECYCLE_PHASES
+        from rsi_analysis.core.model_context import ISSUE_SCHEMA
+        from rsi_analysis.inputs.repository import Sources, open_repository
+
+        self.assertIn("attribution", ISSUE_SCHEMA["properties"])
+        self.assertIn("explains_symptom", ISSUE_SCHEMA["properties"])
+        self.assertIn("repair", ISSUE_SCHEMA["properties"])
+
+        # <think> block + singleton dict coercions
+        act = decode_action(
+            '<think>reasoning about call...</think>\n'
+            '{"updates": {"issues": {"id": "I1"}}, "calls": {"tool": "list_files", "args": {}}}'
+        )
+        self.assertEqual(act["updates"]["issues"], [{"id": "I1"}])
+        self.assertEqual(len(act["calls"]), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text(
+                "def run(x):\n"
+                "    y = compute(x)  # inline comment\n"
+                "    return y\n",
+                encoding="utf-8",
+            )
+            with open_repository(root) as repo:
+                sources = Sources(repo)
+                # Singleton evidence dict + stringified line numbers + inline-comment-stripped anchor
+                repo.read_file("a.py", 1, 3)
+                refuted_row = checked_record(
+                    sources,
+                    {
+                        "id": "R1",
+                        "phase": "decode",
+                        "status": "refuted",
+                        "question": "q",
+                        "resource": "x",
+                        "configuration": "default",
+                        "observation": "obs",
+                        "evidence": {"read_id": "target:R1", "start": "1", "end": "3"},
+                        "decision": "guarded",
+                        "anchor": "`2 | y = compute(x)`",
+                    },
+                    issue=True,
+                )
+                self.assertEqual(refuted_row["anchor"], "y = compute(x)  # inline comment")
+
+            # PR diff mode: supported without attribution is rejected, then accepted with attribution + omitted scope auto-fill
+            with open_repository(root) as repo:
+                sources = Sources(repo)
+                step = {"n": 0}
+                seen = []
+
+                def make_cc():
+                    return {
+                        "edges": {
+                            e: {
+                                "evidence": {"read_id": "target:R1", "start": "1", "end": "3"},
+                                "anchor": "y = compute(x)",
+                                "identity": "x",
+                                "observation": "flows",
+                            }
+                            for e in CALL_CHAIN_EDGES
+                        }
+                    }
+
+                class Model:
+                    def respond(self, messages):
+                        seen.append(json.loads(messages[-1]["content"]))
+                        step["n"] += 1
+                        n = step["n"]
+                        if n == 1:
+                            return json.dumps({
+                                "calls": {"tool": "read_file", "args": {"path": "a.py", "start": 1, "end": 3}},
+                            })
+                        if n == 2:
+                            return json.dumps({
+                                "updates": {
+                                    "issues": {
+                                        "id": "I1", "phase": "decode", "status": "open",
+                                        "question": "Does run break?", "resource": "x", "configuration": "tp=2",
+                                        "observation": "obs", "next_read": "close it",
+                                        "evidence": {"read_id": "target:R1", "start": 1, "end": 3},
+                                    },
+                                    "coverage": [
+                                        {
+                                            "phase": p, "status": "checked", "boundaries": "entry",
+                                            "observation": "ok", "evidence": {"read_id": "target:R1", "start": 1, "end": 3},
+                                        }
+                                        for p in LIFECYCLE_PHASES
+                                    ],
+                                }
+                            })
+                        if n == 3:
+                            # Omitted attribution in pr_diff -> must trigger update_error
+                            # Also omits question/resource/configuration to test auto-fill from open I1
+                            return json.dumps({
+                                "updates": {
+                                    "issues": [{
+                                        "id": "I1", "phase": "decode", "status": "supported",
+                                        "observation": "confirmed", "decision": "breaks",
+                                        "evidence": [{"read_id": "target:R1", "start": 1, "end": 3}],
+                                        "call_chain": make_cc(),
+                                    }]
+                                }
+                            })
+                        return json.dumps({
+                            "updates": {
+                                "issues": [{
+                                    "id": "I1", "phase": "decode", "status": "supported",
+                                    "attribution": "introduced_by_pr",
+                                    "observation": "confirmed", "decision": "breaks",
+                                    "evidence": [{"read_id": "target:R1", "start": 1, "end": 3}],
+                                    "call_chain": make_cc(),
+                                }]
+                            },
+                            "finish": {
+                                "coverage_review": [{"phase": p, "observation": "done"} for p in LIFECYCLE_PHASES]
+                            },
+                        })
+
+                ctx = {"scenario": None, "scope": "pr", "comparison": None, "investigation_mode": "pr_diff", "changed_paths": ["a.py"]}
+                rep = investigate(sources, Model(), "sys", ctx, lambda c: repo.read_file(c["args"]["path"], c["args"]["start"], c["args"]["end"]), call_limit=6)
+                self.assertIn("must specify attribution", str(seen[3].get("feedback")))
+                self.assertEqual(rep["investigation_status"], "converged")
+                self.assertEqual(rep["issues"][0]["attribution"], "introduced_by_pr")
+
+    def test_unborn_bare_head_discovery_and_timestamp_matched_upstream_ref(self):
+        from rsi_analysis.inputs.repository import discover_vllm_sources, open_repository, resolve_matching_upstream_ref
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create upstream vllm with an older commit (2024) and a newer commit (2026)
+            up_src = root / "src_vllm"
+            up_src.mkdir()
+            subprocess.run(["git", "init", str(up_src)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(up_src), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(up_src), "config", "user.name", "t"], check=True, capture_output=True)
+            (up_src / "runner.py").write_text("v = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(up_src), "add", "."], check=True, capture_output=True)
+            env_old = {**os.environ, "GIT_AUTHOR_DATE": "2024-06-01T00:00:00Z", "GIT_COMMITTER_DATE": "2024-06-01T00:00:00Z"}
+            subprocess.run(["git", "-C", str(up_src), "commit", "-m", "old"], check=True, capture_output=True, env=env_old)
+            old_up_sha = subprocess.check_output(["git", "-C", str(up_src), "rev-parse", "HEAD"], text=True).strip()
+
+            (up_src / "runner.py").write_text("v = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(up_src), "add", "."], check=True, capture_output=True)
+            env_new = {**os.environ, "GIT_AUTHOR_DATE": "2026-06-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-06-01T00:00:00Z"}
+            subprocess.run(["git", "-C", str(up_src), "commit", "-m", "new"], check=True, capture_output=True, env=env_new)
+
+            # Create plugin vllm-ascend commit dated 2024-06-15
+            pl_src = root / "src_ascend"
+            pl_src.mkdir()
+            subprocess.run(["git", "init", str(pl_src)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pl_src), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pl_src), "config", "user.name", "t"], check=True, capture_output=True)
+            (pl_src / "plugin.py").write_text("p = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(pl_src), "add", "."], check=True, capture_output=True)
+            env_mid = {**os.environ, "GIT_AUTHOR_DATE": "2024-06-15T00:00:00Z", "GIT_COMMITTER_DATE": "2024-06-15T00:00:00Z"}
+            subprocess.run(["git", "-C", str(pl_src), "commit", "-m", "mid"], check=True, capture_output=True, env=env_mid)
+            pl_sha = subprocess.check_output(["git", "-C", str(pl_src), "rev-parse", "HEAD"], text=True).strip()
+
+            # Bare cache repos initialized via `git init --bare` + `git fetch <sha>` (unborn HEAD!)
+            bare_bundle = root / "cache"
+            for bare_name, origin_src, sha in (("vllm-ascend", pl_src, pl_sha), ("vllm", up_src, "HEAD")):
+                bp = bare_bundle / bare_name
+                subprocess.run(["git", "init", "--bare", str(bp)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(bp), "fetch", str(origin_src), sha], check=True, capture_output=True)
+                # Point HEAD to unborn branch to simulate fresh bare cache
+                (bp / "HEAD").write_text("ref: refs/heads/unborn_branch\n", encoding="utf-8")
+
+            pair = discover_vllm_sources(bare_bundle / "vllm-ascend")
+            self.assertEqual(pair, ((bare_bundle / "vllm-ascend").resolve(), (bare_bundle / "vllm").resolve()))
+            with open_repository(bare_bundle / "vllm") as opened_up:
+                self.assertTrue(opened_up.commit)
+            matched = resolve_matching_upstream_ref(bare_bundle / "vllm-ascend", pl_sha, bare_bundle / "vllm")
+            self.assertEqual(matched, old_up_sha)
 
 
 if __name__ == "__main__":

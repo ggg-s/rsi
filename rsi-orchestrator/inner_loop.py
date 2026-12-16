@@ -4,9 +4,10 @@
 import sys
 from pathlib import Path
 
-_ROOT = str(Path(__file__).resolve().parent)
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE, _HERE.parent / "rsi-analysis", _HERE.parent / "rsi-mock"):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from rsi_orchestrator.evolution.inner_loop import main  # noqa: E402
 

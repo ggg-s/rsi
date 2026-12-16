@@ -96,7 +96,10 @@ def build(mem_gb: float | None = None) -> ModuleType:
     ns.is_available = lambda: True
     ns.is_initialized = lambda: True
     ns.init = lambda *a, **k: None
-    ns.manual_seed_all = lambda seed: None
+    ns.manual_seed = _rt.manual_seed
+    ns.manual_seed_all = _rt.manual_seed
+    ns.Generator = _rt.make_generator
+    ns.default_generators = _rt.default_generators
 
     # --- format（真值枚举）---
     ns.Format = _rt.Format

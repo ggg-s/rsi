@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | [rsi-analysis](rsi-analysis/README.md) | 读取源码与日志、多 Agent 协作、静态反证、提出假设 | `python3 rsi-analysis/main.py --help` |
 | [rsi-mock](rsi-mock/README.md) | 执行探针、应用临时补丁、采集运行证据 | `python3 rsi-mock/pr_mock_e2e.py --help` |
-| [rsi-orchestrator](rsi-orchestrator/README.md) | 选择验证方式、调度、裁决、知识治理与评测 | `python3 rsi-orchestrator/inner_loop.py --help` |
+| [rsi-orchestrator](rsi-orchestrator/README.md) | 内外循环双入口编排（默认开启 `rsi-mock`）、裁决、双层知识治理与评测 | `python3 rsi-orchestrator/inner_loop.py --help`<br>`python3 rsi-orchestrator/outer_loop.py --help` |
 
 四个阶段描述工作流程。部署时可以单独使用分析器或 Mock，只有编排器依赖另外两个模块。编排器读取分析报告，生成验证计划，接收执行记录并输出裁决。知识候选经过评测后再用于后续分析。
 

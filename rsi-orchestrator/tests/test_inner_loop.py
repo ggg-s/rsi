@@ -308,6 +308,83 @@ class InnerLoopTests(unittest.TestCase):
             staged = Path(summary["rounds"][0]["staged_dir"]) / "code.patch"
             self.assertIn("POLICY = 'gen4'", staged.read_text())
 
+    def test_daily_working_pool_accumulates_across_runs_and_eval_only_uses_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _make_sample_repo(root)
+            official_store = root / "learned_methods.json"
+            official_store.write_text("[]\n", encoding="utf-8")
+            working_store = root / "working_methods.json"
+            staged_queue = root / "staged_queue.jsonl"
+            log_path = root / "iteration_log.jsonl"
+
+            seen_has_fp_guard: list[bool] = []
+
+            def fake_analyzer(target_repo: Path, store_path: Path, out_file: Path) -> Path:
+                entries = json.loads(store_path.read_text(encoding="utf-8")) if store_path.is_file() else []
+                has_fp_guard = any(e.get("id") == "verify_inline_zero_denominator_guard" for e in entries)
+                seen_has_fp_guard.append(has_fp_guard)
+                report = {
+                    "model_rounds": 5,
+                    "investigation_status": "converged",
+                    "analysis_stats": {"controller_errors": 0},
+                    "issues": [
+                        {
+                            "id": "I1", "phase": "kv_transfer", "status": "supported",
+                            "question": "append_slot overflows max_slots", "configuration": "used == max_slots",
+                            "decision": "overflow",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 1, "end_line": 3}],
+                        },
+                        {
+                            "id": "I2", "phase": "prefill",
+                            "status": "refuted" if has_fp_guard else "supported",
+                            "question": "safe_divide zero denominator", "configuration": "b == 0",
+                            "decision": "zero guard verified" if has_fp_guard else "crash",
+                            "evidence": [{"path": "engine/cache.py", "start_line": 5, "end_line": 8}],
+                        },
+                    ],
+                }
+                out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                return out_file
+
+            # Run 1: daily inner loop learns into working_store without mutating official_store
+            s1 = inner_loop.run_inner_loop(
+                target_repo=repo,
+                work_dir=root / "run1",
+                methods_base=HERE.parent / "rsi-analysis" / "rsi_analysis" / "resources" / "methods.json",
+                methods_store=official_store,
+                working_store=working_store,
+                staged_queue=staged_queue,
+                log_path=log_path,
+                max_iterations=1,
+                run_tests=False,
+                analyzer=fake_analyzer,
+                repro_synthesizer=_sample_repro_synth,
+                reflect_proposer=_sample_reflect_proposer,
+            )
+            self.assertEqual(s1["stop_reason"], "working_pool_updated")
+            self.assertEqual(json.loads(official_store.read_text()), [])
+            self.assertEqual(len(json.loads(working_store.read_text())), 2)
+            self.assertTrue(staged_queue.is_file())
+
+            # Run 2 (--eval-only): immediately loads working_store on Stage 1 (0 FP!) + runs rsi-mock
+            seen_has_fp_guard.clear()
+            s2 = inner_loop.run_inner_loop(
+                target_repo=repo,
+                work_dir=root / "run2",
+                methods_base=HERE.parent / "rsi-analysis" / "rsi_analysis" / "resources" / "methods.json",
+                methods_store=official_store,
+                working_store=working_store,
+                eval_only=True,
+                run_tests=False,
+                analyzer=fake_analyzer,
+                repro_synthesizer=_sample_repro_synth,
+            )
+            self.assertEqual(s2["stop_reason"], "eval_only_completed")
+            self.assertTrue(s2["converged"])
+            self.assertEqual(seen_has_fp_guard, [True])
+            self.assertEqual(s2["rounds"][0]["baseline_score"]["false_positives"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

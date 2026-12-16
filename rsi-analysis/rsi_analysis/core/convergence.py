@@ -11,7 +11,7 @@ import time
 from collections import Counter, deque
 
 from rsi_analysis.core.lifecycle import ALL_PHASES, LIFECYCLE_PHASES, call_chain, items, text_field
-from rsi_analysis.core.evidence_protocol import behavior_line, canonical_reference, normalize_record
+from rsi_analysis.core.evidence_protocol import align_anchor_line, behavior_line, canonical_reference, normalize_record
 
 
 ISSUE_STATES = ("open", "supported", "refuted", "blocked")
@@ -110,14 +110,15 @@ class WorkRotation:
         return {"kind": "coverage_review", "instruction": "Recheck all phases for overlooked handoffs, modified branches, and independent defect mechanisms; register any new concrete issues, or submit finish with coverage_review and without calls once all items are decided."}
 
 
+_THINK_BLOCK_RE = re.compile(r"^(?:\s*<think>.*?</think>\s*)+", re.DOTALL | re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:[a-zA-Z0-9_-]*)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
 _COMMENTARY_KEYS = frozenset({"thought", "thinking", "reasoning", "analysis", "note", "notes"})
 _PROTOCOL_KEYS = frozenset({"updates", "calls", "finish", "issues", "coverage", "tool", "args"})
 
 
 def _unwrap_json_envelope(text):
-    """Strip harmless markdown fences; extract a unique fenced JSON block if wrapped in brief commentary."""
-    rest = text.strip()
+    """Strip harmless <think> blocks and markdown fences; extract a unique fenced JSON block if wrapped in brief commentary."""
+    rest = _THINK_BLOCK_RE.sub("", text or "").strip()
     if not rest:
         return ""
     full = _FENCED_JSON_RE.fullmatch(rest)
@@ -157,8 +158,13 @@ def decode_action(reply):
         if not isinstance(updates, dict) or updates.keys() - {"issues", "coverage"}:
             raise ValueError("updates must contain issue and coverage lists")
         for field, rows in updates.items():
+            if isinstance(rows, dict):
+                rows = [rows]
             result["updates"].setdefault(field, []).extend(items(rows, field, maximum=16))
-        result["calls"].extend(items(part.get("calls", []), "calls", maximum=6))
+        raw_calls = part.get("calls", [])
+        if isinstance(raw_calls, dict) and "tool" in raw_calls:
+            raw_calls = [raw_calls]
+        result["calls"].extend(items(raw_calls, "calls", maximum=6))
         if "finish" in part:
             if "finish" in result:
                 raise ValueError("Submit only one final coverage review")
@@ -268,7 +274,10 @@ def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
                 row["repair"] = repair.strip()
         else:
             # A single decisive guard or selection predicate can refute the hypothesis.
-            quote = text_field(raw.get("anchor"), "refutation anchor")
+            quote = align_anchor_line(
+                text_field(raw.get("anchor"), "refutation anchor"),
+                row["evidence"],
+            )
             if not any(quote in [line.strip() for line in ref["code"].splitlines()] for ref in row["evidence"]):
                 raise ValueError("Refutation anchor must quote a whole line in the current evidence")
             if re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)", quote):
@@ -1012,6 +1021,23 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             for field, state in (("issues", issues), ("coverage", coverage)):
                 for raw in items(updates.get(field, []), field, maximum=16):
                     try:
+                        if field == "issues" and isinstance(raw, dict):
+                            prev_existing = state.get(raw.get("id")) or {}
+                            if prev_existing:
+                                raw = dict(raw)
+                                for s_key in ("question", "resource", "configuration"):
+                                    if raw.get(s_key) in (None, ""):
+                                        raw[s_key] = prev_existing.get("initial_" + s_key, prev_existing.get(s_key))
+                            if isinstance(raw.get("call_chain"), dict):
+                                cc_copy = dict(raw["call_chain"])
+                                for s_key in ("resource", "configuration"):
+                                    if cc_copy.get(s_key) in (None, "") and raw.get(s_key) not in (None, ""):
+                                        cc_copy[s_key] = (
+                                            prev_existing.get("initial_" + s_key, raw[s_key])
+                                            if prev_existing
+                                            else raw[s_key]
+                                        )
+                                raw = {**raw, "call_chain": cc_copy}
                         row = checked_record(
                             sources, raw, issue=field == "issues",
                             allow_unreferenced_na=allow_unreferenced_na,
@@ -1021,6 +1047,15 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         if swarm_task:
                             _validate_swarm_update(swarm_task, field, row, raw, previous, repositories["target"])
                         if field == "issues":
+                            if is_pr_diff and row["status"] == "supported" and not row.get("attribution"):
+                                if previous.get("attribution") in ("introduced_by_pr", "amplified_by_pr", "pre_existing"):
+                                    row["attribution"] = previous["attribution"]
+                                    raw = {**raw, "attribution": previous["attribution"]}
+                                else:
+                                    raise ValueError(
+                                        "In PR diff mode, a supported issue must specify attribution: "
+                                        "introduced_by_pr, amplified_by_pr or pre_existing"
+                                    )
                             if previous.get("status") in ("supported", "refuted") and row["status"] == "open":
                                 if not row.get("reopen_reason") or not raw.get("countercheck"):
                                     raise ValueError("Reopening a decided hypothesis needs reopen_reason and an explicit countercheck under the original scope")

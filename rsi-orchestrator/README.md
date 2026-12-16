@@ -2,20 +2,29 @@
 
 编排器调用独立的源码分析器和实验执行器，负责验证规划、证据裁决、重试、方法库写入和评测。源码运行时三个目录并列放置。只有编排器依赖另两个包。以下命令从仓库根目录执行。
 
-## 常用入口
+## 统一双入口（默认均开启 `rsi-mock`）
+
+编排器根目录只保留 **内循环（`inner_loop.py`）** 和 **外循环（`outer_loop.py`）** 两个统一入口，自动加载并列的 `rsi-analysis` 与 `rsi-mock`（无需手配 `PYTHONPATH`）：
 
 ```sh
-# 只验证已有分析报告
-python3 rsi-orchestrator/auto_repro.py --report analysis.json \
-  --target-repo /path/to/repository --out-dir reports/repro --executor local
-
-# 单仓闭环，含分析、验证、候选方法评测和暂存
+# 1. 内循环（单仓 / 单 PR / 线上排障）：静态分析 -> rsi-mock 动态验证 -> 自动更新日常热加载池 working_methods.json
 python3 rsi-orchestrator/inner_loop.py /path/to/repository \
-  --work-dir reports/loop --executor local --max-iterations 1
+  --work-dir reports/loop --executor auto --max-iterations 2
 
-# 对已有报告和验证清单做自迭代，替代分析器原来的 --auto-evolve-manifest
-python3 rsi-orchestrator/self_iterate.py auto \
-  --report analysis.json --manifest reports/repro/manifest.tsv
+# 仅跑单目标「分析 + rsi-mock 动态验证」（不迭代方法库）
+python3 rsi-orchestrator/inner_loop.py /path/to/repository \
+  --work-dir reports/check --eval-only
+
+# 2. 外循环（批量评测 / 经验池体检转正 / 多代自进化）：默认开启 rsi-mock
+# (a) 仅跑一轮完整「静态分析 + rsi-mock」批量考试（支持 pr_diff_suite_verified.json 与 regression_pool）
+python3 rsi-orchestrator/outer_loop.py \
+  --suite reports/pr_diff_exam_50/audited/pr_diff_suite_verified.json \
+  --work-dir reports/pr_diff_run_001 --eval-only --provider chat --workers 3
+
+# (b) 多代自动进化 + 审查日常 working_methods.json + 封存集正式发布
+python3 rsi-orchestrator/outer_loop.py \
+  --suite reports/development.json --holdout-suite reports/sealed.json \
+  --work-dir reports/outer_run_001 --provider chat --workers 4
 ```
 
 分析、探针合成和反思需要配置对应的模型提供方。使用 `--probe-lib-dir` 可指定独立的探针库目录，已有探针命中且执行成功时无需调用模型合成。单独执行已有探针可使用 [Mock 独立入口](../rsi-mock/README.md)。远程工作区需要部署同版本的 `rsi-mock/pr_mock_e2e.py` 和 `rsi_mock/`。远端命令按 `<workspace>/rsi/rsi-mock/` 查找入口。

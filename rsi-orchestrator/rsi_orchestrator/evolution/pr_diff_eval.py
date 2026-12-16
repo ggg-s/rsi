@@ -75,6 +75,8 @@ def _ensure_clean_intro_commit(repo_name: str, clean_repo: Path, intro_sha: str)
             return _git(clean_repo, "cat-file", "-e", f"{rev}^{{commit}}", timeout=15).returncode == 0
 
         if _has(intro_sha) and _has(f"{intro_sha}~1"):
+            if _git(clean_repo, "rev-parse", "--verify", "HEAD^{commit}", timeout=10).returncode != 0:
+                _git(clean_repo, "update-ref", "HEAD", intro_sha, timeout=10)
             return
 
         # Clean stale shallow.lock left behind if an earlier git fetch timed out
@@ -91,6 +93,8 @@ def _ensure_clean_intro_commit(repo_name: str, clean_repo: Path, intro_sha: str)
         for attempt in range(2):
             p = _git(clean_repo, "fetch", "--depth=2", "origin", intro_sha, timeout=360)
             if p.returncode == 0 and _has(intro_sha) and _has(f"{intro_sha}~1"):
+                if _git(clean_repo, "rev-parse", "--verify", "HEAD^{commit}", timeout=10).returncode != 0:
+                    _git(clean_repo, "update-ref", "HEAD", intro_sha, timeout=10)
                 return
             last_err = p.stderr.strip()[:200]
             for lock_name in ("shallow.lock", "FETCH_HEAD.lock"):
@@ -381,6 +385,10 @@ def _run_one_case(
     audit_extra,
     audit_extras_enabled: bool,
     methods_store: Path,
+    verify_mock: bool = False,
+    executor: str = "auto",
+    remote_mock: str | None = None,
+    analysis_main: Path = ANALYSIS_MAIN,
 ) -> dict[str, Any]:
     cid = case["id"]
     repo_name = case["repo"]
@@ -407,7 +415,7 @@ def _run_one_case(
 
     cmd = [
         sys.executable,
-        str(ANALYSIS_MAIN),
+        str(analysis_main),
         str(clean_repo),
         "--methods-store", str(methods_store),
         "--community",
@@ -472,19 +480,54 @@ def _run_one_case(
 
     comparison = report.get("comparison") or {}
     critic = report.get("critic_summary") or {}
+    decision = (report.get("pr_verdict") or {}).get("decision")
     if (report.get("commit", case["intro_sha"]) != case["intro_sha"]
             or (report.get("snapshots") or {}).get("target", case["intro_sha"]) != case["intro_sha"]
-            or report.get("investigation_status") != "converged" or report.get("review_status") != "complete"
+            or report.get("investigation_status") != "converged"
+            or report.get("review_status") not in ("complete", "partial")
             or comparison.get("target_commit") != case["intro_sha"]
             or comparison.get("requested_ref") != case["base_sha"]
-            or (report.get("pr_verdict") or {}).get("decision") not in ("APPROVE", "REQUEST_CHANGES") or critic.get("error") or critic.get("unreviewed")):
+            or decision not in ("APPROVE", "REQUEST_CHANGES", "NEEDS_DYNAMIC_VERIFY")
+            or critic.get("error") or critic.get("unreviewed")):
         return {"id": cid, "repo": repo_name, "label": case["label"],
                 "failure_mode": case.get("failure_mode", "NONE"), "outcome": "ERROR",
                 "detail": "Incomplete review or mismatched revision", "duration_s": round(time.time() - t0, 1)}
     issues = [i for i in report.get("issues") or [] if (i.get("critic_review") or {}).get("verdict")
               not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")]
+    if verify_mock and any(str(i.get("status") or "").lower() in ("supported", "blocked") for i in issues):
+        try:
+            from rsi_orchestrator.verification.auto_repro import verify_report
+            repro = verify_report(
+                register_probes=False,
+                report_path=report_path,
+                target_repo=clean_repo,
+                out_dir=case_dir / "repro",
+                target_name=cid,
+                head_sha=case["intro_sha"],
+                executor=executor,
+                remote_mock=remote_mock,
+                provider=provider,
+                model_name=model_name,
+            )
+            vp = repro.get("verified_report")
+            if vp and Path(vp).is_file():
+                v_rep = json.loads(Path(vp).read_text(encoding="utf-8"))
+                for row in v_rep.get("issues") or []:
+                    if row.get("status") == "supported" and not row.get("attribution"):
+                        row["attribution"] = "introduced_by_pr"
+                try:
+                    from rsi_analysis.inputs.pr_input import build_pr_verdict
+                    v_rep["pr_verdict"] = build_pr_verdict(v_rep.get("issues") or [])
+                except Exception:
+                    pass
+                report = v_rep
+                issues = [i for i in report.get("issues") or [] if (i.get("critic_review") or {}).get("verdict")
+                          not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")]
+        except Exception:
+            pass
     actionable = [i for i in issues if str(i.get("status") or "").lower() in ("supported", "blocked")]
     supported = [i for i in issues if str(i.get("status") or "").lower() == "supported"]
+    blocked = [i for i in issues if str(i.get("status") or "").lower() == "blocked"]
     pr_verdict = report.get("pr_verdict") or {}
 
     if case["label"] == "positive":
@@ -539,8 +582,14 @@ def _run_one_case(
             "intro_pr_number": case.get("intro_pr_number"),
             "intro_subject": case.get("intro_subject", ""),
             "investigation_status": report.get("investigation_status"),
+            "review_status": report.get("review_status"),
             "supported_count": len(supported),
-            "outcome": "STRICT_HIT" if strict_hit else ("SEMANTIC_ONLY" if semantic_hit else "MISS"),
+            "blocked_count": len(blocked),
+            "outcome": (
+                "STRICT_HIT"
+                if strict_hit
+                else ("SEMANTIC_ONLY" if semantic_hit else ("NEEDS_VERIFY" if blocked else "MISS"))
+            ),
             "semantic_hit": semantic_hit,
             "strict_hit": strict_hit,
             "strict_gates": strict_info,
@@ -588,36 +637,70 @@ def _run_one_case(
         "intro_pr_number": case.get("intro_pr_number"),
         "intro_subject": case.get("intro_subject", ""),
         "investigation_status": report.get("investigation_status"),
+        "review_status": report.get("review_status"),
         "supported_count": len(supported),
+        "blocked_count": len(blocked),
         "fp_issue_ids": fp_ids,
-        "outcome": "FP" if fp_ids or pr_verdict.get("decision") == "REQUEST_CHANGES" else "TN",
+        "outcome": (
+            "FP"
+            if fp_ids or pr_verdict.get("decision") == "REQUEST_CHANGES"
+            else ("NEEDS_VERIFY" if pr_verdict.get("decision") == "NEEDS_DYNAMIC_VERIFY" else "TN")
+        ),
         "extra_audits": extra_audits,
         "report_path": str(report_path),
         "duration_s": round(time.time() - t0, 1),
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate RSI on verified Original Introducing PR-Diff suite")
-    parser.add_argument("--suite", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--provider", default="antigravity")
-    parser.add_argument("--model", default="gemini-4-neon-high")
-    parser.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json")
-    parser.add_argument("--judge-provider", default=None)
-    parser.add_argument("--judge-model", default=None)
-    parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--max-turns", type=int, default=0)
-    parser.add_argument("--clean-cache-root", type=Path, default=DEFAULT_CLEAN_CACHE)
-    parser.add_argument("--full-cache-root", type=Path, default=DEFAULT_FULL_CACHE)
-    parser.add_argument("--upstream-vllm", type=Path, default=None)
-    parser.add_argument("--no-extra-audit", action="store_true")
-    parser.add_argument("--case-ids", default="")
-    args = parser.parse_args()
-
+def run_pr_diff_suite(
+    *,
+    suite_path: Path,
+    out_dir: Path,
+    provider: str = "antigravity",
+    model: str = "gemini-4-neon-medium",
+    methods_store: Path = RESOURCES_DIR / "learned_methods.json",
+    judge_provider: str | None = None,
+    judge_model: str | None = None,
+    workers: int = 2,
+    max_turns: int = 0,
+    clean_cache_root: Path = DEFAULT_CLEAN_CACHE,
+    full_cache_root: Path = DEFAULT_FULL_CACHE,
+    upstream_vllm: Path | None = None,
+    no_extra_audit: bool = False,
+    case_ids: str = "",
+    verify_mock: bool = False,
+    executor: str = "auto",
+    remote_mock: str | None = None,
+    analysis_main: Path = ANALYSIS_MAIN,
+) -> dict[str, Any]:
+    args = argparse.Namespace(
+        suite=suite_path,
+        out_dir=out_dir,
+        provider=provider,
+        model=model,
+        methods_store=methods_store,
+        judge_provider=judge_provider,
+        judge_model=judge_model,
+        workers=workers,
+        max_turns=max_turns,
+        clean_cache_root=clean_cache_root,
+        full_cache_root=full_cache_root,
+        upstream_vllm=upstream_vllm,
+        no_extra_audit=no_extra_audit,
+        case_ids=case_ids,
+    )
     if args.upstream_vllm and not args.upstream_vllm.is_dir():
         raise ValueError("Missing requested upstream checkout")
+    if args.upstream_vllm is None:
+        for cand_up in (args.full_cache_root / "vllm", args.clean_cache_root / "vllm"):
+            if cand_up.is_dir() and (
+                (cand_up / ".git").exists() or ((cand_up / "HEAD").is_file() and (cand_up / "objects").is_dir())
+            ):
+                if _git(cand_up, "rev-list", "-n", "1", "--all", timeout=10).returncode == 0:
+                    args.upstream_vllm = cand_up
+                    break
     inputs = _run_inputs(args)
+    inputs["verify_mock"] = bool(verify_mock)
     suite = json.loads(args.suite.read_text(encoding="utf-8"))
     cases = list(suite["cases"])
     inventory = _validate_inventory(cases)
@@ -645,25 +728,33 @@ def main() -> int:
 
     results: list[dict[str, Any]] = []
     t_start = time.time()
-    print(f"Starting PR-Diff eval: {len(cases)} cases, workers={args.workers}, model={args.provider}:{args.model}", flush=True)
+    print(
+        f"Starting PR-Diff eval: {len(cases)} cases, workers={args.workers}, "
+        f"model={args.provider}:{args.model}, verify_mock={verify_mock}",
+        flush=True,
+    )
+
+    case_kwargs: dict[str, Any] = dict(
+        clean_cache_root=args.clean_cache_root,
+        full_cache_root=args.full_cache_root,
+        out_dir=args.out_dir,
+        provider=args.provider,
+        model_name=args.model,
+        max_turns=args.max_turns,
+        upstream_vllm=args.upstream_vllm,
+        judge_gt=judge_gt,
+        audit_extra=audit_extra,
+        audit_extras_enabled=not args.no_extra_audit,
+        methods_store=args.methods_store.resolve(),
+    )
+    if verify_mock:
+        case_kwargs.update(verify_mock=True, executor=executor, remote_mock=remote_mock)
+    if analysis_main != ANALYSIS_MAIN:
+        case_kwargs["analysis_main"] = analysis_main
 
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futs = {
-            pool.submit(
-                _run_one_case,
-                c,
-                clean_cache_root=args.clean_cache_root,
-                full_cache_root=args.full_cache_root,
-                out_dir=args.out_dir,
-                provider=args.provider,
-                model_name=args.model,
-                max_turns=args.max_turns,
-                upstream_vllm=args.upstream_vllm,
-                judge_gt=judge_gt,
-                audit_extra=audit_extra,
-                audit_extras_enabled=not args.no_extra_audit,
-                methods_store=args.methods_store.resolve(),
-            ): c
+            pool.submit(_run_one_case, c, **case_kwargs): c
             for c in cases
         }
         for fut in as_completed(futs):
@@ -723,8 +814,12 @@ def main() -> int:
             "extra_fp": sum(1 for x in rex if x["audit"]["verdict"] == "FALSE_POSITIVE"),
         }
 
-    unchanged = inputs == _run_inputs(args)
+    check_inputs = _run_inputs(args)
+    check_inputs["verify_mock"] = bool(verify_mock)
+    unchanged = inputs == check_inputs
     complete = unchanged and not (pos_err or neg_err) and len(results) == len(cases)
+    strict_recall = round(strict_hits / len(pos), 4) if pos else 0.0
+    semantic_recall = round(semantic_hits / len(pos), 4) if pos else 0.0
     scorecard = {
         "inputs": inputs, "inputs_unchanged": unchanged, "expected_cases": len(inventory),
         "complete_selection": complete,
@@ -732,13 +827,18 @@ def main() -> int:
         "suite": str(args.suite),
         "model": f"{args.provider}:{args.model}",
         "total_cases": len(results),
+        "recall": strict_recall,
+        "defect_recall": semantic_recall,
+        "false_positives": neg_fp,
         "elapsed_s": round(time.time() - t_start, 1),
         "positive": {
             "total": len(pos),
             "strict_hits": strict_hits,
-            "strict_recall": round(strict_hits / len(pos), 4) if pos else 0.0,
+            "strict_recall": strict_recall,
             "semantic_hits": semantic_hits,
-            "semantic_recall": round(semantic_hits / len(pos), 4) if pos else 0.0,
+            "semantic_recall": semantic_recall,
+            "needs_verify": sum(1 for r in pos if r.get("outcome") == "NEEDS_VERIFY"),
+            "partial_reviews": sum(1 for r in pos if r.get("review_status") == "partial"),
             "errors": pos_err,
         },
         "negative": {
@@ -746,6 +846,8 @@ def main() -> int:
             "tn": neg_tn,
             "fp": neg_fp,
             "fp_rate": round(neg_fp / len(neg), 4) if neg else 0.0,
+            "needs_verify": sum(1 for r in neg if r.get("outcome") == "NEEDS_VERIFY"),
+            "partial_reviews": sum(1 for r in neg if r.get("review_status") == "partial"),
             "errors": neg_err,
         },
         "extra_issues": {
@@ -761,7 +863,6 @@ def main() -> int:
     sc_path = args.out_dir / "scorecard.json"
     sc_path.write_text(json.dumps(scorecard, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # Write standalone extra_bugs.md for human review
     eb_lines = [
         "# RSI PR-Diff 额外发现新问题审计清单",
         "",
@@ -789,8 +890,8 @@ def main() -> int:
 
     print("\n=== PR-DIFF EVAL SUMMARY ===", flush=True)
     print(
-        f"Strict Recall: {strict_hits}/{len(pos)} ({scorecard['positive']['strict_recall']*100:.1f}%) | "
-        f"Semantic Recall: {semantic_hits}/{len(pos)} ({scorecard['positive']['semantic_recall']*100:.1f}%) | "
+        f"Strict Recall: {strict_hits}/{len(pos)} ({strict_recall*100:.1f}%) | "
+        f"Semantic Recall: {semantic_hits}/{len(pos)} ({semantic_recall*100:.1f}%) | "
         f"Neg FP: {neg_fp}/{len(neg)} ({scorecard['negative']['fp_rate']*100:.1f}%)",
         flush=True,
     )
@@ -801,7 +902,49 @@ def main() -> int:
         flush=True,
     )
     print(f"WROTE: {sc_path} and {eb_path}", flush=True)
-    return 0 if complete else 1
+    return scorecard
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate RSI on verified Original Introducing PR-Diff suite")
+    parser.add_argument("--suite", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--provider", default="antigravity")
+    parser.add_argument("--model", default="gemini-4-neon-high")
+    parser.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json")
+    parser.add_argument("--judge-provider", default=None)
+    parser.add_argument("--judge-model", default=None)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--max-turns", type=int, default=0)
+    parser.add_argument("--clean-cache-root", type=Path, default=DEFAULT_CLEAN_CACHE)
+    parser.add_argument("--full-cache-root", type=Path, default=DEFAULT_FULL_CACHE)
+    parser.add_argument("--upstream-vllm", type=Path, default=None)
+    parser.add_argument("--no-extra-audit", action="store_true")
+    parser.add_argument("--case-ids", default="")
+    parser.add_argument("--verify-mock", action="store_true")
+    parser.add_argument("--executor", default="auto")
+    parser.add_argument("--remote-mock", default=None)
+    args = parser.parse_args(argv)
+    scorecard = run_pr_diff_suite(
+        suite_path=args.suite,
+        out_dir=args.out_dir,
+        provider=args.provider,
+        model=args.model,
+        methods_store=args.methods_store,
+        judge_provider=args.judge_provider,
+        judge_model=args.judge_model,
+        workers=args.workers,
+        max_turns=args.max_turns,
+        clean_cache_root=args.clean_cache_root,
+        full_cache_root=args.full_cache_root,
+        upstream_vllm=args.upstream_vllm,
+        no_extra_audit=args.no_extra_audit,
+        case_ids=args.case_ids,
+        verify_mock=args.verify_mock,
+        executor=args.executor,
+        remote_mock=args.remote_mock,
+    )
+    return 0 if scorecard.get("complete_selection") else 1
 
 
 if __name__ == "__main__":

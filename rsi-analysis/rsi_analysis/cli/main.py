@@ -53,7 +53,13 @@ from rsi_analysis.inputs.pr_sharding import (
     merge_shard_reports,
     split_production_paths,
 )
-from rsi_analysis.inputs.repository import Comparison, Sources, discover_vllm_sources, open_repository
+from rsi_analysis.inputs.repository import (
+    Comparison,
+    Sources,
+    discover_vllm_sources,
+    open_repository,
+    resolve_matching_upstream_ref,
+)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -531,7 +537,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                     shard_results = list(pool.map(_run_shard, clusters))
                 merged = merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
                 if enable_critic and merged.get("issue_summary", {}).get("supported"):
-                    merged = run_critic_pass(merged, model_factory())
+                    critic_repos = {"target": repo}
+                    if upstream is not None:
+                        critic_repos["upstream"] = upstream
+                    merged = run_critic_pass(merged, model_factory(), repositories=critic_repos)
                 return merged
 
         active_changed = (
@@ -1013,6 +1022,9 @@ def run_tool(call, sources, extra_tools=None):
         if name not in SOURCE_TOOLS:
             raise ValueError("Unknown inspection tool")
         args = dict(args)
+        for int_key in ("start", "end", "center", "offset", "limit", "read_matches"):
+            if isinstance(args.get(int_key), str) and args[int_key].strip().isdigit():
+                args[int_key] = int(args[int_key].strip())
         repo_name = args.pop("repo", "target")
         if repo_name == "both":
             if "upstream" not in sources.repositories or name == "read_file":
@@ -1191,7 +1203,17 @@ def main():
             repo = stack.enter_context(open_repository(target_path, args.ref, kind=target_kind))
             upstream = None
             if upstream_path:
-                upstream = stack.enter_context(open_repository(upstream_path, args.upstream_ref, name="upstream", kind=upstream_kind))
+                eff_upstream_ref = args.upstream_ref
+                if (
+                    eff_upstream_ref is None
+                    and upstream_kind != "directory"
+                    and (args.ref or args.base or args.previous_release)
+                    and getattr(repo, "commit", None)
+                ):
+                    eff_upstream_ref = resolve_matching_upstream_ref(target_path, repo.commit, upstream_path)
+                upstream = stack.enter_context(
+                    open_repository(upstream_path, eff_upstream_ref, name="upstream", kind=upstream_kind)
+                )
             if pr_metadata is not None:
                 return run_analysis(args, repo, upstream, pr_metadata=pr_metadata)
             return run_analysis(args, repo, upstream)

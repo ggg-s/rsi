@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from . import bypass, g2_bypass, g4_bypass
+from . import bypass, force_moe_comm, g2_bypass, g4_bypass, submit_fail
 
 
 def install_bypass() -> None:
@@ -30,6 +30,7 @@ def install_bypass() -> None:
     bypass.install_fake_npu_smi()
     g2_bypass.install()
     g4_bypass.install()
+    force_moe_comm.install()
 
 
 def install_faults() -> None:
@@ -40,6 +41,7 @@ def install_faults() -> None:
     from . import faults
 
     faults.install()
+    submit_fail.install()
 
 
 def install() -> None:
@@ -53,6 +55,8 @@ __all__ = [
     "install_bypass",
     "install_faults",
     "bypass",
+    "force_moe_comm",
     "g2_bypass",
     "g4_bypass",
+    "submit_fail",
 ]

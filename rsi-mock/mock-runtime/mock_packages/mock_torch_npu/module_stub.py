@@ -109,6 +109,7 @@ def install(watermark_gb: float = 64.0) -> None:
     torch_npu = ModuleType("torch_npu")
     torch_npu.__spec__ = _spec_from_loader("torch_npu")
     torch_npu.__path__ = []  # type: ignore[attr-defined]  # 声明为包，允许子模块 import
+    torch_npu._mock_stub = True  # type: ignore[attr-defined]
 
     # --- 子模块（真包里的嵌套路径，vllm-ascend 会 import）---
     c_mod = ModuleType("torch_npu._C")

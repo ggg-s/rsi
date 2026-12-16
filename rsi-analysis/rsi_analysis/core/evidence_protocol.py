@@ -14,7 +14,13 @@ def canonical_reference(sources, value, *, field_path="evidence"):
         raise ValueError(
             f"{field_path} needs {{read_id, start, end}} and only known source display fields (got {got})"
         )
-    reference = {key: value[key] for key in REFERENCE_KEYS if key in value}
+    reference = {}
+    for key in REFERENCE_KEYS:
+        if key in value:
+            v = value[key]
+            if key in ("start", "end") and isinstance(v, str) and v.strip().isdigit():
+                v = int(v.strip())
+            reference[key] = v
     try:
         source = sources.cite(reference)
     except (ValueError, TypeError, KeyError) as exc:
@@ -23,6 +29,46 @@ def canonical_reference(sources, value, *, field_path="evidence"):
         if key in value and value[key] != source[key]:
             raise ValueError(f"{field_path}.{key} does not match its pinned read_id")
     return reference
+
+
+def _strip_inline_comment(line: str) -> str:
+    for marker in (" #", "\t#", " //", "\t//"):
+        idx = line.find(marker)
+        if idx > 0:
+            cand = line[:idx].rstrip()
+            if cand.count('"') % 2 == 0 and cand.count("'") % 2 == 0:
+                return cand
+    return line
+
+
+def align_anchor_line(quote: str, citations: list[dict]) -> str:
+    """Losslessly align a model-quoted anchor (backticks, matching `N | ` prefix, or omitted inline comment)."""
+    candidate = quote.strip()
+    if len(candidate) >= 3 and candidate.startswith("`") and candidate.endswith("`") and "`" not in candidate[1:-1]:
+        candidate = candidate[1:-1].strip()
+    displayed = re.fullmatch(r"(\d+)\s*\|\s?(.*)", candidate)
+    if displayed:
+        line_no, statement = int(displayed.group(1)), displayed.group(2).strip()
+        for cit in citations:
+            s, e = cit.get("start", 0), cit.get("end", -1)
+            lines = cit.get("code", "").splitlines()
+            if s <= line_no <= e and (line_no - s) < len(lines):
+                actual = lines[line_no - s].strip()
+                if statement == actual or (len(_strip_inline_comment(statement)) >= 8 and _strip_inline_comment(statement) == _strip_inline_comment(actual)):
+                    return actual
+        return candidate
+    all_lines = [line.strip() for cit in citations for line in cit.get("code", "").splitlines() if line.strip()]
+    if candidate in all_lines:
+        return candidate
+    cand_core = _strip_inline_comment(candidate)
+    if len(cand_core) >= 8:
+        exact_core_matches = list(dict.fromkeys(
+            line for line in all_lines
+            if _strip_inline_comment(line) == cand_core
+        ))
+        if len(exact_core_matches) == 1:
+            return exact_core_matches[0]
+    return candidate
 
 
 def behavior_line(line):
@@ -38,6 +84,15 @@ def normalize_record(sources, value):
     if not isinstance(value, dict):
         return value, []
     raw, repairs = copy.deepcopy(value), []
+    if isinstance(raw.get("evidence"), dict):
+        raw["evidence"] = [raw["evidence"]]
+        repairs.append({"kind": "wrapped_singleton_evidence"})
+    if isinstance(raw.get("boundaries"), str) and raw["boundaries"].strip():
+        raw["boundaries"] = [raw["boundaries"].strip()]
+        repairs.append({"kind": "wrapped_singleton_boundary"})
+    if isinstance(raw.get("countercheck"), dict) and isinstance(raw["countercheck"].get("evidence"), dict):
+        raw["countercheck"]["evidence"] = [raw["countercheck"]["evidence"]]
+        repairs.append({"kind": "wrapped_singleton_countercheck_evidence"})
     evidence = raw.get("evidence", [])
     if isinstance(evidence, list):
         for index, ref in enumerate(evidence):

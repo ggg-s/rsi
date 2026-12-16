@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import shutil
 import subprocess
@@ -26,6 +27,41 @@ from rsi_orchestrator.evolution.self_iterate import (
 )
 
 HERE = PROJECT_DIR
+WORKING_METHODS_DEFAULT = RESOURCES_DIR / "working_methods.json"
+STAGED_QUEUE_DEFAULT = RESOURCES_DIR / "staged_queue.jsonl"
+
+
+def merge_official_and_working_stores(
+    official_store: Path,
+    working_store: Path | None,
+    out_file: Path | None = None,
+) -> tuple[list[dict], Path]:
+    """Merge official (read-only) learned methods with daily hot-pool working methods without mutating official_store."""
+    official = json.loads(official_store.read_text(encoding="utf-8")) if official_store.is_file() else []
+    if not isinstance(official, list):
+        official = []
+    if working_store is None or not working_store.is_file():
+        if out_file is not None and official_store.is_file():
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(json.dumps(official, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return official, out_file
+        return official, official_store
+    working = json.loads(working_store.read_text(encoding="utf-8"))
+    if not isinstance(working, list):
+        working = []
+    seen = {(str(e.get("method_id") or ""), str(e.get("id") or "")) for e in official if isinstance(e, dict)}
+    merged = list(official)
+    for entry in working:
+        if not isinstance(entry, dict):
+            continue
+        key = (str(entry.get("method_id") or ""), str(entry.get("id") or ""))
+        if key not in seen:
+            seen.add(key)
+            merged.append(entry)
+    target_out = out_file or working_store
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    target_out.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return merged, target_out
 
 
 def _default_run_analysis(
@@ -41,6 +77,8 @@ def _default_run_analysis(
     target_ref: str | None = None,
     upstream: Path | None = None,
     scenario: str | None = None,
+    symptom: str | None = None,
+    symptom_log: Path | None = None,
     community: str = "off",
     timeout: int = 1800,
 ) -> Path:
@@ -73,6 +111,10 @@ def _default_run_analysis(
         cmd.extend(["--upstream", str(upstream)])
     if scenario:
         cmd.extend(["--scenario", scenario])
+    if symptom:
+        cmd.extend(["--symptom", symptom])
+    if symptom_log:
+        cmd.extend(["--symptom-log", str(symptom_log)])
 
     print(f"[inner_loop] running main.py -> {report_out.name} (ckpt={ckpt_path.name})", file=sys.stderr, flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -108,6 +150,8 @@ def run_inner_loop(
     target_ref: str | None = None,
     upstream: Path | None = None,
     scenario: str | None = None,
+    symptom: str | None = None,
+    symptom_log: Path | None = None,
     community: str = "off",
     run_tests: bool = True,
     max_repro_attempts: int = 2,
@@ -115,6 +159,10 @@ def run_inner_loop(
     mock_runtime_pkgs: Path | None = None,
     mock_hardening_root: Path | None = None,
     vllm_src: Path | None = None,
+    working_store: Path | None = None,
+    staged_queue: Path | None = None,
+    eval_only: bool = False,
+    verify_mock: bool = True,
     # Injectable hooks for deterministic testing or custom backends
     analyzer: Callable[[Path, Path, Path], Path] | None = None,
     repro_synthesizer=None,
@@ -142,25 +190,47 @@ def run_inner_loop(
             target_ref=target_ref,
             upstream=upstream,
             scenario=scenario,
+            symptom=symptom,
+            symptom_log=symptom_log,
             community=community,
         )
 
     rounds: list[dict] = []
     promoted_generations: list[int] = []
+    working_promoted_rounds: list[int] = []
     stop_reason = "max_iterations_reached"
+    is_eval_only = eval_only or max_iterations == 0
+    total_iters = 1 if is_eval_only else max(1, max_iterations)
 
-    for iteration in range(1, max(1, max_iterations) + 1):
+    for iteration in range(1, total_iters + 1):
         round_dir = work_dir / f"round_{iteration}"
         round_dir.mkdir(parents=True, exist_ok=True)
 
-        # Stage 1: Static analysis with current live methods_store
-        print(f"[inner_loop] round {iteration}/{max_iterations} stage 1/5: static analysis", file=sys.stderr, flush=True)
-        baseline_report = _run_analyzer(methods_store, round_dir / "baseline_report.json")
+        active_store = methods_store
+        if working_store is not None and working_store.is_file():
+            _, active_store = merge_official_and_working_stores(
+                methods_store, working_store, round_dir / "active_methods.json"
+            )
+
+        # Stage 1: Static analysis with active methods_store (official + working hot-pool)
+        print(f"[inner_loop] round {iteration}/{total_iters} stage 1/5: static analysis", file=sys.stderr, flush=True)
+        baseline_report = _run_analyzer(active_store, round_dir / "baseline_report.json")
+
+        if not verify_mock:
+            rounds.append({
+                "iteration": iteration,
+                "baseline_report": str(baseline_report),
+                "verified_report": str(baseline_report),
+                "repro_summary": {"verify_mock": False},
+                "gate": None,
+            })
+            stop_reason = "eval_only_completed"
+            break
 
         # Stage 2: Dynamic reproduction & verification in isolated repo copy
-        print(f"[inner_loop] round {iteration}/{max_iterations} stage 2/5: auto_repro verification", file=sys.stderr, flush=True)
+        print(f"[inner_loop] round {iteration}/{total_iters} stage 2/5: auto_repro verification", file=sys.stderr, flush=True)
         repro = verify_report(
-            register_probes=False,
+            register_probes=bool(working_store is not None and not is_eval_only),
             report_path=baseline_report,
             target_repo=target_repo,
             out_dir=round_dir / "repro",
@@ -209,6 +279,11 @@ def run_inner_loop(
             "gate": None,
         }
 
+        if is_eval_only:
+            rounds.append(round_record)
+            stop_reason = "eval_only_completed"
+            break
+
         # Stop if dynamic verification yielded no actionable signal
         if not repro["confirmed_ids"] and not repro["refuted_ids"]:
             unresolved = (repro["unreachable_ids"] or repro["inconclusive_ids"] or
@@ -224,7 +299,7 @@ def run_inner_loop(
             manifest_path,
             target=target_label,
             methods_base=methods_base,
-            current_store=methods_store,
+            current_store=active_store,
         )
         if strategy_decider is None and reflect_proposer is not None and code_proposer is None:
             # Backward-compatible test harness default when only a rule proposer is injected
@@ -243,7 +318,7 @@ def run_inner_loop(
                     *(packet.get("refuted_false_positives") or []),
                     *(packet.get("confirmed_issues") or []),
                 ],
-                existing_refinements=MethodLibrary(methods_base, methods_store).load() if methods_store.is_file() else [],
+                existing_refinements=MethodLibrary(methods_base, active_store).load() if active_store.is_file() else [],
                 decider=strategy_decider,
                 provider=provider,
                 model_name=model_name,
@@ -257,8 +332,8 @@ def run_inner_loop(
             break
 
         candidate_store = round_dir / "candidate_learned_methods.json"
-        if methods_store.is_file():
-            shutil.copy2(methods_store, candidate_store)
+        if active_store.is_file():
+            shutil.copy2(active_store, candidate_store)
         else:
             candidate_store.write_text("[]\n", encoding="utf-8")
 
@@ -271,7 +346,7 @@ def run_inner_loop(
                 report_path=verified_report_path,
                 manifest_path=manifest_path,
                 methods_base=methods_base,
-                current_store=methods_store,
+                current_store=active_store,
                 candidate_store=candidate_store,
                 target=target_label,
                 proposer=reflect_proposer,
@@ -346,7 +421,7 @@ def run_inner_loop(
         )
         gate_res = evaluate_gate(
             methods_base,
-            methods_store,
+            active_store,
             candidate_store,
             baseline_score=baseline_score,
             candidate_score=candidate_score,
@@ -366,19 +441,59 @@ def run_inner_loop(
             if patch_path is not None and patch_path.is_file():
                 shutil.copy2(patch_path, staged_dir / "code.patch")
             round_record["staged_dir"] = str(staged_dir)
+            if working_store is not None and patch_path is None:
+                # Hot-update daily working pool (keeping official methods_store untouched for outer_loop audit)
+                official_entries = json.loads(methods_store.read_text(encoding="utf-8")) if methods_store.is_file() else []
+                official_keys = {
+                    (str(e.get("method_id") or ""), str(e.get("id") or ""))
+                    for e in official_entries if isinstance(e, dict)
+                }
+                cand_entries = json.loads(candidate_store.read_text(encoding="utf-8"))
+                working_only = [
+                    e for e in cand_entries
+                    if isinstance(e, dict) and (str(e.get("method_id") or ""), str(e.get("id") or "")) not in official_keys
+                ]
+                working_store.parent.mkdir(parents=True, exist_ok=True)
+                working_store.write_text(json.dumps(working_only, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                working_promoted_rounds.append(iteration)
+                round_record["working_store_updated"] = str(working_store)
+                round_record["working_rules_count"] = len(working_only)
+            if staged_queue is not None:
+                staged_queue.parent.mkdir(parents=True, exist_ok=True)
+                queue_entry = {
+                    "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "target": target_label,
+                    "target_repo": str(target_repo),
+                    "strategy": strategy,
+                    "staged_dir": str(staged_dir),
+                    "working_store": str(working_store) if working_store is not None else None,
+                    "has_code_patch": bool(patch_path is not None and patch_path.is_file()),
+                }
+                with staged_queue.open("a", encoding="utf-8") as qf:
+                    qf.write(json.dumps(queue_entry, ensure_ascii=False) + "\n")
         rounds.append(round_record)
 
-        stop_reason = "staged_candidate_for_batch_regression" if gate_res["passed"] else "gate_rejected_rolled_back"
+        if gate_res["passed"] and working_store is not None and patch_path is None and iteration < total_iters:
+            stop_reason = "working_pool_updated"
+            continue
+
+        stop_reason = (
+            "working_pool_updated"
+            if (gate_res["passed"] and working_store is not None and patch_path is None)
+            else ("staged_candidate_for_batch_regression" if gate_res["passed"] else "gate_rejected_rolled_back")
+        )
         break
 
     summary = {
         "target": target_label,
         "target_repo": str(target_repo),
         "methods_store": str(methods_store),
+        "working_store": str(working_store) if working_store is not None else None,
+        "working_promoted_rounds": working_promoted_rounds,
         "iterations_run": len(rounds),
         "promoted_generations": promoted_generations,
         "stop_reason": stop_reason,
-        "converged": stop_reason == "no_actionable_verified_feedback",
+        "converged": stop_reason in ("no_actionable_verified_feedback", "eval_only_completed", "working_pool_updated", "llm_decided_no_op"),
         "rounds": rounds,
     }
     summary_path = work_dir / "inner_loop_summary.json"
@@ -393,6 +508,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", help="Optional target label in manifest.tsv (defaults to target_repo basename)")
     parser.add_argument("--methods-base", type=Path, default=METHODS_BASE)
     parser.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json")
+    parser.add_argument("--working-store", type=Path, default=WORKING_METHODS_DEFAULT,
+                        help="Daily hot-loaded working methods store (auto-updated on verified inner-loop gains)")
+    parser.add_argument("--staged-queue", type=Path, default=STAGED_QUEUE_DEFAULT,
+                        help="Global staged candidate queue consumed by outer_loop batch review")
+    parser.add_argument("--stage-only", action="store_true",
+                        help="Only stage candidates in --work-dir without updating --working-store")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="Run static analysis + rsi-mock dynamic verification only (no self-iteration)")
+    parser.add_argument("--no-verify-mock", action="store_true",
+                        help="Disable rsi-mock dynamic verification (enabled by default)")
     parser.add_argument("--log", type=Path, default=RESOURCES_DIR / "iteration_log.jsonl")
     parser.add_argument("--max-iterations", type=int, default=3)
     parser.add_argument("--executor", choices=("auto", "local", "rsimock", "remote_rsimock"), default="auto")
@@ -406,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ref", dest="target_ref", help="Optional git target ref")
     parser.add_argument("--upstream", type=Path, help="Optional upstream repository path")
     parser.add_argument("--scenario", help="Optional deployment scenario hint")
+    parser.add_argument("--symptom", help="Optional runtime symptom description or @file")
+    parser.add_argument("--symptom-log", type=Path, help="Optional crash/hang log file")
     parser.add_argument("--community", choices=("online", "off"), default="off")
     parser.add_argument("--skip-tests", action="store_true", help="Skip unittest discovery in gate")
     parser.add_argument("--max-repro-attempts", type=int, default=2)
@@ -434,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
         target_ref=args.target_ref,
         upstream=args.upstream,
         scenario=args.scenario,
+        symptom=args.symptom,
+        symptom_log=args.symptom_log,
         community=args.community,
         run_tests=not args.skip_tests,
         max_repro_attempts=args.max_repro_attempts,
@@ -441,6 +570,10 @@ def main(argv: list[str] | None = None) -> int:
         mock_runtime_pkgs=args.mock_runtime_pkgs,
         mock_hardening_root=args.mock_hardening_root,
         vllm_src=args.vllm_src,
+        working_store=None if (args.stage_only or args.eval_only) else args.working_store,
+        staged_queue=None if args.eval_only else args.staged_queue,
+        eval_only=args.eval_only,
+        verify_mock=not args.no_verify_mock,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if summary["converged"] else 1

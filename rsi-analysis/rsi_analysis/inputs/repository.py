@@ -13,6 +13,75 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 
+def _resolve_git_default_rev(path):
+    """Resolve a usable default commit for a working tree or bare repo (even when HEAD points to an unborn branch)."""
+    p = Path(path)
+    if not p.is_dir() or p.is_symlink():
+        return None
+    for candidate in (
+        "HEAD",
+        "refs/remotes/origin/HEAD",
+        "refs/heads/main",
+        "refs/heads/master",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+        "FETCH_HEAD",
+    ):
+        try:
+            probe = subprocess.run(
+                ["git", "-C", str(p), "rev-parse", "--verify", f"{candidate}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                return probe.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+    try:
+        any_rev = subprocess.run(
+            ["git", "-C", str(p), "rev-list", "-n", "1", "--all"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if any_rev.returncode == 0 and any_rev.stdout.strip():
+            return any_rev.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
+    """Match upstream's parent-branch commit to target_commit's timestamp when --upstream-ref is omitted."""
+    if not target_commit:
+        return _resolve_git_default_rev(upstream_path)
+    default_up = _resolve_git_default_rev(upstream_path)
+    if not default_up:
+        return None
+    try:
+        ts_proc = subprocess.run(
+            ["git", "-C", str(target_path), "show", "-s", "--format=%ct", str(target_commit)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        raw_ts = ts_proc.stdout.strip() if ts_proc.returncode == 0 else ""
+        if raw_ts.isdigit():
+            cutoff = int(raw_ts) + 60
+            matched = subprocess.run(
+                ["git", "-C", str(upstream_path), "rev-list", "-n", "1", f"--before={cutoff}", default_up],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if matched.returncode == 0 and matched.stdout.strip():
+                return matched.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return default_up
+
+
 def discover_vllm_sources(directory):
     """Find the local upstream engine and plugin repo (working tree or bare repo) in a bundle or beside a plugin root."""
     root = Path(directory).resolve()
@@ -30,23 +99,15 @@ def discover_vllm_sources(directory):
                 return True
         return False
 
-    def is_bare_repo_with_head(path):
+    def is_bare_repo_with_commits(path):
         if not path.is_dir() or path.is_symlink():
             return False
         if not (path.joinpath("HEAD").is_file() and path.joinpath("objects").is_dir()):
             return False
-        try:
-            probe = subprocess.run(
-                ["git", "-C", str(path), "rev-parse", "--verify", "HEAD"],
-                capture_output=True,
-                timeout=10,
-            )
-            return probe.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+        return bool(_resolve_git_default_rev(path))
 
     def bare_repo_kind(path):
-        if not is_bare_repo_with_head(path):
+        if not is_bare_repo_with_commits(path):
             return None
         name = path.name.lower()
         if name.endswith(".git"):
@@ -104,7 +165,8 @@ def open_repository(path, revision=None, name="target", kind="auto"):
     bare = source.joinpath("HEAD").is_file() and source.joinpath("objects").is_dir()
     is_git_root = (probe.returncode == 0 and probe.stdout.strip() == b"") or bare
     if kind != "directory" and is_git_root:
-        repo = Repository(source, revision or "HEAD", name)
+        effective_rev = revision or _resolve_git_default_rev(source) or "HEAD"
+        repo = Repository(source, effective_rev, name)
         yield repo
         return
     if revision is not None:

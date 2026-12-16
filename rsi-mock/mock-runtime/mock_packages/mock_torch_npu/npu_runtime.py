@@ -302,6 +302,22 @@ class FakeStream:
         self._events.append(ev)
         return ev
 
+    @property
+    def npu_stream(self) -> int:
+        return int(self._handle)
+
+    @property
+    def cuda_stream(self) -> int:
+        return int(self._handle)
+
+    @property
+    def device_index(self) -> int:
+        return _device_index_of(self.device)
+
+    @property
+    def _as_parameter_(self) -> int:
+        return int(self._handle)
+
     def __del__(self) -> None:
         # ★容错：解释器退出阶段 `_LOCK` / `_handle` 可能已被回收，
         #   而 `__del__` 里的异常**无法被捕获传播**（只会打 "Exception ignored"）
@@ -657,3 +673,42 @@ def get_soc_version() -> int:
 
 def npu_synchronize() -> None:
     return None
+
+
+class _DefaultGeneratorsProxy:
+    """Lazy per-device CPU ``torch.Generator`` proxy for v0.30 ``torch.npu.default_generators[idx]``."""
+
+    def __init__(self) -> None:
+        self._gens: dict[int, Any] = {}
+
+    def __getitem__(self, idx: int):
+        import torch
+
+        key = int(idx)
+        gen = self._gens.get(key)
+        if gen is None:
+            gen = torch.Generator(device="cpu")
+            self._gens[key] = gen
+        return gen
+
+    def __len__(self) -> int:
+        return int(resolve_soc_profile()["default_device_count"])
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+
+default_generators = _DefaultGeneratorsProxy()
+
+
+def make_generator(device=None):
+    """v0.30 ``torch.npu.Generator(device=...)`` -> backed by CPU ``torch.Generator``."""
+    import torch
+
+    return torch.Generator(device="cpu")
+
+
+def manual_seed(seed: int) -> None:
+    for g in list(default_generators._gens.values()):
+        g.manual_seed(int(seed))

@@ -1478,9 +1478,63 @@ def _install_runtime_hooks() -> bool:
 # ★这些常量**不是**"mock 想要的答案"，而是**真源码判据的参数**
 #   （真源码用它们把任意 soc_version 映射到 device_type）⟹ 校验器用它们
 #   **复算**真源码应落到哪个分支，再与真源码实际落到的分支比对 = 真校验。
-_SOC_RANGES: tuple[tuple[int, int, str], ...] = (
+def _discover_real_vllm_ascend_soc_rules() -> tuple[tuple[tuple[int, int, str], ...] | None, dict[str, str] | None]:
+    """Auto-sync SoC numeric ranges & setup.py soc_to_device table from mounted vllm-ascend source (0.23 / 0.30 / 0.31+)."""
+    import pathlib
+    import re
+    import sys
+
+    roots: list[pathlib.Path] = []
+    env_src = os.environ.get("MOCK_VLLM_ASCEND_SRC", "").strip()
+    if env_src:
+        roots.append(pathlib.Path(env_src))
+    roots.append(pathlib.Path("/vllm-workspace/vllm-ascend"))
+    here = pathlib.Path(__file__).resolve()
+    for anc in (here.parents[2], here.parents[3]):
+        roots.extend([anc / "vllm_ascend_src", anc / "mock-runtime" / "vllm_ascend_src"])
+    for sp in sys.path:
+        if sp:
+            roots.append(pathlib.Path(sp))
+
+    parsed_ranges: tuple[tuple[int, int, str], ...] | None = None
+    parsed_table: dict[str, str] | None = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        setup_py = root / "setup.py"
+        utils_py = root / "vllm_ascend" / "utils.py"
+        if parsed_table is None and setup_py.is_file():
+            try:
+                blk = re.search(r"soc_to_device\s*=\s*\{(.*?)\n\s*\}", setup_py.read_text(encoding="utf-8", errors="ignore"), re.S)
+                if blk:
+                    tbl = dict(re.findall(r'"([^"]+)"\s*:\s*"([^"]+)"', blk.group(1)))
+                    if tbl:
+                        parsed_table = tbl
+            except OSError:
+                pass
+        if parsed_ranges is None and utils_py.is_file():
+            try:
+                utext = utils_py.read_text(encoding="utf-8", errors="ignore")
+                found: list[tuple[int, int, str]] = []
+                for m in re.finditer(
+                    r"(?:if|elif)\s+(\d+)\s*<=\s*soc_version\s*<=\s*(\d+)\s*:\s*\n\s*cur_device_type\s*=\s*AscendDeviceType\.([A-Za-z0-9_]+)",
+                    utext,
+                ):
+                    found.append((int(m.group(1)), int(m.group(2)), m.group(3)))
+                if found:
+                    parsed_ranges = tuple(found)
+            except OSError:
+                pass
+        if parsed_table is not None and parsed_ranges is not None:
+            break
+    return parsed_ranges, parsed_table
+
+
+_DISCOVERED_RANGES, _DISCOVERED_SOC_TABLE = _discover_real_vllm_ascend_soc_rules()
+
+_SOC_RANGES: tuple[tuple[int, int, str], ...] = _DISCOVERED_RANGES or (
     (220, 225, "A2"),
-    (250, 255, "A3"),
+    (250, 259, "A3"),
     (200, 205, "_310P"),
 )
 _SOC_EXACT: dict[int, str] = {260: "A5"}
@@ -1770,12 +1824,13 @@ def cv5_kv_nz(requested: Any, effective: Any,
 _VALID_DEVICE_TYPES = frozenset({"A2", "A3", "_310P", "A5"})
 
 # setup.py:155-176 的 soc_to_device 表（★与真源码 `gen_build_info` 逐项一致）
-_SOC_TO_DEVICE: dict[str, str] = {
+_SOC_TO_DEVICE: dict[str, str] = _DISCOVERED_SOC_TABLE or {
     "910b": "A2", "910c": "A3", "310p": "_310P",
     "ascend910b1": "A2", "ascend910b2": "A2", "ascend910b2c": "A2",
     "ascend910b3": "A2", "ascend910b4": "A2", "ascend910b4-1": "A2",
     "ascend910_9391": "A3", "ascend910_9381": "A3", "ascend910_9372": "A3",
     "ascend910_9392": "A3", "ascend910_9382": "A3", "ascend910_9362": "A3",
+    "ascend910_9363": "A3",
     "ascend310p1": "_310P", "ascend310p3": "_310P", "ascend310p5": "_310P",
     "ascend310p7": "_310P", "ascend310p3vir01": "_310P",
     "ascend310p3vir02": "_310P", "ascend310p3vir04": "_310P",

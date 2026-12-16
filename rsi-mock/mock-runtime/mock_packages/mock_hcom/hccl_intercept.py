@@ -16,7 +16,26 @@ import ctypes
 import os
 from pathlib import Path
 
-_FAKE_HCCL = Path(__file__).resolve().parent / "fake_libhccl" / "libhccl.so"
+def _resolve_fake_hccl() -> Path:
+    in_tree = Path(__file__).resolve().parent / "fake_libhccl" / "libhccl.so"
+    if in_tree.exists():
+        return in_tree
+    for env_key in ("MOCK_BRIDGE_SO_DIR", "MOCK_ASSETS_ROOT"):
+        base = os.environ.get(env_key, "").strip()
+        if not base:
+            continue
+        bp = Path(base)
+        for cand in (
+            bp / "mock_hcom/fake_libhccl/libhccl.so",
+            bp / "mock_packages/mock_hcom/fake_libhccl/libhccl.so",
+            bp / "libhccl.so",
+        ):
+            if cand.exists():
+                return cand
+    return in_tree
+
+
+_FAKE_HCCL = _resolve_fake_hccl()
 _orig_cdll = ctypes.CDLL
 _installed = False
 

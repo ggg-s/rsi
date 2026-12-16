@@ -32,40 +32,33 @@ def install(watermark_gb: float | None = None, *, strict: bool = True) -> None:
     if _INSTALLED:
         return
 
-    # 0. 构建期生成模块兜底（结构规则）：干净源码导出里通常没有
-    #    `vllm_ascend/_build_info.py`（setup.py 生成）。必须在任何平台导入前补齐，
-    #    否则 `vllm_ascend.utils` 的 `from vllm_ascend import _build_info` 直接失败。
-    #    真实文件存在时不做任何事；不落盘、不覆盖。
-    generated = ensure_build_generated_modules()
-    if generated:
-        print(f"[mock_bootstrap] 生成模块兜底：{', '.join(generated)}")
-
     if watermark_gb is None:
         watermark_gb = float(os.environ.get("MOCK_NPU_MEM_GB", "64"))
-    if "torch_npu" in sys.modules:
+    existing_tn = sys.modules.get("torch_npu")
+    if existing_tn is not None and not getattr(existing_tn, "_mock_stub", False):
         msg = (
             "mock_bootstrap.install() 必须在 import torch_npu 之前调用；"
-            "当前 sys.modules 已含 torch_npu（真模块或旧 stub），请检查启动顺序"
+            "当前 sys.modules 已含真 torch_npu，请检查启动顺序"
         )
         if strict:
             raise RuntimeError(msg)
         print(f"[mock_bootstrap] WARN: {msg}")
 
-    # 2.1 最先：塞 torch_npu stub（不依赖真 torch）
+    # 2.1 最先：塞 torch_npu stub（不依赖真 torch；必须在 ensure_build_generated_modules 前完成，
+    #     避免探测 vllm_ascend 时间接触发 import 真 torch_npu）
     from mock_torch_npu import install as install_torch_npu_stub
 
     install_torch_npu_stub(watermark_gb)
 
     # 2.1b ★B9b（2026-10-10 v0.30 适配）：塞 fla_npu stub（纯模块骨架，不依赖 torch）。
-    #   为什么必须**早于**任何 import vllm_ascend：v0.30 的 worker 初始化经
-    #   `patch/worker/__init__.py:39` → `ops/gdn.py:23` **模块级无条件**
-    #   `from fla_npu.ops.ascendc import ...`，而 fla_npu（AscendC 内核包）
-    #   本环境与 199 全部容器均未安装 ⟹ 不 stub 即 ModuleNotFoundError、
-    #   EngineCore 起不来。DSV4 不触达 gdn/kda ⟹ stub（MagicMock）语义安全。
-    #   详见 mock_fla_npu/__init__.py。
     from mock_fla_npu import install as install_fla_npu_stub
 
     install_fla_npu_stub()
+
+    # 2.1c 构建期生成模块兜底（vllm_ascend/_build_info.py）：在 torch_npu stub 就位后再补齐。
+    generated = ensure_build_generated_modules()
+    if generated:
+        print(f"[mock_bootstrap] 生成模块兜底：{', '.join(generated)}")
 
     # 2.2 此时才允许 import torch
     import torch  # noqa: E402

@@ -552,7 +552,10 @@ def _check_remote_container_health(remote_mock: str, *, timeout: int = 15) -> di
         [
             "ssh",
             ssh_host,
-            f"docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Status}}}}|{{{{.State.ExitCode}}}}' {shlex.quote(container)}",
+            (
+                f"CRT=$(command -v docker >/dev/null 2>&1 && echo docker || echo nerdctl); "
+                f"$CRT inspect -f '{{{{.State.Running}}}}|{{{{.State.Status}}}}|{{{{.State.ExitCode}}}}' {shlex.quote(container)}"
+            ),
         ],
         timeout=timeout,
         max_retries=1,
@@ -688,9 +691,24 @@ def _execute_remote_rsimock(
         raise RuntimeError(f"Failed to scp probe artifacts to {ssh_host}: {scp_put.stderr[-600:]}")
 
     entry_flag = f" --target-entry {shlex.quote(target_entry)}" if target_entry else ""
+    e2e_finder = (
+        f'for _p in '
+        f'{shlex.quote(exec_root + "/rsi/rsi-mock/pr_mock_e2e.py")} '
+        f'{shlex.quote(exec_root + "/rsi-mock/pr_mock_e2e.py")} '
+        f'{shlex.quote(exec_root + "/pr_mock_e2e.py")}; '
+        f'do [ -f "$_p" ] && _E2E="$_p" && break; done; '
+        f'[ -n "${{_E2E:-}}" ] || {{ echo "Missing pr_mock_e2e.py under {exec_root}" >&2; exit 2; }}; '
+    )
+    compat_probe = (
+        'if [ -z "${MOCK_VLLM_030_COMPAT+x}" ]; then '
+        f'if grep -rq "NPUIPCTrainerWeightTransferEngine\\|ascend910_9363\\|0\\.30" {shlex.quote(exec_repo_dir + "/pyproject.toml")} {shlex.quote(exec_repo_dir + "/setup.py")} /vllm-workspace/vllm-ascend/setup.py 2>/dev/null; '
+        'then export MOCK_VLLM_030_COMPAT=1; fi; fi; '
+    )
     if has_patch:
         inner_cmd = (
-            f"python3 {shlex.quote(exec_root + '/rsi/rsi-mock/pr_mock_e2e.py')} "
+            e2e_finder
+            + compat_probe
+            + 'python3 "$_E2E" '
             f"--pr-id {shlex.quote(case_id)} "
             f"--pr-repo {shlex.quote(exec_repo_dir)} "
             f"--case-script {shlex.quote(exec_script)} "
@@ -699,14 +717,21 @@ def _execute_remote_rsimock(
         )
     else:
         inner_cmd = (
-            f"python3 {shlex.quote(exec_root + '/rsi/rsi-mock/pr_mock_e2e.py')} "
+            e2e_finder
+            + compat_probe
+            + 'python3 "$_E2E" '
             f"--pr-id {shlex.quote(case_id)} "
             f"--pr-repo {shlex.quote(exec_repo_dir)} "
             f"--case-script {shlex.quote(exec_script)} "
             f"--before-only"
             f"{entry_flag}"
         )
-    remote_cmd = f"docker exec {shlex.quote(container)} bash -lc {shlex.quote(inner_cmd)}" if container else inner_cmd
+    remote_cmd = (
+        f"CRT=$(command -v docker >/dev/null 2>&1 && echo docker || echo nerdctl); "
+        f"$CRT exec {shlex.quote(container)} bash -lc {shlex.quote(inner_cmd)}"
+        if container
+        else inner_cmd
+    )
     proc = _run_ssh_with_retry(
         ["ssh", ssh_host, remote_cmd],
         timeout=timeout,

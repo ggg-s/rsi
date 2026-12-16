@@ -61,17 +61,39 @@ _op_count = 0
 _error: str = ""
 _atb_error: str = ""  # 补 ATB schema 时的失败原因（尽力而为，不阻断加载）
 
-# 产物与依赖（相对本包定位：mock_packages/ 下）
+# 产物与依赖（优先读外部持久化资产目录 MOCK_ASSETS_ROOT / MOCK_BRIDGE_SO_DIR，再回落包内路径，
+# 支持多版本 .so 并存且 git pull / 切分支不丢失无 g++ 机器上的预编译 .so）
 _PKG_ROOT = Path(__file__).resolve().parent.parent
-_C_SO = _PKG_ROOT / "vllm_ascend_C_meta" / "libvllm_ascend_C.so"
-_SHIM_SO = _PKG_ROOT / "fake_libtorch_npu" / "libtorch_npu.so"
-_FAKE_ACL_SO = _PKG_ROOT / "fake_libascendcl" / "libascendcl.so"
-_FAKE_OPAPI_DIR = _PKG_ROOT / "fake_libopapi"
+
+
+def _resolve_asset(rel_under_pkg: str) -> Path:
+    for env_key in ("MOCK_BRIDGE_SO_DIR", "MOCK_ASSETS_ROOT"):
+        base = os.environ.get(env_key, "").strip()
+        if not base:
+            continue
+        bp = Path(base)
+        for cand in (bp / rel_under_pkg, bp / Path(rel_under_pkg).name, bp / "mock_packages" / rel_under_pkg):
+            if cand.exists():
+                return cand
+    return _PKG_ROOT / rel_under_pkg
+
+
+def _paths() -> tuple[Path, Path, Path, Path]:
+    c_so = _resolve_asset("vllm_ascend_C_meta/libvllm_ascend_C.so")
+    shim_so = _resolve_asset("fake_libtorch_npu/libtorch_npu.so")
+    acl_so = _resolve_asset("fake_libascendcl/libascendcl.so")
+    opapi_so = _resolve_asset("fake_libopapi/libopapi.so")
+    opapi_dir = opapi_so.parent if opapi_so.exists() else (_PKG_ROOT / "fake_libopapi")
+    return c_so, shim_so, acl_so, opapi_dir
+
+
+_C_SO, _SHIM_SO, _FAKE_ACL_SO, _FAKE_OPAPI_DIR = _paths()
 
 
 def available() -> bool:
     """产物是否齐备（未编译则 False ⟹ 调用方回落 C1）。"""
-    return _C_SO.exists() and _SHIM_SO.exists()
+    c_so, shim_so, _, _ = _paths()
+    return c_so.exists() and shim_so.exists()
 
 
 def _preload(path: Path) -> bool:
@@ -105,8 +127,9 @@ def install(*_args: Any, **_kwargs: Any) -> bool:
         _error = f"torch 未就绪: {exc}"
         return False
 
-    if not available():
-        _error = f"产物缺失（{_C_SO} / {_SHIM_SO}）—— 需先跑 vllm_ascend_C_meta/build.sh"
+    c_so, shim_so, fake_acl_so, fake_opapi_dir = _paths()
+    if not (c_so.exists() and shim_so.exists()):
+        _error = f"产物缺失（{c_so} / {shim_so}）—— 需先跑 vllm_ascend_C_meta/build.sh 或设置 MOCK_ASSETS_ROOT"
         return False
 
     # ★防 SIGABRT 守卫：若 _C_ascend 命名空间已被 Python DEF（如 C1 ops.py 先行注册），
@@ -126,19 +149,22 @@ def install(*_args: Any, **_kwargs: Any) -> bool:
     # ★顺序敏感：① shim（先占 c10_npu:: 符号，挡住真库初始化）
     #             ② 假 acl（aclGetRecentErrMsg 等，产物 NEEDED 无 libascendcl）
     #             ③ 假 opapi 目录进 LD_LIBRARY_PATH（EXEC_NPU_CMD 的 dlopen 用）
-    _preload(_SHIM_SO)
-    _preload(_FAKE_ACL_SO)
-
-    opapi_dir = str(_FAKE_OPAPI_DIR)
+    _preload(shim_so)
+    _preload(fake_acl_so)
+    for opapi_name in ("libopapi_transformer.so", "libcust_opapi.so", "libopapi.so"):
+        _preload(fake_opapi_dir / opapi_name)
+    opapi_dir = str(fake_opapi_dir)
     ld_path = os.environ.get("LD_LIBRARY_PATH", "")
     if opapi_dir not in ld_path.split(":"):
         os.environ["LD_LIBRARY_PATH"] = f"{opapi_dir}:{ld_path}" if ld_path else opapi_dir
 
     try:
-        torch.ops.load_library(str(_C_SO))
+        torch.ops.load_library(str(c_so))
     except Exception as exc:  # noqa: BLE001 - 加载失败 ⟹ 回落 C1
         _error = f"load_library 失败: {exc}"
         return False
+    _loaded = True
+    _loaded_path = str(c_so)
 
     # ★补 ATB 宏块 schema（GLM SFA 启动阻塞根因，2026-10-15）：真机定义了
     #   `VLLM_ENABLE_ATB_AND_DIRECT_KERNELS` ⟹ `_C_ascend::get_masked_input_and_mask`

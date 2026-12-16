@@ -141,11 +141,8 @@ def call_chain(sources, value, *, require_closed=False, salvage=False):
             except (ValueError, TypeError, KeyError) as cite_err:
                 raise ValueError(f"call_chain.edges.{name}.evidence: {cite_err}") from cite_err
             anchor = text_field(edge.get("anchor"), f"call_chain.edges.{name}.anchor")
-            displayed = re.fullmatch(r"(\d+)\s*\|\s?(.*)", anchor)
-            if displayed:
-                line, statement = int(displayed[1]), displayed[2].strip()
-                if citation["start"] <= line <= citation["end"] and statement == citation["code"].splitlines()[line - citation["start"]].strip():
-                    anchor = statement
+            from rsi_analysis.core.evidence_protocol import align_anchor_line
+            anchor = align_anchor_line(anchor, [citation])
             if anchor not in [line.strip() for line in citation["code"].splitlines()]:
                 raise ValueError(f"call_chain.edges.{name}.anchor must quote a whole line within its evidence")
             if re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)", anchor):

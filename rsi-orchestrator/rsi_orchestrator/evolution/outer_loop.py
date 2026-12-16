@@ -14,9 +14,10 @@ from pathlib import Path
 from rsi_orchestrator.paths_util import METHODS_BASE, PROJECT_DIR, RESOURCES_DIR
 from typing import Callable
 
-from . import framework, safeguards as guard
+from . import framework, pr_diff_eval, safeguards as guard
+from .inner_loop import STAGED_QUEUE_DEFAULT, WORKING_METHODS_DEFAULT, merge_official_and_working_stores
 from rsi_orchestrator.evolution.benchmark_suite import run_suite_batch
-from rsi_orchestrator.evolution.self_iterate import run_autonomous_evolution
+from rsi_orchestrator.evolution.self_iterate import evaluate_gate, run_autonomous_evolution
 
 HERE = PROJECT_DIR
 
@@ -142,6 +143,16 @@ def run_goal_driven_outer_loop(
     upstream: Path | None = None,
     min_weekly_quota_pct: int = 0,
     min_5h_quota_pct: int = 0,
+    working_store: Path | None = None,
+    eval_only: bool = False,
+    executor: str = "auto",
+    judge_provider: str | None = None,
+    judge_model: str | None = None,
+    clean_cache_root: Path = pr_diff_eval.DEFAULT_CLEAN_CACHE,
+    full_cache_root: Path = pr_diff_eval.DEFAULT_FULL_CACHE,
+    no_extra_audit: bool = False,
+    case_ids: str = "",
+    max_turns: int = 0,
     # Injectable hooks for deterministic unit testing
     suite_runner: Callable[[Path, Path, Path | None], dict] | None = None,
     decider=None,
@@ -161,23 +172,37 @@ def run_goal_driven_outer_loop(
     current_eval: dict | None = None
     current_baseline_runs_dir: Path | None = None
 
-    review = None
-    if holdout_suite and suite_runner is None and run_tests and not (remote_mock or verify_mock or active_mock_probe or llm_judge):
-        review = guard.IndependentReview(suite_path, holdout_suite, repo_root, methods_store,
-                                         provider=provider, model=model, workers=workers,
-                                         upstream=upstream, reasoning_effort=reasoning_effort)
+    is_eval_only = eval_only or max_generations == 0
+    is_pr_diff_suite = False
     expected_case_ids: list[str] = []
     if suite_runner is None:
         suite = json.loads(suite_path.read_text(encoding="utf-8"))
-        expected_case_ids = sorted(
-            case["id"]
-            for pool in ("regression_pool", "rolling_blind_pool")
-            for case in suite.get(pool, [])
-        )
-        if not expected_case_ids or len(set(expected_case_ids)) != len(expected_case_ids):
-            raise ValueError("Benchmark suite must have non-empty, unique case IDs")
+        if isinstance(suite.get("cases"), list) and suite["cases"] and "intro_sha" in suite["cases"][0]:
+            is_pr_diff_suite = True
+            expected_case_ids = sorted(c["id"] for c in suite["cases"])
+        else:
+            expected_case_ids = sorted(
+                case["id"]
+                for pool in ("regression_pool", "rolling_blind_pool")
+                for case in suite.get(pool, [])
+            )
+            if not expected_case_ids or len(set(expected_case_ids)) != len(expected_case_ids):
+                raise ValueError("Benchmark suite must have non-empty, unique case IDs")
+            if not is_eval_only:
+                guard.record_development(methods_store, guard.suite_cases(suite))
 
-        guard.record_development(methods_store, guard.suite_cases(suite))
+    review = None
+    if (
+        not is_eval_only
+        and not is_pr_diff_suite
+        and holdout_suite
+        and suite_runner is None
+        and run_tests
+        and not (remote_mock or verify_mock or active_mock_probe or llm_judge)
+    ):
+        review = guard.IndependentReview(suite_path, holdout_suite, repo_root, methods_store,
+                                         provider=provider, model=model, workers=workers,
+                                         upstream=upstream, reasoning_effort=reasoning_effort)
 
     def _eval(store: Path, out_d: Path, patch_p: Path | None) -> dict:
         if suite_runner is not None:
@@ -185,6 +210,28 @@ def run_goal_driven_outer_loop(
         if out_d.exists() and any(out_d.iterdir()):
             raise ValueError("Use a fresh outer-loop work directory for independent evaluation")
         with guard.analysis_copy(repo_root, patch_p) as source:
+            if is_pr_diff_suite:
+                sc = pr_diff_eval.run_pr_diff_suite(
+                    suite_path=suite_path,
+                    out_dir=out_d,
+                    provider=provider,
+                    model=model,
+                    methods_store=store,
+                    judge_provider=judge_provider,
+                    judge_model=judge_model,
+                    workers=workers,
+                    max_turns=max_turns,
+                    clean_cache_root=clean_cache_root,
+                    full_cache_root=full_cache_root,
+                    upstream_vllm=upstream,
+                    no_extra_audit=no_extra_audit,
+                    case_ids=case_ids,
+                    verify_mock=verify_mock,
+                    executor=executor,
+                    remote_mock=remote_mock,
+                    analysis_main=source / "main.py",
+                )
+                return {"scorecard": sc, "diagnosis": {}}
             result = run_suite_batch(
                 suite_path,
                 out_dir=out_d,
@@ -213,6 +260,94 @@ def run_goal_driven_outer_loop(
                 f"distinct cases, graded {len(graded_case_ids)} entries"
             )
         return {"scorecard": result["scorecard"], "diagnosis": result["diagnosis"]}
+
+    if is_eval_only:
+        eval_store = methods_store
+        if working_store is not None and working_store.is_file():
+            _, eval_store = merge_official_and_working_stores(
+                methods_store, working_store, work_dir / "active_methods.json"
+            )
+        eval_out = work_dir / "eval_runs"
+        current_eval = _eval(eval_store, eval_out, None)
+        final_sc = current_eval["scorecard"]
+        summary = {
+            "suite": str(suite_path),
+            "eval_only": True,
+            "verify_mock": verify_mock,
+            "target_recall": target_recall,
+            "final_recall": float(final_sc.get("recall") or 0.0),
+            "final_false_positives": int(final_sc.get("false_positives") or 0),
+            "goal_achieved": float(final_sc.get("recall") or 0.0) >= target_recall and not int(final_sc.get("false_positives") or 0),
+            "stop_reason": "eval_only_completed",
+            "scorecard_path": str(eval_out / "scorecard.json"),
+            "generations_attempted": 0,
+            "promoted_generations": [],
+            "generations": [],
+        }
+        (work_dir / "outer_loop_summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return summary
+
+    working_pool_audit: dict | None = None
+    if working_store is not None and working_store.is_file():
+        working_entries = json.loads(working_store.read_text(encoding="utf-8"))
+        if isinstance(working_entries, list) and working_entries:
+            audit_dir = work_dir / "working_pool_audit"
+            audit_dir.mkdir(parents=True, exist_ok=True)
+            _, merged_working_path = merge_official_and_working_stores(
+                methods_store, working_store, audit_dir / "merged_working_methods.json"
+            )
+            current_baseline_runs_dir = audit_dir / "official_baseline_runs"
+            current_eval = _eval(methods_store, current_baseline_runs_dir, None)
+            working_eval = _eval(merged_working_path, audit_dir / "working_candidate_runs", None)
+            off_sc = current_eval["scorecard"]
+            wrk_sc = working_eval["scorecard"]
+            off_rec, wrk_rec = float(off_sc.get("recall") or 0.0), float(wrk_sc.get("recall") or 0.0)
+            off_fp, wrk_fp = int(off_sc.get("false_positives") or 0), int(wrk_sc.get("false_positives") or 0)
+            if wrk_fp > off_fp or wrk_rec < off_rec:
+                working_store.write_text("[]\n", encoding="utf-8")
+                working_pool_audit = {
+                    "status": "pruned_on_regression",
+                    "official_recall": off_rec,
+                    "working_recall": wrk_rec,
+                    "official_fp": off_fp,
+                    "working_fp": wrk_fp,
+                }
+            elif wrk_rec > off_rec and wrk_fp == 0:
+                gate_res = evaluate_gate(
+                    methods_base,
+                    methods_store,
+                    merged_working_path,
+                    baseline_score=off_sc,
+                    candidate_score=wrk_sc,
+                    repo_root=repo_root,
+                    run_tests=run_tests,
+                    promote=bool(review is not None),
+                    review=review,
+                    log_path=log_path,
+                )
+                if gate_res.get("promoted"):
+                    working_store.write_text("[]\n", encoding="utf-8")
+                    current_eval = working_eval
+                    if gate_res.get("generation") is not None:
+                        promoted_generations.append(int(gate_res["generation"]))
+                    working_pool_audit = {"status": "promoted_to_official", "recall": wrk_rec}
+                elif gate_res.get("passed"):
+                    staged_w = audit_dir / "staged_candidate"
+                    staged_w.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(merged_working_path, staged_w / "learned_methods.json")
+                    working_pool_audit = {
+                        "status": "staged_for_holdout",
+                        "recall": wrk_rec,
+                        "staged_dir": str(staged_w),
+                    }
+                else:
+                    working_store.write_text("[]\n", encoding="utf-8")
+                    working_pool_audit = {"status": "pruned_by_gate", "reasons": gate_res.get("reasons")}
+            else:
+                working_pool_audit = {"status": "neutral_retained", "recall": wrk_rec}
 
     for gen_idx in range(1, max(1, max_generations) + 1):
         if provider == "antigravity" and suite_runner is None and (min_weekly_quota_pct > 0 or min_5h_quota_pct > 0):
@@ -342,11 +477,13 @@ def run_goal_driven_outer_loop(
     final_sc = (current_eval or {}).get("scorecard") or {}
     summary = {
         "suite": str(suite_path),
+        "verify_mock": verify_mock,
         "target_recall": target_recall,
         "final_recall": float(final_sc.get("recall") or 0.0),
         "final_false_positives": int(final_sc.get("false_positives") or 0),
         "goal_achieved": goal_achieved,
         "stop_reason": stop_reason,
+        "working_pool_audit": working_pool_audit,
         "generations_attempted": len(generations),
         "promoted_generations": promoted_generations,
         "generations": generations,
@@ -369,12 +506,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=HERE.parent)
     parser.add_argument("--methods-base", type=Path, default=METHODS_BASE)
     parser.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json")
+    parser.add_argument("--working-store", type=Path, default=WORKING_METHODS_DEFAULT,
+                        help="Daily working methods pool accumulated by inner_loop (audited/promoted/pruned here)")
+    parser.add_argument("--no-working-store", action="store_true",
+                        help="Ignore daily working_methods.json pool")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="Evaluate the suite once (with rsi-mock enabled by default) without running evolution generations")
     parser.add_argument("--log", type=Path, default=RESOURCES_DIR / "iteration_log.jsonl")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", default="gemini-4-neon-medium")
+    parser.add_argument("--judge-provider", default=None)
+    parser.add_argument("--judge-model", default=None)
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--verify-mock", action="store_true", help="Enable auto_repro dynamic mock verification per PR")
+    parser.add_argument("--max-turns", type=int, default=0)
+    parser.add_argument("--case-ids", default="")
+    parser.add_argument("--no-extra-audit", action="store_true")
+    parser.add_argument("--clean-cache-root", type=Path, default=pr_diff_eval.DEFAULT_CLEAN_CACHE)
+    parser.add_argument("--full-cache-root", type=Path, default=pr_diff_eval.DEFAULT_FULL_CACHE)
+    parser.add_argument("--executor", choices=("auto", "local", "rsimock", "remote_rsimock"), default="auto")
+    parser.add_argument("--verify-mock", dest="verify_mock", action="store_true", default=True,
+                        help="Enable auto_repro dynamic rsi-mock verification per PR (default: enabled)")
+    parser.add_argument("--no-verify-mock", dest="verify_mock", action="store_false",
+                        help="Disable rsi-mock dynamic verification (pure static mode)")
     parser.add_argument("--active-mock-probe", action="store_true", help="Enable Mock-First active probing on high-risk PR diffs even when static review emitted APPROVE")
     parser.add_argument("--remote-mock", help="Remote SSH[:container] for rsi-mock (e.g. server182:gq-vllm-backup)")
     parser.add_argument("--remote-workspace-host", default="/root/gq_workspace")
@@ -411,9 +565,19 @@ def main(argv: list[str] | None = None) -> int:
         upstream=args.upstream,
         min_weekly_quota_pct=args.min_weekly_quota,
         min_5h_quota_pct=args.min_5h_quota,
+        working_store=None if args.no_working_store else args.working_store,
+        eval_only=args.eval_only,
+        executor=args.executor,
+        judge_provider=args.judge_provider,
+        judge_model=args.judge_model,
+        clean_cache_root=args.clean_cache_root,
+        full_cache_root=args.full_cache_root,
+        no_extra_audit=args.no_extra_audit,
+        case_ids=args.case_ids,
+        max_turns=args.max_turns,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0 if summary["goal_achieved"] else 1
+    return 0 if (summary["goal_achieved"] or summary.get("eval_only")) else 1
 
 
 if __name__ == "__main__":
