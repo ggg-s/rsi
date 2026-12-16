@@ -585,15 +585,21 @@ def restore_observations(sources, value):
 def write_checkpoint(path, value):
     if path is None:
         return
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-        temporary = file.name
-        try:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            temporary = file.name
             json.dump(value, file, ensure_ascii=True)
             file.flush()
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            try:
                 os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def _validate_swarm_update(task, field, row, raw, previous, target):
@@ -1094,13 +1100,20 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         if swarm_task:
                             _validate_swarm_update(swarm_task, field, row, raw, previous, repositories["target"])
                         if field == "issues":
-                            if is_pr_diff and row["status"] == "supported" and not row.get("attribution"):
+                            needs_pr_attr = is_pr_diff and (
+                                row["status"] == "supported"
+                                or (
+                                    row["status"] == "blocked"
+                                    and (row.get("blocker") or {}).get("kind") == "runtime_evidence"
+                                )
+                            )
+                            if needs_pr_attr and not row.get("attribution"):
                                 if previous.get("attribution") in ("introduced_by_pr", "amplified_by_pr", "pre_existing"):
                                     row["attribution"] = previous["attribution"]
                                     raw = {**raw, "attribution": previous["attribution"]}
                                 else:
                                     raise ValueError(
-                                        "In PR diff mode, a supported issue must specify attribution: "
+                                        "In PR diff mode, supported and runtime_evidence-blocked issues must specify attribution: "
                                         "introduced_by_pr, amplified_by_pr or pre_existing"
                                     )
                             if previous.get("status") in ("supported", "refuted") and row["status"] == "open":

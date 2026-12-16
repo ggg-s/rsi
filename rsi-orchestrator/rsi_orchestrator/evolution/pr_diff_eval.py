@@ -547,12 +547,31 @@ def _run_one_case(
                     vp = repro.get("verified_report")
                     if vp and Path(vp).is_file():
                         v_rep = json.loads(Path(vp).read_text(encoding="utf-8"))
-                        for row in v_rep.get("issues") or []:
-                            if row.get("status") == "supported" and not row.get("attribution"):
-                                row["attribution"] = "introduced_by_pr"
+                        missing_attr_ids = [
+                            str(row.get("id") or "")
+                            for row in (v_rep.get("issues") or [])
+                            if str(row.get("status") or "").lower() == "supported" and not row.get("attribution")
+                        ]
+                        if missing_attr_ids:
+                            print(
+                                f"[WARN] {cid}: verified report has supported issue(s) missing attribution "
+                                f"(not auto-filled): {missing_attr_ids}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            mock_repro_summary["missing_attribution_ids"] = missing_attr_ids
                         try:
                             from rsi_analysis.inputs.pr_input import build_pr_verdict
-                            v_rep["pr_verdict"] = build_pr_verdict(v_rep.get("issues") or [])
+                            # Only pass properly attributed supported issues as blocking when recomputing PR verdict
+                            strict_issues = [
+                                row
+                                for row in (v_rep.get("issues") or [])
+                                if not (
+                                    str(row.get("status") or "").lower() == "supported"
+                                    and row.get("attribution") not in ("introduced_by_pr", "amplified_by_pr", "pre_existing")
+                                )
+                            ]
+                            v_rep["pr_verdict"] = build_pr_verdict({"issues": strict_issues})
                         except Exception as verdict_exc:
                             print(
                                 f"[WARN] {cid}: build_pr_verdict after mock verify failed: {verdict_exc}",

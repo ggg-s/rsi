@@ -222,3 +222,39 @@ class ReleaseRegressionTests(unittest.TestCase):
         self.assertEqual(res["mock_verify_status"], "error")
         self.assertIn("mock container unreachable", res["mock_verify_error"])
 
+        # Missing attribution in verified_report must NOT be auto-backfilled to introduced_by_pr
+        v_rep_path = self.root / "unattributed_verified.json"
+        v_rep_path.write_text(json.dumps({
+            **fake_report,
+            "review_status": "complete",
+            "issues": [
+                {"id": "B1", "status": "supported", "question": "runtime check needed",
+                 "evidence": [{"path": "vllm/runner.py", "repo": "target"}]}
+            ],
+        }), encoding="utf-8")
+
+        def unattributed_verify_report(**kwargs):
+            return {
+                "verified_report": str(v_rep_path),
+                "confirmed_ids": ["B1"],
+                "refuted_ids": [],
+                "unreachable_ids": [],
+                "inconclusive_ids": [],
+            }
+
+        with patch.object(exam, "_ensure_clean_intro_commit"), \
+                patch.object(exam.subprocess, "run", return_value=proc), \
+                patch("rsi_orchestrator.verification.auto_repro.verify_report", side_effect=unattributed_verify_report):
+            res2 = exam._run_one_case(
+                case, clean_cache_root=self.root, full_cache_root=self.root, out_dir=self.root / "out_no_backfill",
+                provider="chat", model_name="deepseek-flash", max_turns=5, upstream_vllm=None,
+                judge_gt=lambda c, r, act: {"verdict": "SAME_MECHANISM", "matched_issue_ids": ["B1"]},
+                audit_extra=lambda c, r, i: {"verdict": "PLAUSIBLE_EDGE_CASE"},
+                audit_extras_enabled=False, methods_store=self.root / "m.json",
+                verify_mock=True,
+            )
+        self.assertTrue(res2["semantic_hit"])
+        self.assertFalse(res2["strict_hit"])
+        self.assertFalse(res2["strict_gates"]["attribution_ok"])
+        self.assertEqual(res2["mock_repro_summary"].get("missing_attribution_ids"), ["B1"])
+

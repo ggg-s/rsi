@@ -584,7 +584,7 @@ class Repository:
             if path not in self.files or count >= per_file:
                 continue
             counts[path] = count + 1
-            preview = output[match.start(3):min(match.start(3) + 240, match.end(3))]
+            preview = output[match.start(3):min(match.start(3) + 240, match.end(3))].rstrip(b"\r")
             yield {"path": path, "line": int(match[2]), "preview": preview.decode("utf-8", errors="replace")}
 
     def read_file(self, path, start=None, end=None, *, center=None):
@@ -630,7 +630,7 @@ class Repository:
         blob = self.git("cat-file", "blob", ref)
         if b"\0" in blob:
             raise ValueError("Path contains binary data")
-        return blob.decode("utf-8", errors="replace")
+        return blob.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
     def cite(self, reference):
         if not isinstance(reference, dict) or set(reference) != {"read_id", "start", "end"}:

@@ -1277,20 +1277,29 @@ def verify_report(
             v_issue["runtime_note"] = note
             if verdict == "CONFIRMED" and (after_res or {}).get("status") == "NOT_TRIGGERED":
                 v_issue["verified_real_bug"] = True
-                if str(v_issue.get("status") or "").lower() != "supported":
-                    v_issue["status"] = "supported"
-                if verified_report.get("pr_metadata") or "pr_verdict" in verified_report:
-                    if not v_issue.get("attribution"):
-                        v_issue["attribution"] = "introduced_by_pr"
-                    verdict_obj = verified_report.get("pr_verdict")
-                    if not isinstance(verdict_obj, dict):
-                        verdict_obj = {}
-                        verified_report["pr_verdict"] = verdict_obj
-                    verdict_obj["decision"] = "REQUEST_CHANGES"
-                    blocking = list(verdict_obj.get("blocking_issue_ids") or [])
-                    if issue_id not in blocking:
-                        blocking.append(issue_id)
-                    verdict_obj["blocking_issue_ids"] = blocking
+                is_pr_report = bool(verified_report.get("pr_metadata") or "pr_verdict" in verified_report)
+                if is_pr_report:
+                    attr = v_issue.get("attribution")
+                    if attr in ("introduced_by_pr", "amplified_by_pr"):
+                        if str(v_issue.get("status") or "").lower() != "supported":
+                            v_issue["status"] = "supported"
+                        verdict_obj = verified_report.get("pr_verdict")
+                        if not isinstance(verdict_obj, dict):
+                            verdict_obj = {}
+                            verified_report["pr_verdict"] = verdict_obj
+                        verdict_obj["decision"] = "REQUEST_CHANGES"
+                        blocking = list(verdict_obj.get("blocking_issue_ids") or [])
+                        if issue_id not in blocking:
+                            blocking.append(issue_id)
+                        verdict_obj["blocking_issue_ids"] = blocking
+                    elif attr == "pre_existing":
+                        if str(v_issue.get("status") or "").lower() != "supported":
+                            v_issue["status"] = "supported"
+                    else:
+                        v_issue["attribution_error"] = "missing_pr_attribution"
+                else:
+                    if str(v_issue.get("status") or "").lower() != "supported":
+                        v_issue["status"] = "supported"
 
         manifest_rows.append({
             "case_id": case_id,

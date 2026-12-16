@@ -693,6 +693,53 @@ class PRReviewTests(unittest.TestCase):
                 res = pr_input.fetch_pr_checkout({"owner": "o", "repo": "r", "kind": "pr"}, cache_root=root / "locks")
                 self.assertEqual(res, {"ok": True})
 
+            # 5. Windows CRLF git blob normalization & write_checkpoint closed-handle replacement
+            from rsi_analysis.core import convergence
+            from rsi_analysis.inputs.repository import Repository, Sources
+
+            crlf_repo = root / "crlf_repo"
+            crlf_repo.mkdir()
+            subprocess.run(["git", "init", str(crlf_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(crlf_repo), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(crlf_repo), "config", "user.name", "t"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(crlf_repo), "config", "core.autocrlf", "false"], check=True, capture_output=True)
+            (crlf_repo / "worker.py").write_bytes(b"callback()\r\nasync def callback():\r\n    pass\r\n")
+            subprocess.run(["git", "-C", str(crlf_repo), "add", "worker.py"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(crlf_repo), "commit", "-m", "crlf"], check=True, capture_output=True)
+            r_obj = Repository(crlf_repo, "HEAD")
+            rd = r_obj.read_file("worker.py", 1, 2)
+            self.assertEqual(rd["lines"], ["callback()", "async def callback():"])
+            self.assertEqual(Sources(r_obj).cite({"read_id": rd["read_id"], "start": 1, "end": 1})["code"], "callback()")
+
+            open_handles: set[str] = set()
+            real_ntf = convergence.tempfile.NamedTemporaryFile
+
+            class TrackingTmp:
+                def __init__(self, *a, **kw):
+                    self._f = real_ntf(*a, **kw)
+                    open_handles.add(self._f.name)
+
+                def __enter__(self):
+                    self._f.__enter__()
+                    return self._f
+
+                def __exit__(self, *exc):
+                    open_handles.discard(self._f.name)
+                    return self._f.__exit__(*exc)
+
+            real_replace = convergence.os.replace
+
+            def win_strict_replace(src, dst):
+                if src in open_handles:
+                    raise PermissionError("[WinError 32] file is still open during os.replace")
+                return real_replace(src, dst)
+
+            ckpt_file = root / "ckpts" / "state.json"
+            with patch.object(convergence.tempfile, "NamedTemporaryFile", TrackingTmp), \
+                    patch.object(convergence.os, "replace", side_effect=win_strict_replace):
+                convergence.write_checkpoint(ckpt_file, {"ok": 1})
+            self.assertEqual(json.loads(ckpt_file.read_text(encoding="utf-8")), {"ok": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

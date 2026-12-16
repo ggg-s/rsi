@@ -5,6 +5,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -50,7 +51,8 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn("tool_error", result)
 
     def test_search_limits_without_git_grep_max_count(self):
-        paths = [f"part-{i:02}.py" for i in range(10)] + ["part:new\nname.py"]
+        special_name = "part (special) [10].py" if os.name == "nt" else "part:new\nname.py"
+        paths = [f"part-{i:02}.py" for i in range(10)] + [special_name]
         for path in paths:
             (self.path / path).write_text("tokenizer\ntoken = 1\ntoken = 2\ntoken = 3\ntoken = 4\n")
         self.git("add", "--", *paths)

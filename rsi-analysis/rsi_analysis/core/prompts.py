@@ -32,7 +32,7 @@ PR_DIFF_DIRECTIVE = (
     "or polymorphic subclasses directly involved in the modified contract) — do NOT fan out across dozens "
     "of peripheral unchanged files. When `time_budget_status` signals >65% budget elapsed, immediately stop "
     "peripheral exploration, finish any unread changed runtime files, and decide all open issues.\n"
-    "2. Compare target against baseline to attribute every supported issue accurately via REQUIRED "
+    "2. Compare target against baseline to attribute every supported (and any runtime_evidence-blocked) issue accurately via REQUIRED "
     "attribution: 'introduced_by_pr', 'amplified_by_pr', or 'pre_existing' (never omit attribution in PR diff mode).\n"
     "3. Prioritize PR regression hazards: broken caller/consumer contracts or signatures, "
     "asymmetric null/cleanup/rollback guards on new branches, boundary/edge-case regressions, "
