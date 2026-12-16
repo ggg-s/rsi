@@ -521,7 +521,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                             previous_release=previous_release,
                             community=community,
                             library=library,
-                            max_seconds=max_seconds,
+                            max_seconds=per_shard_seconds,
                             max_stagnant_rounds=max_stagnant_rounds,
                             checkpoint=shard_ckpt,
                             resume=False,
@@ -542,6 +542,11 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                 else:
                     target_workers = 4
                 max_shard_workers = max(1, min(len(clusters), target_workers))
+                per_shard_seconds = max_seconds
+                if max_seconds and max_seconds > 0:
+                    waves = max(1, (len(clusters) + max_shard_workers - 1) // max_shard_workers)
+                    critic_reserve = min(180, max_seconds // 5) if enable_critic else 0
+                    per_shard_seconds = max(120, (max_seconds - critic_reserve) // waves)
                 with ThreadPoolExecutor(max_workers=max_shard_workers) as pool:
                     shard_results = list(pool.map(_run_shard, clusters))
                 merged = merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
@@ -1248,11 +1253,14 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
                          reasoning_effort=args.reasoning_effort)
 
     model = make_model()
-    scenario = text_field(args.scenario, "scenario") if args.scenario is not None else None
+    raw_scenario = args.scenario
+    if isinstance(raw_scenario, str) and raw_scenario.startswith("@"):
+        raw_scenario = Path(raw_scenario[1:]).read_text(encoding="utf-8", errors="replace").strip()
+    scenario = text_field(raw_scenario, "scenario", max_length=16000) if raw_scenario is not None else None
     raw_symptom = getattr(args, "symptom", None)
     if isinstance(raw_symptom, str) and raw_symptom.startswith("@"):
         raw_symptom = Path(raw_symptom[1:]).read_text(encoding="utf-8", errors="replace").strip()
-    symptom = text_field(raw_symptom, "symptom") if raw_symptom else None
+    symptom = text_field(raw_symptom, "symptom", max_length=16000) if raw_symptom else None
     library = MethodLibrary(RESOURCES_DIR / "methods.json", args.methods_store)
     community = Community(args.community_repo or DEFAULT_REPOSITORIES, args.community_budget,
                           args.community == "online", public_queries=args.community_public_queries)

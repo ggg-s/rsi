@@ -95,9 +95,9 @@ def phase_guide(phase):
     return {"handoff_question": question, "suggested_method_ids": methods}
 
 
-def text_field(value, name):
-    if not isinstance(value, str) or not value.strip() or len(value) > 4000:
-        raise ValueError(f"{name} must be non-empty text up to 4000 characters")
+def text_field(value, name, max_length=4000):
+    if not isinstance(value, str) or not value.strip() or len(value) > max_length:
+        raise ValueError(f"{name} must be non-empty text up to {max_length} characters")
     return value.strip()
 
 

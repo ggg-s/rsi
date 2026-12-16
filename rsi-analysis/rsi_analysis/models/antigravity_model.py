@@ -233,6 +233,7 @@ class AntigravityModel:
             marker in haystack
             for marker in (
                 "eligibility check failed",
+                "is not recognized as a",
                 ": eof",
                 "unexpected eof",
                 "connection reset by peer",

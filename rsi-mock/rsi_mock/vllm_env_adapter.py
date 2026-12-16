@@ -83,6 +83,14 @@ def detect_required_vllm_spec(pr_repo: Path) -> dict[str, Any]:
         if vllm_commit and vllm_version and torch_version:
             break
 
+    if not vllm_version and (pr_repo / "patches").is_dir():
+        for patch_file in sorted((pr_repo / "patches").glob("*.patch"))[:16]:
+            m_patch = re.search(r"vllm-v?(\d+\.\d+\.\d+(?:rc\d+|a\d+|b\d+)?)", patch_file.name, re.I)
+            if m_patch:
+                vllm_version = m_patch.group(1)
+                sources.append(str(patch_file.relative_to(pr_repo)))
+                break
+
     return {
         "vllm_commit": vllm_commit,
         "vllm_version": vllm_version,

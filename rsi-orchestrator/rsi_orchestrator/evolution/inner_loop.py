@@ -81,12 +81,15 @@ def _default_run_analysis(
     symptom: str | None = None,
     symptom_log: Path | None = None,
     community: str = "off",
-    timeout: int = 1800,
+    max_seconds: int = 1500,
+    timeout: int = 2400,
 ) -> Path:
     """Invoke `main.py` as a subprocess and write its JSON report to `report_out`."""
     ckpt_path = report_out.with_suffix(".ckpt.json")
     if ckpt_path.exists():
         ckpt_path.unlink()
+    eff_max_seconds = max(120, int(max_seconds)) if max_seconds and max_seconds > 0 else max(120, int(timeout * 0.65))
+    eff_timeout = max(int(timeout), eff_max_seconds + 600)
     cmd = [
         sys.executable,
         str(analysis_main),
@@ -99,6 +102,8 @@ def _default_run_analysis(
         community,
         "--checkpoint",
         str(ckpt_path),
+        "--max-seconds",
+        str(eff_max_seconds),
     ]
     if model_name:
         cmd.extend(["--model", model_name])
@@ -120,7 +125,7 @@ def _default_run_analysis(
         cmd.extend(["--symptom-log", str(symptom_log)])
 
     print(f"[inner_loop] running main.py -> {report_out.name} (ckpt={ckpt_path.name})", file=sys.stderr, flush=True)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
     if proc.returncode != 0:
         raise RuntimeError(
             f"main.py failed (rc={proc.returncode}):\n"
@@ -135,7 +140,7 @@ def _default_run_analysis(
 
 def run_inner_loop(
     *,
-    target_repo: Path,
+    target_repo: Path | str,
     work_dir: Path,
     target_name: str | None = None,
     methods_base: Path = METHODS_BASE,
@@ -175,15 +180,32 @@ def run_inner_loop(
     code_proposer=None,
     repo_root: Path | None = None,
 ) -> dict:
-    """Execute the full inner-loop self-iteration cycle on a single local codebase."""
+    """Execute the full inner-loop self-iteration cycle on a local codebase or remote GitHub PR URL."""
     work_dir.mkdir(parents=True, exist_ok=True)
-    target_label = target_name or target_repo.name
+    from rsi_analysis.inputs.pr_input import fetch_pr_checkout, parse_pr_spec
+
+    pr_spec = parse_pr_spec(target_repo)
+    if pr_spec is not None:
+        print(f"[inner_loop] fetching remote PR/diff target: {target_repo}", file=sys.stderr, flush=True)
+        fetched = fetch_pr_checkout(pr_spec)
+        resolved_repo = Path(fetched["repo_path"])
+        base_ref = base_ref or fetched["base"]
+        target_ref = target_ref or fetched["ref"]
+        default_label = (
+            f"{pr_spec['repo']}-pr-{pr_spec['number']}"
+            if pr_spec.get("number") is not None
+            else pr_spec["repo"]
+        )
+        target_label = target_name or default_label
+    else:
+        resolved_repo = Path(target_repo)
+        target_label = target_name or resolved_repo.name
 
     def _run_analyzer(store: Path, out_file: Path, analysis_main: Path = ANALYSIS_MAIN) -> Path:
         if analyzer is not None:
-            return analyzer(target_repo, store, out_file)
+            return analyzer(resolved_repo, store, out_file)
         return _default_run_analysis(
-            target_repo=target_repo,
+            target_repo=resolved_repo,
             methods_store=store,
             report_out=out_file,
             analysis_main=analysis_main,
@@ -237,7 +259,7 @@ def run_inner_loop(
         repro = verify_report(
             register_probes=bool(working_store is not None and not is_eval_only),
             report_path=baseline_report,
-            target_repo=target_repo,
+            target_repo=resolved_repo,
             out_dir=round_dir / "repro",
             target_name=target_label,
             executor=executor,
@@ -249,6 +271,9 @@ def run_inner_loop(
             model_name=model_name,
             reasoning_effort=reasoning_effort,
             max_attempts=max_repro_attempts,
+            active_mock_probe=bool(base_ref or previous_release),
+            base_sha=base_ref or previous_release,
+            head_sha=target_ref,
             mock_runtime_pkgs=mock_runtime_pkgs,
             mock_hardening_root=mock_hardening_root,
             vllm_src=vllm_src,
@@ -509,7 +534,7 @@ def run_inner_loop(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inner-loop RSI self-iteration orchestrator for a single local codebase")
-    parser.add_argument("target_repo", type=Path, help="Local codebase or git repository to analyze and self-iterate on")
+    parser.add_argument("target_repo", help="Local codebase/git repository OR GitHub PR/compare/branch URL")
     parser.add_argument("--work-dir", type=Path, required=True, help="Workspace directory for round artifacts and summary")
     parser.add_argument("--target", help="Optional target label in manifest.tsv (defaults to target_repo basename)")
     parser.add_argument("--methods-base", type=Path, default=METHODS_BASE)

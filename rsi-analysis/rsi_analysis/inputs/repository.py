@@ -112,6 +112,23 @@ def _extract_pinned_upstream_refs(target_path, target_commit) -> list[str]:
                     pins.append(cand)
                     if not cand.startswith("v") and re.match(r"^\d+\.\d+\.\d+", cand):
                         pins.append("v" + cand)
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", str(target_path), "ls-tree", "--name-only", str(target_commit), "patches/"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if ls_proc.returncode == 0 and ls_proc.stdout:
+            for line in ls_proc.stdout.splitlines():
+                m_patch = re.search(r"(?:vllm|sglang)-v?(\d+\.\d+\.\d+(?:rc\d+|a\d+|b\d+)?)", line, re.I)
+                if m_patch:
+                    ver = m_patch.group(1)
+                    for tag in (f"v{ver}", ver):
+                        if tag not in pins:
+                            pins.append(tag)
+    except (OSError, subprocess.SubprocessError):
+        pass
     return pins
 
 
