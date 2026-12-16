@@ -223,6 +223,19 @@ class PRReviewTests(unittest.TestCase):
             attn_ctx = next(c for c in seen_shards if c.get("shard_scope", {}).get("subsystem") == "pkg/attn")
             self.assertEqual(len(attn_ctx["changed_paths"]), 4)
             self.assertNotIn("untouched_external_consumers", attn_ctx)
+            from rsi_analysis.core.lifecycle import ALL_PHASES
+            owners = report["pr_sharding"]["phase_owners"]
+            self.assertEqual(set(owners), set(ALL_PHASES))
+            self.assertEqual(len(set(owners.values())), 2)
+            for ctx in seen_shards:
+                scope = ctx["shard_scope"]
+                self.assertEqual(scope["phase_owners"], owners)
+                self.assertEqual(set(ctx["active_phases"]),
+                                 {ph for ph, owner in owners.items() if owner == scope["shard_id"]})
+                self.assertTrue(scope["boundary_paths"])
+            self.assertEqual(len(report["coverage"]), 9)
+            self.assertEqual(report["review_status"], "partial")
+            self.assertNotEqual(report["pr_verdict"]["decision"], "APPROVE")
 
     def test_pr_diff_unread_changed_runtime_file_gate_and_status(self):
         from rsi_analysis.core.convergence import _is_runtime_changed_path, investigate

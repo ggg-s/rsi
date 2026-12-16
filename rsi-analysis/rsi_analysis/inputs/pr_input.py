@@ -271,6 +271,17 @@ def _fetch_pr_checkout_locked(spec: dict, root: Path, owner: str, repo: str, kin
     raise ValueError(f"Unsupported remote spec kind: {kind!r}")
 
 
+def effective_issue_status(row: dict) -> str:
+    """Keep the original investigation result available for retries and verification."""
+    verdict = (row.get("critic_review") or {}).get("verdict")
+    if verdict == "DUPLICATE":
+        return "duplicate"
+    if row.get("status") == "supported" and verdict == "DOWNGRADE_NEEDS_VERIFY":
+        if row.get("runtime_verdict") != "CONFIRMED":
+            return "open"
+    return row.get("status", "open")
+
+
 def build_pr_verdict(report: dict) -> dict:
     """Derive an actionable PR stability verdict from an rsi-analysis pr_diff report."""
     issues = report.get("issues") or []
@@ -281,7 +292,7 @@ def build_pr_verdict(report: dict) -> dict:
 
     for row in issues:
         iid = str(row.get("id") or "")
-        status = row.get("status")
+        status = effective_issue_status(row)
         attribution = row.get("attribution")
         if status == "supported":
             if attribution == "pre_existing":
@@ -308,6 +319,10 @@ def build_pr_verdict(report: dict) -> dict:
             f"No confirmed blocking defect yet, but {len(needs_verify)} PR-scoped item(s) require dynamic/mock "
             f"verification ({', '.join(needs_verify)})."
         )
+    elif (report.get("review_status") == "partial" or report.get("critic_status") == "partial"
+          or report.get("investigation_status") in ("interrupted", "partial")):
+        decision = "NEEDS_DYNAMIC_VERIFY"
+        summary = "Review incomplete. Resolve outstanding coverage or review gaps before approval."
     else:
         decision = "APPROVE"
         summary = "No PR-introduced stability regression found across inspected changed paths and call chains."

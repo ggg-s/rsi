@@ -709,9 +709,13 @@ def run_experiment(
                 vllm_src=effective_vllm_src, **args,
             )
 
-        before = run_phase("before_fix")
+        # A failed overlay means this is not the requested runtime. Do not run
+        # either phase against the fallback checkout or apply the proposed fix.
+        skew = (env_adapt or {}).get("in_repo_patch_skew")
+        before = ({"status": "INCONCLUSIVE", "detail": f"ENV_MISMATCH: {skew}", "skipped": True}
+                  if skew else run_phase("before_fix"))
         after = patch_error = None
-        if fix_patch is not None:
+        if fix_patch is not None and not skew:
             applied_ok, apply_err = _apply_fix_patch(work_repo, fix_patch)
             if applied_ok:
                 after = run_phase("after_fix")

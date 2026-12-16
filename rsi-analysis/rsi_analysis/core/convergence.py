@@ -627,7 +627,7 @@ def _validate_swarm_update(task, field, row, raw, previous, target):
 
 
 def investigate(sources, model, prompt, context, inspect, *, call_limit=None, max_seconds=None,
-                max_stagnant_rounds=None, checkpoint=None, resume=False):
+                max_stagnant_rounds=None, checkpoint=None, resume=False, issue_claims=None):
     """The model leads discovery. The controller checks closure and preserves interruptions."""
     started = time.monotonic()
     issues, coverage, saved = {}, {}, {"issues": {}, "coverage": {}}
@@ -635,6 +635,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     fingerprints = {name: repo.commit for name, repo in repositories.items()}
     scope = {key: context.get(key) for key in ("scenario", "scope", "comparison")}
     swarm_task = context.get("swarm_task")
+    shard = context.get("shard_scope")
+    participant = shard or swarm_task
+    if shard:
+        scope["shard_scope"] = shard
     active_phases = list(context.get("active_phases") or LIFECYCLE_PHASES)
     if swarm_task and swarm_task["kind"] == "handoff":
         active_phases = []
@@ -954,6 +958,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                               for name, repo in repositories.items() if name != "baseline"
                               for rid, window in repo.reads.items()],
             "work_observations": observations.get(memory_key, [])}
+        if participant and issue_claims is not None:
+            payload["peer_issues"] = issue_claims.peers(participant["shard_id"])
         selected = coverage.get(focus.get("id"), {}) if focus["kind"] == "phase" else issues.get(focus.get("id"), {})
         payload.update(focus_evidence(sources, focus, selected, work_history, payload["shared_evidence"]))
         payload["work_evidence"] = [evidence_excerpt(sources, ref["read_id"], ref["start"], ref["end"])
@@ -1097,6 +1103,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         )
                         key = row["id"] if field == "issues" else row["phase"]
                         previous = state.get(key, {})
+                        if shard and row["phase"] not in active_phases:
+                            owner = shard["phase_owners"].get(row["phase"])
+                            raise ValueError(f"{row['phase']} belongs to {owner}. Only update {active_phases}")
                         if swarm_task:
                             _validate_swarm_update(swarm_task, field, row, raw, previous, repositories["target"])
                         if field == "issues":
@@ -1135,6 +1144,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         record_delta = (previous.get("status") != row["status"] or
                                         bool(new_evidence - previous_evidence) or
                                         previous.get("blocker") != row.get("blocker"))
+                        if field == "issues" and participant and issue_claims is not None:
+                            peer = issue_claims.publish(participant["shard_id"], row)
+                            if peer:
+                                work_entry.setdefault("shared_with", []).append(peer)
+                                continue
                         changed |= record_delta
                         state_changed |= record_delta
                         state[key] = row

@@ -36,29 +36,12 @@ HERE = PROJECT_DIR
 
 _DIFF_FILE_RE = re.compile(r"^\+\+\+\s+(?:b/)?(\S+)")
 _DIFF_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
-_IDENT_STOPWORDS = frozenset({
-    "active", "after", "before", "blocked", "call", "check", "code", "confirmed",
-    "decode", "default", "does", "error", "execution", "fail", "failed", "failure",
-    "false", "file", "from", "handoff", "ingress", "into", "issue", "line", "mock",
-    "mode", "none", "null", "open", "parity", "path", "phase", "prefill", "probe",
-    "rank", "replica", "request", "response", "review", "runtime", "scheduling",
-    "step", "supported", "sync", "that", "this", "transfer", "true", "verify",
-    "when", "with",
-})
 
 
 def _norm_anchor_path(raw: str) -> str:
-    p = raw.strip().replace("\\", "/")
-    for prefix in ("./", "a/", "b/"):
-        if p.startswith(prefix):
-            p = p[len(prefix):]
-    return p.lstrip("/")
-
-
-def _paths_match(p1: str, p2: str) -> bool:
-    if not p1 or not p2:
-        return False
-    return p1 == p2 or p1.endswith("/" + p2) or p2.endswith("/" + p1)
+    # Only strip a literal "./". Directory names a/ and b/ are valid in the
+    # snapshot; diff-side prefixes are consumed by _DIFF_FILE_RE.
+    return raw.strip().replace("\\", "/").removeprefix("./")
 
 
 def _parse_patch_hunk_ranges(patch_text: str) -> list[tuple[str, int, int]]:
@@ -90,7 +73,7 @@ def _extract_issue_line_ranges(issue: dict) -> list[tuple[str, int, int]]:
             if isinstance(edge, dict) and isinstance(edge.get("evidence"), dict):
                 refs.append(edge["evidence"])
     for ref in refs:
-        if not isinstance(ref, dict) or not ref.get("path"):
+        if not isinstance(ref, dict) or not ref.get("path") or (ref.get("repo") or "target") != "target":
             continue
         raw_s = ref.get("start") if ref.get("start") is not None else ref.get("start_line")
         if not isinstance(raw_s, int) or isinstance(raw_s, bool) or raw_s < 1:
@@ -101,19 +84,26 @@ def _extract_issue_line_ranges(issue: dict) -> list[tuple[str, int, int]]:
     return out
 
 
-def _extract_issue_identifiers(issue: dict) -> set[str]:
-    chunks = [
-        str(issue.get(k) or "")
-        for k in ("resource", "initial_resource", "question", "initial_question", "anchor")
-    ]
-    cc = issue.get("call_chain")
-    if isinstance(cc, dict):
-        chunks.append(str(cc.get("resource") or ""))
-    tokens = {
-        tok.lower()
-        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", " ".join(chunks))
-    }
-    return {t for t in tokens if t not in _IDENT_STOPWORDS and not t.endswith(".py")}
+def _same_failure(reference: dict, candidate: dict) -> bool:
+    """Require an independent defect identity. Paths, code and entry names are not symptoms."""
+    def norm(row, key):
+        value = row.get("initial_" + key) or row.get(key)
+        return " ".join(value.casefold().split()) if isinstance(value, str) else ""
+
+    if reference.get("probe_category"):
+        # Active probes have a synthetic title and generic phase. Only the
+        # observed symptom is evidence of which failure actually occurred.
+        if reference.get("runtime_verdict") != "CONFIRMED":
+            return False
+        symptom = norm(reference, "observation")
+        return len(symptom) >= 8 and any(
+            symptom == norm(candidate, field) for field in ("question", "observation", "decision")
+        )
+    if any(norm(reference, key) != norm(candidate, key)
+           for key in ("phase", "resource", "configuration")):
+        return False
+    question = norm(reference, "question")
+    return bool(question and question == norm(candidate, "question"))
 
 
 def _critic_blocks_supported(row: dict) -> bool:
@@ -135,144 +125,43 @@ def _align_unmatched_by_code_anchors(
     manifest_rows_by_fid: dict[str, dict],
     manifest_dir: Path,
 ) -> None:
-    """Pass-2 objective code-anchor alignment for active-probe (M*) or reworded static issues."""
-    claimed_ids = {id(v) for v in aligned.values()}
-    unclaimed = [(idx, iss) for idx, iss in enumerate(candidate_issues) if id(iss) not in claimed_ids]
-    if not unmatched_fids or not unclaimed:
-        return
-
-    cand_info: dict[int, tuple[list[tuple[str, int, int]], str, set[str]]] = {}
-    for idx, cand in unclaimed:
-        c_ranges = _extract_issue_line_ranges(cand)
-        if not c_ranges:
-            continue
-        blob_parts = [
-            str(cand.get(k) or "")
-            for k in ("question", "observation", "decision", "resource", "anchor")
-        ]
-        for ev in cand.get("evidence") or []:
-            if isinstance(ev, dict) and ev.get("code"):
-                blob_parts.append(str(ev["code"]))
-        cand_info[idx] = (
-            c_ranges,
-            " ".join(blob_parts).lower(),
-            _extract_issue_identifiers(cand),
-        )
-    if not cand_info:
-        return
-
-    pair_scores: dict[tuple[str, int], tuple[int, int, int, int, int]] = {}
+    """Match moved citations and verified probes only on unique, corroborated edges."""
+    claimed = {id(v) for v in aligned.values()}
+    candidates = [(idx, row, _extract_issue_line_ranges(row))
+                  for idx, row in enumerate(candidate_issues) if id(row) not in claimed]
+    matches = {}
     for fid in unmatched_fids:
-        anchor_ranges: list[tuple[str, int, int]] = []
-        anchor_paths: set[str] = set()
-        entry_symbols: set[str] = set()
-        ref_idents: set[str] = set()
-
-        ref_iss = ref_issues_by_id.get(fid)
-        if isinstance(ref_iss, dict):
-            anchor_ranges.extend(_extract_issue_line_ranges(ref_iss))
-            for ev in ref_iss.get("evidence") or []:
-                if isinstance(ev, dict) and ev.get("path"):
-                    anchor_paths.add(_norm_anchor_path(str(ev["path"])))
-            ref_idents |= _extract_issue_identifiers(ref_iss)
-
-        mrow = manifest_rows_by_fid.get(fid) or {}
-        case_id = str(mrow.get("case_id") or "").strip()
-        if case_id:
+        ref = ref_issues_by_id.get(fid)
+        if not ref:
+            continue
+        ranges = _extract_issue_line_ranges(ref)
+        # Only an active probe with no line information may source locations
+        # from its independently executed fix. Never widen a static citation.
+        if not ranges and ref.get("probe_category"):
+            case_id = str((manifest_rows_by_fid.get(fid) or {}).get("case_id") or "")
+            if not case_id or Path(case_id).name != case_id or case_id in (".", ".."):
+                continue
+            paths = {_norm_anchor_path(ev["path"]) for ev in ref.get("evidence") or []
+                     if isinstance(ev, dict) and ev.get("path") and (ev.get("repo") or "target") == "target"}
             patch_file = manifest_dir / "cases" / case_id / "fix.patch"
-            if patch_file.is_file():
-                try:
-                    for p_path, p_lo, p_hi in _parse_patch_hunk_ranges(
-                        patch_file.read_text(encoding="utf-8", errors="replace")
-                    ):
-                        anchor_ranges.append((p_path, p_lo, p_hi))
-                        anchor_paths.add(p_path)
-                except OSError:
-                    pass
+            try:
+                ranges = [r for r in _parse_patch_hunk_ranges(patch_file.read_text(encoding="utf-8"))
+                          if r[0] in paths]
+            except (OSError, UnicodeError):
+                continue
+        for idx, cand, citations in candidates:
+            if not _same_failure(ref, cand):
+                continue
+            if any(p == q and lo <= end and start <= hi
+                   for p, lo, hi in ranges for q, start, end in citations):
+                matches.setdefault(fid, []).append(idx)
 
-        raw_entry = re.sub(r"^L[1-4]:", "", str(mrow.get("entry") or "").strip()).strip()
-        if raw_entry and raw_entry != "unknown":
-            if ".py" in raw_entry:
-                epath, _, esym = raw_entry.partition(":")
-                norm_ep = _norm_anchor_path(epath)
-                if norm_ep:
-                    anchor_paths.add(norm_ep)
-                esym = esym.strip()
-                if esym.isdigit() and int(esym) >= 1:
-                    anchor_ranges.append((norm_ep, int(esym), int(esym)))
-                elif esym:
-                    last_sym = esym.split(".")[-1].strip().lower()
-                    if len(last_sym) >= 4 and last_sym not in _IDENT_STOPWORDS:
-                        entry_symbols.add(last_sym)
-            elif "." in raw_entry and "/" not in raw_entry:
-                parts = [p.strip() for p in raw_entry.split(".") if p.strip()]
-                if len(parts) >= 2:
-                    last_sym = parts[-1].lower()
-                    if len(last_sym) >= 4 and last_sym not in _IDENT_STOPWORDS:
-                        entry_symbols.add(last_sym)
-                    for cut in range(len(parts) - 1, 0, -1):
-                        anchor_paths.add("/".join(parts[:cut]) + ".py")
-
-        for idx, (c_ranges, c_blob, c_idents) in cand_info.items():
-            sym_hits = sum(
-                1 for sym in entry_symbols
-                if re.search(r"(?<![a-z0-9_])" + re.escape(sym) + r"(?![a-z0-9_])", c_blob)
-            )
-            shared_idents = len((entry_symbols | ref_idents) & c_idents)
-            if anchor_ranges:
-                best_overlap = -1
-                best_dist = 10**9
-                for c_path, c_lo, c_hi in c_ranges:
-                    for a_path, a_lo, a_hi in anchor_ranges:
-                        if not _paths_match(c_path, a_path):
-                            continue
-                        ov = max(0, min(c_hi, a_hi) - max(c_lo, a_lo) + 1)
-                        dist = 0 if ov > 0 else min(abs(c_lo - a_hi), abs(a_lo - c_hi))
-                        if (ov, -dist) > (best_overlap, -best_dist):
-                            best_overlap = ov
-                            best_dist = dist
-                if best_overlap > 0:
-                    pair_scores[(fid, idx)] = (2, best_overlap, sym_hits, shared_idents, 0)
-                elif best_overlap == 0 and best_dist <= 15 and (sym_hits > 0 or shared_idents > 0):
-                    pair_scores[(fid, idx)] = (1, 0, sym_hits, shared_idents, -best_dist)
-            elif anchor_paths and (entry_symbols or ref_idents):
-                path_ok = any(
-                    _paths_match(c_path, a_path)
-                    for c_path, _, _ in c_ranges
-                    for a_path in anchor_paths
-                )
-                if path_ok and (sym_hits > 0 or shared_idents >= 2):
-                    pair_scores[(fid, idx)] = (1, 0, sym_hits, shared_idents, 0)
-
-    rem_fids = set(unmatched_fids)
-    rem_cands = set(cand_info.keys())
-    while True:
-        active = {
-            pair: sc for pair, sc in pair_scores.items()
-            if pair[0] in rem_fids and pair[1] in rem_cands
-        }
-        if not active:
-            break
-        top_score = max(active.values())
-        top_pairs = [pair for pair, sc in active.items() if sc == top_score]
-        fid_counts = Counter(f for f, _ in top_pairs)
-        cand_counts = Counter(c for _, c in top_pairs)
-        progressed = False
-        for f, c in top_pairs:
-            if fid_counts[f] > 1 or cand_counts[c] > 1:
-                # Conservative tie rejection on ambiguous multi-match
-                if fid_counts[f] > 1:
-                    rem_fids.discard(f)
-                if cand_counts[c] > 1:
-                    rem_cands.discard(c)
-                progressed = True
-            else:
-                aligned[f] = candidate_issues[c]
-                rem_fids.discard(f)
-                rem_cands.discard(c)
-                progressed = True
-        if not progressed:
-            break
+    # Don't break ties using span length. A broad evidence window should not
+    # beat a specific one or get credit for two distinct verified defects.
+    uses = Counter(idx for indexes in matches.values() for idx in indexes)
+    for fid, indexes in matches.items():
+        if len(indexes) == 1 and uses[indexes[0]] == 1:
+            aligned[fid] = candidate_issues[indexes[0]]
 
 
 def score_run(
@@ -334,6 +223,9 @@ def score_run(
             if verified_report is not None and verified_report.is_file():
                 try:
                     v_doc = json.loads(verified_report.read_text(encoding="utf-8"))
+                    if revisions(v_doc) != revisions(reference):
+                        mismatch = True
+                        v_doc = {}
                     for i in v_doc.get("issues") or []:
                         if isinstance(i, dict) and i.get("id"):
                             ref_issues_by_id.setdefault(str(i["id"]).strip(), i)
@@ -356,6 +248,9 @@ def score_run(
     missed = [fid for fid in confirmed_set if fid not in supported_ids]
     false_positives = [fid for fid in negative_set if fid in supported_ids]
 
+    critic = report.get("critic_summary") or {}
+    incomplete = (report.get("critic_status") == "partial" or critic.get("unreviewed") or critic.get("error")
+                  or any((i.get("critic_review") or {}).get("incomplete") for i in issues))
     usage = (report.get("model_usage") or {}).get("current_run") or {}
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     cache_hits = int(usage.get("prompt_cache_hit_tokens") or 0)
@@ -367,7 +262,7 @@ def score_run(
         "manifest": str(manifest_path),
         "target": target,
         "investigation_status": report.get("investigation_status"),
-        "review_status": report.get("review_status", "complete"),
+        "review_status": "partial" if incomplete else report.get("review_status", "complete"),
         "snapshot_mismatch": mismatch,
         "interruption_reason": report.get("interruption_reason"),
         "rounds": int(report.get("model_rounds") or 0),
@@ -377,6 +272,8 @@ def score_run(
         "cache_hit_rate": cache_hit_rate,
         "issues_summary": report.get("issue_summary") or {},
         "confirmed_total": len(confirmed_set),
+        "confirmed_ids": confirmed_set,
+        "negative_ids": negative_set,
         "confirmed_hits": len(hits),
         "hit_ids": hits,
         "missed_confirmed": missed,
@@ -1432,6 +1329,20 @@ def evaluate_gate(
         if baseline_score is not None:
             base_hits = int(baseline_score.get("confirmed_hits") or 0)
             cand_hits = int(candidate_score.get("confirmed_hits") or 0)
+            if (baseline_score.get("investigation_status", "converged") != "converged"
+                    or baseline_score.get("review_status", "complete") != "complete"
+                    or baseline_score.get("snapshot_mismatch")):
+                reasons.append("Incomplete baseline analysis")
+            for field in ("confirmed_ids", "negative_ids"):
+                if set(baseline_score.get(field, [])) != set(candidate_score.get(field, [])):
+                    reasons.append(f"Evaluation labels changed: {field}")
+            for label, score, total in (("baseline", baseline_score, base_hits),
+                                        ("candidate", candidate_score, cand_hits)):
+                ids = score.get("hit_ids") or []
+                if len(ids) != total or len(set(ids)) != total:
+                    reasons.append(f"Inconsistent {label} hit identities")
+                if "confirmed_ids" in score and not set(ids) <= set(score["confirmed_ids"]):
+                    reasons.append(f"Unverified {label} hit identities")
             if not set(baseline_score.get("hit_ids", [])) <= set(candidate_score.get("hit_ids", [])):
                 reasons.append("Previously confirmed finding lost")
             if cand_hits < base_hits:

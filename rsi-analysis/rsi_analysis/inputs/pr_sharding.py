@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
+from threading import Lock
 
 from rsi_analysis.core.method_library import merge_method_proposals
-from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
+from rsi_analysis.core.lifecycle import ALL_PHASES
 from rsi_analysis.inputs.paths import SOURCE_EXTENSIONS, SOURCE_GLOBS, is_source_file, site_score
 from rsi_analysis.inputs.pr_input import build_pr_verdict
 
@@ -222,13 +223,75 @@ def cluster_pr_paths(
     ]
 
 
+def issue_scope(row):
+    return tuple(" ".join(str(row.get("initial_" + key) or row.get(key) or "").split())
+                 for key in ("question", "resource", "configuration"))
+
+
+def _sites(row):
+    return {(ev.get("repo") or "target", ev["path"], ev["start"], ev["end"])
+            for ev in row.get("evidence") or [] if ev.get("path")
+            and isinstance(ev.get("start"), int) and isinstance(ev.get("end"), int)}
+
+
+class IssueClaims:
+    """Per-analysis registry. Never share snapshot-local read IDs across workers."""
+    def __init__(self):
+        self._lock = Lock()
+        self._rows = {}
+
+    def publish(self, shard, row):
+        key = (shard, row["id"])
+        scope = issue_scope(row)
+        sites = _sites(row)
+        with self._lock:
+            # Suppress only a new repeat with no additional evidence. Let
+            # independent decisions reach the merger, especially contradictions.
+            if (key not in self._rows and row["status"] == "open" and scope[0] and sites
+                    and not row.get("handoff_phase")):
+                for (owner, local_id), peer in self._rows.items():
+                    if owner != shard and peer["scope"] == scope and sites <= peer["sites"]:
+                        return {"owner": owner, "id": local_id}
+            self._rows[key] = {"scope": scope, "sites": sites, "status": row["status"]}
+
+    def peers(self, shard):
+        with self._lock:
+            return [{"owner": owner, "id": iid, "question": row["scope"][0][:240],
+                     "status": row["status"], "sites": sorted(row["sites"])[:3]}
+                    for (owner, iid), row in self._rows.items() if owner != shard][-24:]
+
+
+def _related_dispute(left, right):
+    """Route a paraphrased open question and counterexample to ONE pending review.
+
+    Require two independent overlapping source locations and a distinctive
+    common phrase. This never promotes, refutes or scores either assertion.
+    """
+    if {left["status"], right["status"]} != {"open", "refuted"}:
+        return False
+    if left.get("shard_id") == right.get("shard_id"):
+        return False
+    common = {(repo, path) for repo, path, lo, hi in _sites(left)
+              for repo2, path2, start, end in _sites(right)
+              if (repo, path) == (repo2, path2) and lo <= end and start <= hi}
+    if len(common) < 2:
+        return False
+    def phrases(row):
+        tokens = re.findall(r"[\u4e00-\u9fff]|[a-z0-9_]+", issue_scope(row)[0].casefold())
+        return {tuple(tokens[i:i + 12]) for i in range(len(tokens) - 11)}
+    return bool(phrases(left) & phrases(right))
+
+
 def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: dict | None = None) -> dict:
     """Merge parallel shard reports into a single unified pr_diff report and pr_verdict."""
     merged_issues: list[dict] = []
-    seen_issue_keys: set[tuple[str, str, str]] = set()
+    by_scope = {}
+    owners = {}
     next_id = 1
 
-    phase_rank = {"checked": 3, "blocked": 2, "not_applicable": 1, "open": 0, "unexamined": -1}
+    # In reports from older workers, several shards can own the same phase.
+    # A positive result cannot hide an unexamined or blocked branch.
+    phase_rank = {"not_applicable": 0, "checked": 1, "open": 2, "unexamined": 3, "blocked": 4}
     merged_coverage: dict[str, dict] = {}
     inspected_target: set[str] = set()
     inspected_upstream: set[str] = set()
@@ -255,27 +318,40 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         inspected_target.update((rep.get("inspected_sources") or {}).get("target") or [])
         inspected_upstream.update((rep.get("inspected_sources") or {}).get("upstream") or [])
 
+        assigned = shard.get("required_phases")
+        for phase in assigned or []:
+            if phase in owners:
+                raise ValueError(f"Duplicate PR phase assignment: {phase}")
+            owners[phase] = shard_id
         for cov in rep.get("coverage") or []:
             ph = cov.get("phase")
-            if not ph:
+            if ph not in ALL_PHASES or (assigned is not None and ph not in assigned):
                 continue
             prev = merged_coverage.get(ph)
-            if prev is None or phase_rank.get(cov.get("status", "open"), 0) > phase_rank.get(prev.get("status", "open"), 0):
-                merged_coverage[ph] = cov
+            if prev is None or phase_rank.get(cov.get("status"), 3) > phase_rank.get(prev.get("status"), 3):
+                merged_coverage[ph] = {**cov, "owner": shard_id}
 
         for issue in rep.get("issues") or []:
-            dedup_key = (
-                str(issue.get("phase") or ""),
-                str(issue.get("status") or ""),
-                re.sub(r"\s+", " ", str(issue.get("question") or "").strip().lower())[:120],
-            )
-            if dedup_key in seen_issue_keys:
+            row = {**issue, "original_id": issue.get("id"), "shard_id": shard_id}
+            scope = issue_scope(row)
+            previous = by_scope.get(scope) if scope[0] else None
+            if previous is None:
+                related = [i for i in merged_issues if _related_dispute(i, row)]
+                if len(related) == 1:
+                    previous = related[0]
+            if previous is not None:
+                previous["contributors"].append(row)
+                if previous["status"] != row["status"]:
+                    # Neither ordering nor a higher confidence label resolves
+                    # conflicting evidence. Keep both local records for review.
+                    if row["status"] == "open" and previous["status"] != "open":
+                        merged_id, contributors = previous["id"], previous["contributors"]
+                        previous.clear()
+                        previous.update(row, id=merged_id, contributors=contributors)
+                    previous.update(status="open", requires_reconciliation=True)
                 continue
-            seen_issue_keys.add(dedup_key)
-            cloned = dict(issue)
-            cloned["original_id"] = issue.get("id")
-            cloned["shard_id"] = shard_id
-            cloned["id"] = f"I{next_id}"
+            cloned = {**row, "id": f"I{next_id}", "contributors": [row]}
+            by_scope[scope] = cloned
             next_id += 1
             merged_issues.append(cloned)
 
@@ -283,6 +359,8 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
             "shard_id": shard_id,
             "subsystem": shard.get("subsystem"),
             "paths": shard.get("paths") or [],
+            "required_phases": assigned or [],
+            "interruption_reason": rep.get("interruption_reason"),
             "untouched_consumers_count": len(shard.get("untouched_consumers") or []),
             "investigation_status": rep.get("investigation_status"),
             "rounds": rep.get("model_rounds"),
@@ -292,12 +370,19 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         })
 
     counts = Counter(row.get("status") for row in merged_issues)
-    first_rep = shard_reports[0]["report"] if shard_reports else {}
-    all_converged = all(s["investigation_status"] == "converged" for s in shard_summaries)
+    first_rep = next((s["report"] for s in shard_reports if s["report"].get("commit")),
+                     shard_reports[0]["report"] if shard_reports else {})
+    all_converged = bool(shard_summaries) and all(
+        s["investigation_status"] == "converged" for s in shard_summaries)
     coverage_rows = [
-        merged_coverage.get(phase, {"phase": phase, "status": "not_applicable", "observation": "Not touched by PR shards"})
-        for phase in LIFECYCLE_PHASES
+        merged_coverage.get(phase, {"phase": phase, "owner": owners.get(phase), "status": "unexamined"})
+        for phase in ALL_PHASES
     ]
+    gaps = [r["phase"] for r in coverage_rows if r.get("status") not in ("checked", "not_applicable")]
+    unread = sorted({path for shard in shard_reports for path in shard.get("paths", [])
+                     if path not in ((shard["report"].get("inspected_sources") or {}).get("target") or [])})
+    complete = (all_converged and not gaps and not unread and not counts["open"] and not counts["blocked"]
+                and all(s["report"].get("review_status") != "partial" for s in shard_reports))
     report = {
         "commit": first_rep.get("commit"),
         "scope": first_rep.get("scope", "request_and_data_lifecycle"),
@@ -312,10 +397,14 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         "source_coverage": {
             "target": {
                 "files_read": len(inspected_target),
-                "reviewed_phases": [c["phase"] for c in coverage_rows if c.get("status") == "checked"],
+                "reviewed_phases": [c["phase"] for c in coverage_rows if c.get("status") == "checked"
+                                    and any(e.get("repo", "target") == "target" for e in c.get("evidence", []))],
             },
             **(
-                {"upstream": {"files_read": len(inspected_upstream), "reviewed_phases": []}}
+                {"upstream": {"files_read": len(inspected_upstream), "reviewed_phases": [
+                    c["phase"] for c in coverage_rows if c.get("status") == "checked"
+                    and any(e.get("repo") == "upstream" for e in c.get("evidence", []))
+                ]}}
                 if inspected_upstream
                 else {}
             ),
@@ -330,7 +419,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
             "current_run_assessment_calls": total_assessments,
         },
         "investigation_status": "converged" if all_converged else "partial",
-        "review_status": "complete" if all_converged and not counts["open"] and not counts["blocked"] else "partial",
+        "review_status": "complete" if complete else "partial",
         "investigation_mode": "pr_diff",
         "analysis_mode": comparison.mode,
         "comparison": comparison.description,
@@ -339,6 +428,9 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
             "enabled": True,
             "shard_count": len(shard_summaries),
             "shards": shard_summaries,
+            "phase_owners": owners,
+            "coverage_gaps": gaps,
+            "unread_changed_paths": unread,
         },
         "coverage": coverage_rows,
         "issues": merged_issues,

@@ -62,6 +62,10 @@ def _classify_verdict(exec_res: dict, *, require_closed_loop: bool = False, plan
     """Map raw before/after execution results into objective manifest verdicts."""
     if exec_res.get("schema", "rsi.execution/v1") != "rsi.execution/v1":
         return "INCONCLUSIVE", "Unsupported execution evidence schema"
+    # Also handle historical/remote runners that ran both phases on fallback.
+    skew = (exec_res.get("vllm_env_adapter") or {}).get("in_repo_patch_skew")
+    if skew:
+        return "INCONCLUSIVE", f"ENV_MISMATCH: required upstream patch failed: {skew}"
     before = exec_res.get("before_fix") or {}
     after = exec_res.get("after_fix")
     b_status = str(before.get("status") or "").upper()

@@ -1,0 +1,96 @@
+"""PR coordination invariants, independent of a model provider."""
+
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+from rsi_analysis.core.lifecycle import ALL_PHASES
+from rsi_analysis.core.repo_swarm import assign_pr_phases
+from rsi_analysis.inputs.pr_sharding import IssueClaims, cluster_pr_paths, merge_shard_reports
+
+
+def merge(*reports):
+    return merge_shard_reports(
+        [{"shard_id": str(n), "report": {"investigation_status": "converged", **rep}}
+         for n, rep in enumerate(reports)],
+        comparison=SimpleNamespace(mode="branch", description={}, paths=[]),
+    )
+
+
+def issue(status="open", **kw):
+    return {"id": "A", "question": "Can an incomplete copy lose its completion notification?",
+            "resource": "copy", "configuration": "async", "phase": "kv_transfer", "status": status,
+            "evidence": [{"repo": "target", "path": "worker.py", "start": 50, "end": 55}], **kw}
+
+
+class CoordinationTest(unittest.TestCase):
+    def test_no_empty_or_overlapping_rotations(self):
+        for n in range(2, 7):
+            clusters = cluster_pr_paths([f"pkg/part{i}/worker.py" for i in range(n)], max_clusters=6)
+            assign_pr_phases(clusters)
+            self.assertTrue(all(card["required_phases"] for card in clusters))
+            self.assertCountEqual([p for c in clusters for p in c["required_phases"]], list(ALL_PHASES))
+            self.assertTrue(all(c["phase_owners"] == clusters[0]["phase_owners"] for c in clusters))
+
+    def test_parallel_claims_are_run_local_and_preserve_new_evidence(self):
+        claims = IssueClaims()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(lambda n: claims.publish(str(n), issue()), range(10)))
+        self.assertEqual(outcomes.count(None), 1)
+        self.assertEqual(len(claims.peers("observer")), 1)
+        self.assertIsNone(claims.publish("other", issue("refuted")))
+        self.assertIsNone(claims.publish("new", issue(configuration="sync")))
+        self.assertIsNone(IssueClaims().publish("next_run", issue()))
+
+    def test_incomplete_branches_and_missing_dimensions_survive(self):
+        checked = [{"phase": ph, "status": "checked"} for ph in ALL_PHASES]
+        for status in ("blocked", "open", "unexamined"):
+            other = [{"phase": "async_step_handoff", "status": status}]
+            for a, b in ((checked, other), (other, checked)):
+                report = merge({"coverage": a}, {"coverage": b})
+                self.assertEqual(report["pr_sharding"]["coverage_gaps"], ["async_step_handoff"])
+                self.assertEqual(report["review_status"], "partial")
+                self.assertEqual(report["pr_verdict"]["decision"], "NEEDS_DYNAMIC_VERIFY")
+        report = merge({"coverage": checked[:6]})
+        self.assertEqual(len(report["pr_sharding"]["coverage_gaps"]), 3)
+        self.assertEqual(merge({"coverage": checked})["review_status"], "complete")
+
+    def test_failed_owner_and_unread_paths_cannot_be_covered_by_a_sibling(self):
+        first, *remaining = list(ALL_PHASES)
+        reports = [
+            {"shard_id": "first", "required_phases": [first], "paths": ["entry.py"],
+             "report": {"investigation_status": "interrupted", "interruption_reason": "timeout"}},
+            {"shard_id": "second", "required_phases": remaining, "paths": ["worker.py"],
+             "report": {"investigation_status": "converged", "commit": "a",
+                        "inspected_sources": {"target": ["entry.py", "worker.py"]},
+                        "coverage": [{"phase": ph, "status": "checked"} for ph in ALL_PHASES]}},
+        ]
+        result = merge_shard_reports(reports, comparison=SimpleNamespace(mode="branch", paths=[], description={}))
+        self.assertEqual(result["pr_sharding"]["unread_changed_paths"], ["entry.py"])
+        self.assertEqual(result["pr_sharding"]["coverage_gaps"], [first])
+        self.assertEqual(result["pr_sharding"]["shards"][0]["interruption_reason"], "timeout")
+        self.assertEqual(result["pr_verdict"]["decision"], "NEEDS_DYNAMIC_VERIFY")
+        self.assertEqual(result["investigation_status"], "partial")
+
+    def test_counterevidence_and_distinct_configurations(self):
+        a = issue()
+        b = issue("refuted", phase="response_cleanup")
+        c = issue(configuration="sync")
+        for first, second in ((a, b), (b, a)):
+            report = merge({"issues": [first]}, {"issues": [second, c]})
+            self.assertEqual(len(report["issues"]), 2)
+            pending = report["issues"][0]
+            self.assertTrue(pending["requires_reconciliation"])
+            self.assertEqual(pending["status"], "open")
+            self.assertCountEqual([r["status"] for r in pending["contributors"]], ["open", "refuted"])
+
+    def test_paraphrase_requires_independent_overlapping_locations(self):
+        a = issue(question="若当前元数据缺少旧事件的请求映射，会丢弃完成通知吗？")
+        b = issue("refuted", question="是否会因当前元数据缺少旧事件的请求映射而丢失通知？")
+        self.assertEqual(len(merge({"issues": [a]}, {"issues": [b]})["issues"]), 2)
+        for row in (a, b):
+            row["evidence"].append({"repo": "upstream", "path": "manager.py", "start": 10, "end": 15})
+        report = merge({"issues": [a]}, {"issues": [b]})
+        self.assertEqual(report["issue_summary"]["open"], 1)
+        self.assertEqual(len(report["issues"]), 1)
+        self.assertTrue(report["issues"][0]["requires_reconciliation"])

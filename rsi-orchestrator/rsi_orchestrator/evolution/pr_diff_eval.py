@@ -542,12 +542,13 @@ def _run_one_case(
                         c_model.close()
             critic = report.get("critic_summary") or {}
             if not critic.get("error") and not critic.get("unreviewed"):
-                if not any(
-                    i.get("status") == "blocked" for i in (report.get("issues") or [])
-                ) and not any(
-                    c.get("status") == "blocked" for c in (report.get("coverage") or [])
-                ):
+                sharding = report.get("pr_sharding") or {}
+                if (not sharding.get("coverage_gaps") and not sharding.get("unread_changed_paths")
+                        and not any(i.get("status") in ("blocked", "open") for i in report.get("issues") or [])
+                        and all(c.get("status") in ("checked", "not_applicable") for c in report.get("coverage") or [])):
                     report["review_status"] = "complete"
+                from rsi_analysis.inputs.pr_input import build_pr_verdict
+                report["pr_verdict"] = build_pr_verdict(report)
                 report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         except Exception as c_exc:
             print(f"[WARN] {cid}: standalone Critic recovery failed: {c_exc}", file=sys.stderr, flush=True)

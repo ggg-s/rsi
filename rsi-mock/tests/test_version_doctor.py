@@ -93,6 +93,36 @@ class VersionDoctorAndV030Tests(unittest.TestCase):
             self.assertEqual(sa["drifted_hooks"], [])
             self.assertTrue(sa["ready_for_runtime"])
 
+    def test_failed_overlay_skips_both_phases_and_persists_environment_error(self):
+        import json
+        from rsi_mock.pr_mock_e2e import run_experiment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, engine = root / "plugin", root / "engine"
+            (repo / "patches").mkdir(parents=True)
+            (engine / "vllm").mkdir(parents=True)
+            original = engine / "vllm/api.py"
+            original.write_text("value = 3\n", encoding="utf-8")
+            overlay = repo / "patches/vllm-test.patch"
+            overlay.write_text("--- a/vllm/api.py\n+++ b/vllm/api.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n")
+            case = repo / "case.py"
+            case.write_text("raise AssertionError('must not run')\n")
+            evidence = root / "evidence.json"
+            with patch("rsi_mock.vllm_env_adapter.resolve_vllm_worktree",
+                       return_value={"resolved_path": str(engine)}), \
+                    patch("rsi_mock.pr_mock_e2e._run_e2e_phase") as phase:
+                result = run_experiment(pr_id="test", pr_repo=repo, case_script=case,
+                                        fix_patch=overlay, evidence_out=evidence)
+                phase.assert_not_called()
+            self.assertEqual(json.loads(evidence.read_text()), result)
+            self.assertEqual(result["before_fix"]["status"], "INCONCLUSIVE")
+            self.assertTrue(result["before_fix"]["skipped"])
+            self.assertIsNone(result["after_fix"])
+            self.assertFalse(result["patch_applied"])
+            self.assertEqual(result["vllm_env_adapter"]["in_repo_patch_skew"]["failed_patch"], overlay.name)
+            self.assertEqual(original.read_text(), "value = 3\n")
+
     def test_prepare_vllm_patch_overlay_isolates_base_vllm_inodes(self) -> None:
         from rsi_mock.pr_mock_e2e import _prepare_vllm_patch_overlay
 

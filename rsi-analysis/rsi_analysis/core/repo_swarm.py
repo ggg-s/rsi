@@ -28,7 +28,8 @@ from rsi_analysis.core.lifecycle import (
 )
 from rsi_analysis.core.static_facts import extract_pr_static_facts
 from rsi_analysis.inputs.paths import LIFECYCLE_HINTS, site_score
-from rsi_analysis.inputs.pr_sharding import _subsystem_key, is_production_path
+from rsi_analysis.inputs.pr_input import build_pr_verdict, effective_issue_status
+from rsi_analysis.inputs.pr_sharding import IssueClaims, _subsystem_key, is_production_path, issue_scope
 
 _HIGH_RISK_SUBSYSTEM_KEYWORDS: tuple[tuple[str, int, str], ...] = (
     ("schedul", 6, "request scheduling, preemption, and admission accounting"),
@@ -134,6 +135,38 @@ def _affinity(phase, path):
         return 20 - _ENTRY_STEMS[phase].index(stem)
     terms = _PHASE_HINTS[phase]
     return sum(3 if term in stem else 1 for term in terms if term in path)
+
+
+def assign_pr_phases(clusters):
+    """Give every PR shard a nonempty, disjoint rotation and a shared boundary map."""
+    phases = [*LIFECYCLE_PHASES, *CROSS_CUTTING_PHASES]
+    if not 1 <= len(clusters) <= len(phases):
+        raise ValueError("Expected one to nine PR shards")
+    owners = {}
+    for card in clusters:
+        card["required_phases"] = []
+    # Assign strongest signals first. Reserve enough phases for unassigned
+    # subsystems so that no worker falls back to the entire lifecycle.
+    scores = {}
+    for card in clusters:
+        signals = active_cross_cutting_phases(changed_paths=card["paths"])
+        for phase in phases:
+            scores[phase, card["shard_id"]] = (
+                max((_affinity(phase, path) for path in card["paths"]), default=0)
+                if phase in LIFECYCLE_PHASES else int(phase in signals)
+            )
+    priority = sorted(phases, key=lambda p: -max(scores[p, c["shard_id"]] for c in clusters))
+    for phase in priority:
+        free = [c for c in clusters if not c["required_phases"]]
+        choices = free if len(free) == len(phases) - len(owners) else clusters
+        card = min(choices, key=lambda c: (
+            -scores[phase, c["shard_id"]], len(c["required_phases"]), c["shard_id"]))
+        card["required_phases"].append(phase)
+        owners[phase] = card["shard_id"]
+    for card in clusters:
+        card["required_phases"].sort(key=phases.index)
+        card["phase_owners"] = owners
+        card["boundary_paths"] = {c["shard_id"]: c["paths"] for c in clusters if c is not card}
 
 
 def plan_swarm_dispatch(
@@ -417,13 +450,14 @@ def merge_blind_swarm_reports(
                              "unanswered": sorted(pending)})
         else:
             for issue in rep.get("issues") or []:
-                scope = tuple(" ".join(str(issue.get("initial_" + field, issue.get(field, ""))).split())
-                              for field in ("question", "resource", "configuration"))
-                key = (scope, issue["status"], issue.get("handoff_phase"))
-                contributor = {"task": task_id, "local_id": issue.get("id"), "phase": issue.get("phase")}
+                key = (issue_scope(issue), issue.get("handoff_phase"))
+                contributor = {"task": task_id, "local_id": issue.get("id"), "phase": issue.get("phase"),
+                               "status": issue["status"], "decision": issue.get("decision")}
                 previous = by_key.get(key)
                 if previous:
                     previous["contributors"].append(contributor)
+                    if previous["status"] != issue["status"]:
+                        previous.update(status="open", requires_reconciliation=True)
                     for ref in issue.get("evidence", []):
                         if ref not in previous["evidence"]:
                             previous["evidence"].append(ref)
@@ -597,9 +631,9 @@ def _normalize_critic_read(call, repositories):
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, "path must be a non-empty string"
     norm_path = raw_path.strip().replace("\\", "/")
-    for prefix in ("target:", "upstream:"):
-        if norm_path.startswith(prefix):
-            norm_path = norm_path[len(prefix):]
+    prefix_repo = None
+    if norm_path.startswith(("target:", "upstream:")):
+        prefix_repo, norm_path = norm_path.split(":", 1)
     if ".." in PurePosixPath(norm_path).parts:
         return None, "Relative parent ('..') paths are forbidden"
     norm_path = norm_path.lstrip("/")
@@ -608,7 +642,7 @@ def _normalize_critic_read(call, repositories):
     if not norm_path or ".." in PurePosixPath(norm_path).parts:
         return None, "Invalid repository path"
 
-    raw_repo = str(args.get("repo") or "target").strip().lower()
+    raw_repo = str(args.get("repo") or prefix_repo or "target").strip().lower()
     repo_aliases = {
         "target": "target",
         "vllm-ascend": "target",
@@ -620,6 +654,8 @@ def _normalize_critic_read(call, repositories):
         "sglang": "upstream" if "upstream" in repositories else "target",
     }
     name = repo_aliases.get(raw_repo, raw_repo)
+    if prefix_repo and name != prefix_repo:
+        return None, "Conflicting repository and path prefix"
     repo = repositories.get(name)
     if repo is None:
         return None, f"Unknown repo '{raw_repo}'; available: {sorted(repositories)}"
@@ -635,7 +671,7 @@ def _normalize_critic_read(call, repositories):
         if cand in repo.files:
             chosen_repo_name, chosen_repo, chosen_path = name, repo, cand
             break
-    if chosen_path is None:
+    if chosen_path is None and not (prefix_repo or args.get("repo")):
         for alt_name, alt_repo in repositories.items():
             if alt_repo is None or alt_name == name:
                 continue
@@ -745,9 +781,10 @@ def _critic_batch(batch, model, repositories, max_retries, reads):
             parsed_req, req_err = _normalize_critic_read(call, repositories)
             if req_err is not None:
                 last_err = req_err
+                args = call.get("args") if isinstance(call, dict) else None
                 windows.append({
                     "tool": str(call.get("tool") if isinstance(call, dict) else ""),
-                    "path": str(((call.get("args") or {}) if isinstance(call, dict) else {}).get("path") or ""),
+                    "path": str(args.get("path") or "") if isinstance(args, dict) else "",
                     "tool_error": f"{req_err}. Use an exact repo-relative path from the snapshot or proceed to final reviews.",
                 })
                 continue
@@ -823,13 +860,28 @@ def run_critic_pass(
             else:
                 downgraded += 1
 
+    # Preserve source status for recovery and Mock. Publish a consistent
+    # post-review view for counts, pending work, findings, and PR blocking.
+    rows = merged_report["issues"]
+    for row in rows:
+        row["effective_status"] = effective_issue_status(row)
+    counts = Counter(row["effective_status"] for row in rows)
+    merged_report["issue_summary"] = {
+        "discovered": len(rows), "decided": counts["supported"] + counts["refuted"],
+        **{state: counts[state] for state in ("supported", "refuted", "open", "blocked", "duplicate")},
+    }
+    merged_report["open_questions"] = [
+        row.get("question") for row in rows if row["effective_status"] in ("open", "blocked")
+    ]
+    if "pr_verdict" in merged_report or merged_report.get("investigation_mode") == "pr_diff":
+        merged_report["pr_verdict"] = build_pr_verdict(merged_report)
     merged_report["findings"] = [
         {
             **row,
             "title": row.get("question"),
             "status": (
                 "needs_verify"
-                if (row.get("critic_review") or {}).get("verdict") == "DOWNGRADE_NEEDS_VERIFY"
+                if row["effective_status"] == "open"
                 else "runtime_unverified"
             ),
         }
@@ -1001,6 +1053,8 @@ def run_full_repo_blind_audit(
         handle.reads = {}
         return handle
 
+    claims = IssueClaims()
+
     def _run_worker(card: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
         worker_model = model_factory()
@@ -1012,6 +1066,7 @@ def run_full_repo_blind_audit(
         worker_kwargs: dict[str, Any] = {
             "scenario": card["scenario"],
             "swarm_task": task,
+            "_claims": claims if task["kind"] != "handoff" else None,
             "max_stagnant_rounds": max_stagnant_rounds,
             "upstream": worker_upstream,
             "community": community,

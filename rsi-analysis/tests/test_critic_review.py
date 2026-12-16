@@ -14,6 +14,44 @@ def report_for(commit, count=1):
 
 
 class CriticReviewTest(unittest.TestCase):
+    def test_critic_and_pr_decision_agree_even_after_rebuild(self):
+        from rsi_analysis.inputs.pr_input import build_pr_verdict
+
+        report = report_for("a", 2)
+        report["pr_verdict"] = build_pr_verdict(report)
+        self.assertEqual(report["pr_verdict"]["decision"], "REQUEST_CHANGES")
+        model = Mock()
+        model.respond.return_value = json.dumps({"reviews": [
+            {"id": "0", "verdict": "DOWNGRADE_NEEDS_VERIFY"},
+            {"id": "1", "verdict": "DUPLICATE"},
+        ]})
+        run_critic_pass(report, model)
+        self.assertEqual(report["issue_summary"]["supported"], 0)
+        self.assertEqual(report["issue_summary"]["open"], 1)
+        self.assertEqual(report["issue_summary"]["duplicate"], 1)
+        self.assertEqual(report["pr_verdict"], build_pr_verdict(report))
+        self.assertEqual(report["pr_verdict"]["decision"], "NEEDS_DYNAMIC_VERIFY")
+        self.assertEqual(report["pr_verdict"]["blocking_issue_ids"], [])
+        self.assertEqual(report["pr_verdict"]["needs_verify_issue_ids"], ["0"])
+        self.assertEqual([f["id"] for f in report["findings"]], ["0"])
+        # Re-review the original findings, without losing them to destructive filtering.
+        model.respond.return_value = json.dumps({"reviews": [
+            {"id": "0", "verdict": "KEEP"}, {"id": "1", "verdict": "DUPLICATE"}]})
+        run_critic_pass(report, model)
+        self.assertEqual(report["pr_verdict"]["blocking_issue_ids"], ["0"])
+        self.assertEqual(report["issue_summary"]["supported"], 1)
+
+    def test_explicit_source_never_switches_to_same_named_target(self):
+        from rsi_analysis.core.repo_swarm import _normalize_critic_read
+        repos = {"target": Mock(files={"common.py", "plugin.py"}), "upstream": Mock(files={"common.py"})}
+        parsed, err = _normalize_critic_read({"tool": "read_file", "args": {"path": "upstream:common.py"}}, repos)
+        self.assertIsNone(err)
+        self.assertEqual(parsed[0], "upstream")
+        for args in ({"path": "plugin.py", "repo": "upstream"}, {"path": "upstream:common.py", "repo": "target"}):
+            parsed, err = _normalize_critic_read({"tool": "read_file", "args": args}, repos)
+            self.assertIsNone(parsed)
+            self.assertTrue(err)
+
     def test_all_batches_and_independent_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "cache.py").write_text("def guarded(): return True\n")

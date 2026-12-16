@@ -365,6 +365,16 @@ class AutoReproTests(unittest.TestCase):
             self.assertEqual(len(verified["issues"]), 1)
             self.assertTrue(verified["issues"][0]["verified_real_bug"])
 
+    def test_patch_skew_invalidates_legacy_positive_and_negative_evidence(self):
+        for status in ("CONFIRMED", "NOT_TRIGGERED"):
+            evidence = {
+                "vllm_env_adapter": {"in_repo_patch_skew": {"failed_patch": "vllm.patch"}},
+                "before_fix": {"status": status}, "after_fix": {"status": "NOT_TRIGGERED"},
+            }
+            verdict, detail = auto_repro._classify_verdict(evidence, require_closed_loop=True)
+            self.assertEqual(verdict, "INCONCLUSIVE")
+            self.assertIn("ENV_MISMATCH", detail)
+
     def test_classify_verdict_rejects_harness_noise_and_unclosed_active_probes(self) -> None:
         # 1. Identical error in before_fix and after_fix must be INCONCLUSIVE (not fake CONFIRMED)
         v1, _ = auto_repro._classify_verdict(

@@ -115,6 +115,35 @@ class SelfIterateTests(unittest.TestCase):
         self.assertFalse(current_store.exists())
         self.assertEqual(len(read_history(log_path)), 2)
 
+    def test_gate_rejects_case_swaps_missing_controls_and_unfinished_review(self):
+        current = self.root / "current.json"
+        candidate = self.root / "candidate.json"
+        baseline = dict(confirmed_hits=1, hit_ids=["old"], confirmed_ids=["old", "new", "other"],
+                        negative_ids=["control"], investigation_status="converged")
+        evo = evolve_candidate([{
+            "method_id": "participant_consistency", "case_ids": ["training"],
+            "refinement": {"id": "check_async_completion", "phases": ["async_step_handoff"],
+                           "when": "Work continues across the next scheduler step.",
+                           "steps": ["Track the original completion event through all consumers."],
+                           "countercheck": "Verify whether the producer already synchronizes.",
+                           "example": "A previous step still owns the page when the scheduler reuses it."},
+        }], self.methods_base, current, candidate)
+        self.assertTrue(evo["accepted"])
+
+        def gate(**changes):
+            return evaluate_gate(self.methods_base, current, candidate, run_tests=False, promote=False,
+                                 baseline_score=baseline, candidate_score={**baseline, **changes},
+                                 log_path=self.root / "checks.jsonl")
+
+        self.assertTrue(gate(confirmed_hits=2, hit_ids=["old", "new"])["passed"])
+        for change in (dict(confirmed_hits=2, hit_ids=["new", "other"]),
+                       dict(confirmed_hits=2, hit_ids=["old", "old"]),
+                       dict(confirmed_hits=2, hit_ids=["old", "invented"]),
+                       dict(negative_ids=[]), dict(review_status="partial")):
+            with self.subTest(change=change):
+                self.assertFalse(gate(**change)["passed"])
+        self.assertFalse(current.exists())
+
     def test_gate_blocks_promotion_when_mock_gate_json_fails(self):
         current_store = self.root / "live_learned.json"
         candidate_store = self.root / "cand_learned.json"
@@ -196,6 +225,9 @@ class SelfIterateTests(unittest.TestCase):
                 "id": "M1",
                 "status": "supported",
                 "question": "Active rsi-mock probe (spec_decode) on vllm_ascend/proposer.py:propose",
+                "observation": "propose negative slot index",
+                "probe_category": "spec_decode",
+                "runtime_verdict": "CONFIRMED",
                 "evidence": [{"path": "vllm_ascend/proposer.py"}],
             }],
         }), encoding="utf-8")
@@ -247,8 +279,48 @@ class SelfIterateTests(unittest.TestCase):
         }), encoding="utf-8")
         sc_hit = score_run(grounded_cand, manifest, target="t1", reference_report=base_rep, verified_report=ver_rep)
         self.assertEqual(sc_hit["confirmed_hits"], 1)
-        self.assertEqual(sc_hit["hit_ids"], ["M1"])
         self.assertEqual(sc_hit["recall"], 1.0)
+        self.assertEqual(sc_hit["hit_ids"], ["M1"])
+        self.assertEqual(sc_hit["review_status"], "partial")  # cannot pass the release gate
+        candidate = json.loads(grounded_cand.read_text())
+        issue = candidate["issues"][0]
+        issue.pop("critic_review")
+        issue["question"] = "propose leaks log handles on cancellation"
+        grounded_cand.write_text(json.dumps(candidate))
+        self.assertEqual(score_run(grounded_cand, manifest, reference_report=base_rep,
+                                   verified_report=ver_rep)["hit_ids"], [])
+        issue["question"] = "propose negative slot index"
+        grounded_cand.write_text(json.dumps(candidate))
+        verified = json.loads(ver_rep.read_text())
+        verified["commit"] = "b" * 40
+        ver_rep.write_text(json.dumps(verified))
+        mismatch = score_run(grounded_cand, manifest, reference_report=base_rep, verified_report=ver_rep)
+        self.assertEqual(mismatch["hit_ids"], [])
+        self.assertTrue(mismatch["snapshot_mismatch"])
+
+    def test_anchor_credit_requires_same_failure_unique_target_and_scope(self):
+        def report(name, issues):
+            path = self.root / name
+            path.write_text(json.dumps({"commit": "a" * 40, "investigation_status": "converged",
+                                        "issues": issues}))
+            return path
+
+        manifest = self.root / "cases.tsv"
+        manifest.write_text("case_id\ttarget\tfinding\tverdict\nx\tt1\tA\tCONFIRMED\n")
+        def issue(iid, path="pkg/worker.py", repo="target", question="negative slot index", start=165):
+            return {"id": iid, "status": "supported", "question": question, "resource": "slot",
+                    "phase": "decode", "configuration": "async",
+                    "evidence": [{"repo": repo, "path": path, "start": start, "end": 170}]}
+        base = report("base.json", [issue("A")])
+        for rows in ([issue("I", question="log handle leak")], [issue("I", path="worker.py")],
+                     [issue("I", repo="upstream")], [dict(issue("I"), configuration="sync")],
+                     [issue("I", start=164), issue("J", start=166)]):
+            with self.subTest(rows=rows):
+                score = score_run(report("cand.json", rows), manifest, reference_report=base)
+                self.assertEqual(score["missed_confirmed"], ["A"])
+        score = score_run(report("cand.json", [issue("I", start=164)]), manifest, reference_report=base)
+        self.assertEqual(score["hit_ids"], ["A"])
+
 
 
 if __name__ == "__main__":

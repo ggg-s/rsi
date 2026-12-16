@@ -45,10 +45,13 @@ from rsi_analysis.core.model_context import INVESTIGATION_TOOL, compact_messages
 from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, symptom_leads, topology_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from rsi_analysis.core.prompts import build_investigation_prompt
-from rsi_analysis.core.repo_swarm import plan_swarm_dispatch, run_critic_pass, run_full_repo_blind_audit
+from rsi_analysis.core.repo_swarm import (
+    assign_pr_phases, plan_swarm_dispatch, run_critic_pass, run_full_repo_blind_audit,
+)
 from rsi_analysis.core.runtime_facts import extract_runtime_facts, format_runtime_facts_block
 from rsi_analysis.core.static_facts import extract_pr_static_facts
 from rsi_analysis.inputs.pr_sharding import (
+    IssueClaims,
     cluster_pr_paths,
     merge_shard_reports,
     split_production_paths,
@@ -401,7 +404,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             base=None, previous_release=None,
             community=None, library=None, max_seconds=None, max_stagnant_rounds=None,
             checkpoint=None, resume=False, legacy_fixed_rounds=False, pr_metadata=None,
-            model_factory=None, _shard_scope=None, swarm_task=None,
+            model_factory=None, _shard_scope=None, swarm_task=None, _claims=None,
             multi_agent="auto", workers=0, enable_critic=True):
     prompt = (RESOURCES_DIR / "analyze.md").read_text(encoding="utf-8")
     patterns = json.loads((RESOURCES_DIR / "patterns.json").read_text(encoding="utf-8"))
@@ -486,6 +489,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         ):
             clusters = cluster_pr_paths(active_prod_paths, max_clusters=6, deleted_paths=deleted_set)
             if len(clusters) >= 2:
+                assign_pr_phases(clusters)
+                claims = IssueClaims()
                 per_shard_turns = max(20, (max_turns // len(clusters)) + 10) if max_turns else None
 
                 def _run_shard(cluster):
@@ -528,11 +533,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                             checkpoint=shard_ckpt,
                             resume=False,
                             pr_metadata=pr_metadata,
-                            _shard_scope={
-                                "shard_id": cluster["shard_id"],
-                                "subsystem": cluster["subsystem"],
-                                "paths": cluster["paths"],
-                            },
+                            _shard_scope=cluster,
+                            _claims=claims,
                         )
                         return {**cluster, "report": s_rep}
 
@@ -550,7 +552,20 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                     critic_reserve = min(180, max_seconds // 5) if enable_critic else 0
                     per_shard_seconds = max(120, (max_seconds - critic_reserve) // waves)
                 with ThreadPoolExecutor(max_workers=max_shard_workers) as pool:
-                    shard_results = list(pool.map(_run_shard, clusters))
+                    futures = [(c, pool.submit(_run_shard, c)) for c in clusters]
+                    shard_results = []
+                    for card, future in futures:
+                        try:
+                            shard_results.append(future.result())
+                        except Exception as exc:
+                            # Never credit an unstarted/failed owner or lose completed siblings.
+                            shard_results.append({**card, "report": {
+                                "commit": repo.commit,
+                                "snapshots": {name: info["commit"] for name, info in snapshots.items()},
+                                "scenario_supplied": bool(scenario),
+                                "investigation_status": "interrupted", "review_status": "partial",
+                                "interruption_reason": f"{type(exc).__name__}: {str(exc)[:200]}",
+                            }})
                 merged = merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
                 if upstream_skew:
                     merged["upstream_version_skew"] = upstream_skew
@@ -683,6 +698,11 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         required_cc = active_cc if (scenario or has_incident) else fact_driven_cc
         enforce_cc = bool(required_cc)
         active_phases = list(LIFECYCLE_PHASES) + (required_cc if enforce_cc else [])
+        if _shard_scope:
+            active_phases = _shard_scope["required_phases"]
+            required_cc = [ph for ph in active_phases if ph not in LIFECYCLE_PHASES]
+            enforce_cc = bool(required_cc)
+            topo_leads = {k: v for k, v in topo_leads.items() if k in required_cc}
         if swarm_task:
             active_phases = swarm_task["required_phases"]
             required_cc = [ph for ph in active_phases if ph not in LIFECYCLE_PHASES]
@@ -718,7 +738,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             **({"changed_path_statuses": dict(list(non_modified_statuses.items())[:60])} if non_modified_statuses else {}),
             **({"non_production_changed_count": len(non_prod_paths)} if comparison and non_prod_paths else {}),
             **(
-                {"shard_scope": {"shard_id": _shard_scope["shard_id"], "subsystem": _shard_scope["subsystem"]}}
+                {"shard_scope": {k: v for k, v in _shard_scope.items() if k != "paths"}}
                 if _shard_scope is not None
                 else {}
             ),
@@ -763,13 +783,22 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             active_cross_cutting=required_cc if enforce_cc else (),
             runtime_facts_block=format_runtime_facts_block(runtime_facts),
         )
+        if _shard_scope:
+            converge_prompt += (
+                "\nPR ownership overrides generic lifecycle instructions. Only submit issues, coverage and "
+                "coverage_review for active_phases. Inspect your changed paths and trace each assigned phase "
+                "across shard_scope.boundary_paths as needed. Check outgoing edges at their producer. "
+                "Other owners handle their local phase. Consult peer_issues before opening an investigation. "
+                "Do not repeat a peer hypothesis. Report independent counterevidence with its source. "
+                "Explain not_applicable when an assigned dimension is unrelated to the PR."
+            )
         if swarm_task:
             converge_prompt += (
                 "\nYou own only swarm_task.required_phases. Cover normal execution, error and cancellation "
                 "and outgoing_edges, including direct prefill to decode without transfer, decode rescheduling "
                 "and cleanup before resource reuse where applicable. Record actual outgoing boundaries with "
                 "their source evidence. Read each assigned target phase_entries file before closing its phase. "
-                "Use focus_files, upstream_entries and priority_methods first. "
+                "Consult peer_issues before opening a hypothesis. Use focus_files, upstream_entries and priority_methods first. "
                 "Read adjacent code for a specific edge only. Other phase owners handle their own broad audits. "
                 "For a missing edge owned by another task, set handoff_phase on a source-backed open issue, "
                 "give a precise next_read, then leave that issue for the coordinator. "
@@ -781,7 +810,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
                              max_seconds=max_seconds, max_stagnant_rounds=max_stagnant_rounds,
-                             checkpoint=checkpoint, resume=resume)
+                             checkpoint=checkpoint, resume=resume, issue_claims=_claims)
         if runtime_facts:
             report["runtime_facts"] = runtime_facts
         report["community_lookup"] = {"enabled": community.enabled, "requests": community.requests,
