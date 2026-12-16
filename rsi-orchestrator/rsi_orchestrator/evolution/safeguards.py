@@ -127,8 +127,8 @@ def patched_text(root: Path, patch: Path) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / rel
         target.parent.mkdir(parents=True)
-        target.write_text(old, encoding="utf-8")
-        subprocess.run(["git", "apply", "--no-index", "-"], cwd=tmp, input=text,
+        target.write_bytes(old.replace("\r\n", "\n").encode("utf-8"))
+        subprocess.run(["git", "apply", "--no-index", "-"], cwd=tmp, input=text.replace("\r\n", "\n"),
                        text=True, check=True, capture_output=True, timeout=30)
         new = target.read_text(encoding="utf-8")
     if rel == PROMPTS:
@@ -155,13 +155,14 @@ def analysis_copy(root: Path, patch: Path | None, *, integration=False):
         for name in packages:
             if not (root / name).is_dir():
                 continue
-            shutil.copytree(root / name, checkout / name, symlinks=True,
+            shutil.copytree(root / name, checkout / name, symlinks=(os.name != "nt"),
+                            ignore_dangling_symlinks=True,
                             ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__", "*.pyc", "build",
                                                           "dist", "fake_weights", "mock-hardening"))
         for name, source in updates.items():
             dest = source_path(checkout, name)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(source, encoding="utf-8")
+            dest.write_bytes(source.replace("\r\n", "\n").encode("utf-8"))
         yield checkout / "rsi-analysis"
 
 

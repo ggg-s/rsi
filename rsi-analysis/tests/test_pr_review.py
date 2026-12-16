@@ -677,7 +677,7 @@ class PRReviewTests(unittest.TestCase):
             for name, src, sha in (("vllm-ascend", pl_src, pl_sha), ("vllm", full_up, "HEAD")):
                 bp = cache_dir / name
                 subprocess.run(["git", "init", "--bare", str(bp)], check=True, capture_output=True)
-                subprocess.run(["git", "-C", str(bp), "fetch", "--depth=1", f"file://{src}", sha], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(bp), "fetch", "--depth=1", src.as_uri(), sha], check=True, capture_output=True)
             pair = discover_vllm_sources(cache_dir / "vllm-ascend", search_roots=[root / "workspaces"])
             self.assertEqual(pair, ((cache_dir / "vllm-ascend").resolve(), full_up.resolve()))
 

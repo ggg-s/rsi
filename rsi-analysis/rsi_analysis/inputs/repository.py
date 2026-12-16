@@ -9,10 +9,11 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 
 
 def _resolve_git_default_rev(path):
@@ -345,7 +346,16 @@ def open_repository(path, revision=None, name="target", kind="auto"):
 
     skipped = []
     excluded_directories = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".venv", "venv", "node_modules"}
-    with TemporaryDirectory(prefix="rsi-source-") as directory:
+    directory = tempfile.mkdtemp(prefix="rsi-source-")
+
+    def _force_remove_readonly(func, fpath, _excinfo):
+        try:
+            os.chmod(fpath, stat.S_IWRITE)
+            func(fpath)
+        except OSError:
+            pass
+
+    try:
         snapshot = Path(directory)
         for current, directories, files in os.walk(source, followlinks=False):
             parent = Path(current)
@@ -393,6 +403,8 @@ def open_repository(path, revision=None, name="target", kind="auto"):
             "content_tree": tree, "excluded_paths": sorted(skipped),
         }
         yield repo
+    finally:
+        shutil.rmtree(directory, onerror=_force_remove_readonly)
 
 
 def python_definitions(tree, *, stub):
@@ -444,7 +456,7 @@ class Repository:
         self.name = name
         self.path = str(Path(path).resolve())
         if self.git("rev-parse", "--is-bare-repository").strip() == b"false":
-            root = self.git("rev-parse", "--show-toplevel").removesuffix(b"\n")
+            root = self.git("rev-parse", "--show-toplevel").rstrip(b"\r\n")
             self.path = root.decode("utf-8", errors="surrogateescape")
         self.commit = self.git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
         self.commit = self.commit.decode("ascii").strip()

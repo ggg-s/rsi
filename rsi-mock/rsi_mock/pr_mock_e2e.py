@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -313,6 +314,245 @@ with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
     return data
 
 
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _strip_diff_path(header_val: str) -> str:
+    raw = header_val.split("\t", 1)[0].strip()
+    if raw == "/dev/null":
+        return raw
+    if raw.startswith(("a/", "b/")):
+        raw = raw[2:]
+    return raw.lstrip("./")
+
+
+def _apply_unified_diff_python(work_repo: Path, patch_text: str) -> tuple[bool, str | None]:
+    """Pure-Python `-p1` unified diff applier with atomic all-or-nothing writeback (Windows/container fallback)."""
+    lines = patch_text.replace("\r\n", "\n").splitlines()
+    if not lines:
+        return False, "Empty patch file"
+
+    repo_root = work_repo.resolve()
+    staged_writes: dict[Path, str | None] = {}
+    i = 0
+    saw_file = False
+
+    while i < len(lines):
+        if not lines[i].startswith("--- "):
+            i += 1
+            continue
+        old_rel = _strip_diff_path(lines[i][4:])
+        i += 1
+        if i >= len(lines) or not lines[i].startswith("+++ "):
+            return False, "Malformed unified diff: missing +++ header"
+        new_rel = _strip_diff_path(lines[i][4:])
+        i += 1
+        saw_file = True
+
+        rel_target = old_rel if new_rel == "/dev/null" else new_rel
+        if not rel_target or rel_target == "/dev/null":
+            return False, "Malformed unified diff: both old and new paths are /dev/null"
+        target_path = (repo_root / rel_target).resolve()
+        if os.path.commonpath([str(repo_root), str(target_path)]) != str(repo_root):
+            return False, f"Patch target escapes work_repo: {rel_target}"
+
+        if old_rel == "/dev/null":
+            src_lines: list[str] = []
+        elif target_path in staged_writes:
+            prev = staged_writes[target_path]
+            if prev is None:
+                return False, f"Patch modifies deleted file: {rel_target}"
+            src_lines = prev.splitlines()
+        elif target_path.is_file():
+            src_lines = target_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").splitlines()
+        else:
+            return False, f"Target file not found for patch: {rel_target}"
+
+        out_lines: list[str] = []
+        cursor = 0
+        saw_hunk = False
+
+        while i < len(lines) and _HUNK_RE.match(lines[i]):
+            m = _HUNK_RE.match(lines[i])
+            assert m is not None
+            saw_hunk = True
+            old_start = max(0, int(m.group(1)) - 1)
+            i += 1
+
+            hunk_old: list[str] = []
+            hunk_ops: list[tuple[str, str]] = []
+            while i < len(lines):
+                cur = lines[i]
+                if cur.startswith(("diff --git ", "--- ", "@@ ")):
+                    break
+                if cur.startswith("\\"):
+                    i += 1
+                    continue
+                prefix = cur[0] if cur else " "
+                body = cur[1:] if cur else ""
+                if prefix == " ":
+                    hunk_old.append(body)
+                    hunk_ops.append((" ", body))
+                elif prefix == "-":
+                    hunk_old.append(body)
+                    hunk_ops.append(("-", body))
+                elif prefix == "+":
+                    hunk_ops.append(("+", body))
+                else:
+                    return False, f"Unsupported unified diff line in {rel_target}: {cur[:120]!r}"
+                i += 1
+
+            # Locate hunk at exact position first, then search nearby offsets (like patch fuzz/offset)
+            match_idx: int | None = None
+            old_len = len(hunk_old)
+            if old_len == 0:
+                match_idx = min(max(cursor, old_start), len(src_lines))
+            else:
+                candidates = [old_start]
+                for delta in range(1, max(len(src_lines), 1) + 1):
+                    if old_start - delta >= cursor:
+                        candidates.append(old_start - delta)
+                    if old_start + delta + old_len <= len(src_lines):
+                        candidates.append(old_start + delta)
+                for cand_pos in candidates:
+                    if cand_pos < cursor or cand_pos + old_len > len(src_lines):
+                        continue
+                    if src_lines[cand_pos : cand_pos + old_len] == hunk_old:
+                        match_idx = cand_pos
+                        break
+                    if [s.rstrip() for s in src_lines[cand_pos : cand_pos + old_len]] == [h.rstrip() for h in hunk_old]:
+                        match_idx = cand_pos
+                        break
+
+            if match_idx is None:
+                return False, f"Hunk failed to match in {rel_target} around line {old_start + 1}"
+
+            out_lines.extend(src_lines[cursor:match_idx])
+            src_pos = match_idx
+            for op, val in hunk_ops:
+                if op == " ":
+                    out_lines.append(src_lines[src_pos])
+                    src_pos += 1
+                elif op == "-":
+                    src_pos += 1
+                elif op == "+":
+                    out_lines.append(val)
+            cursor = src_pos
+
+        if not saw_hunk:
+            return False, f"No hunks found for {rel_target}"
+        out_lines.extend(src_lines[cursor:])
+        if new_rel == "/dev/null":
+            staged_writes[target_path] = None
+        else:
+            staged_writes[target_path] = ("\n".join(out_lines) + "\n") if out_lines else ""
+
+    if not saw_file:
+        return False, "No unified diff file headers (--- / +++) found"
+
+    for tpath, content in staged_writes.items():
+        if content is None:
+            tpath.unlink(missing_ok=True)
+        else:
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            tpath.write_bytes(content.encode("utf-8"))
+    return True, None
+
+
+def _find_patch_executable() -> str | None:
+    exe = shutil.which("patch")
+    if exe:
+        return exe
+    if os.name == "nt":
+        git_exe = shutil.which("git")
+        candidates: list[Path] = []
+        if git_exe:
+            try:
+                git_root = Path(git_exe).resolve().parents[1]
+                candidates.append(git_root / "usr" / "bin" / "patch.exe")
+            except (IndexError, OSError):
+                pass
+        candidates.extend([
+            Path(r"C:\Program Files\Git\usr\bin\patch.exe"),
+            Path(r"C:\Program Files (x86)\Git\usr\bin\patch.exe"),
+        ])
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return str(cand)
+            except OSError:
+                continue
+    return None
+
+
+def _apply_fix_patch(work_repo: Path, fix_patch: Path) -> tuple[bool, str | None]:
+    """Apply `fix_patch` (`-p1`) across Linux, macOS, and Windows without requiring `patch` in PATH."""
+    errors: list[str] = []
+    patch_text = fix_patch.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    if not patch_text.strip():
+        return False, "Empty fix_patch"
+
+    # Tier 1: POSIX / Git-for-Windows `patch` when available (run via stdin with normalized LF on dry-run or temp LF file)
+    patch_exe = _find_patch_executable()
+    if patch_exe and os.name != "nt":
+        try:
+            patched = subprocess.run(
+                [patch_exe, "-p1", "-i", str(fix_patch)],
+                cwd=work_repo,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
+            )
+            if patched.returncode == 0:
+                return True, None
+            errors.append(f"patch: {(patched.stdout + ' ' + patched.stderr).strip()}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"patch error: {exc}")
+
+    # Tier 2: `git apply --no-index` (available out-of-the-box on Windows whenever Git is installed)
+    git_exe = shutil.which("git")
+    if git_exe:
+        for extra_flags in (
+            ["--recount", "--whitespace=nowarn"],
+            ["--recount", "--ignore-space-change", "--whitespace=nowarn", "-C1"],
+        ):
+            try:
+                chk = subprocess.run(
+                    [git_exe, "apply", "--no-index", "--check", "-p1", *extra_flags, "-"],
+                    cwd=work_repo,
+                    input=patch_text,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if chk.returncode == 0:
+                    app = subprocess.run(
+                        [git_exe, "apply", "--no-index", "-p1", *extra_flags, "-"],
+                        cwd=work_repo,
+                        input=patch_text,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if app.returncode == 0:
+                        return True, None
+                    errors.append(f"git apply: {app.stderr.strip()}")
+                else:
+                    errors.append(f"git apply --check: {chk.stderr.strip()}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(f"git apply error: {exc}")
+                break
+
+    # Tier 3: Pure-Python atomic `-p1` unified diff applier (handles offset/fuzz & zero external binaries)
+    ok, py_err = _apply_unified_diff_python(work_repo, patch_text)
+    if ok:
+        return True, None
+    if py_err:
+        errors.append(f"python_patch: {py_err}")
+    return False, "\n".join(e for e in errors if e)[-800:] or "Failed to apply patch"
+
+
 def run_experiment(
     *,
     pr_id: str,
@@ -364,12 +604,11 @@ def run_experiment(
         before = run_phase("before_fix")
         after = patch_error = None
         if fix_patch is not None:
-            patched = subprocess.run(["patch", "-p1", "-i", str(fix_patch)], cwd=work_repo,
-                                     capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-            if patched.returncode == 0:
+            applied_ok, apply_err = _apply_fix_patch(work_repo, fix_patch)
+            if applied_ok:
                 after = run_phase("after_fix")
             else:
-                patch_error = (patched.stdout + "\n" + patched.stderr).strip()[-800:]
+                patch_error = apply_err
     evidence = {
         "schema": "rsi.execution/v1", "pr_id": pr_id, "executor": executor,
         "before_only": fix_patch is None, "before_fix": before, "after_fix": after,

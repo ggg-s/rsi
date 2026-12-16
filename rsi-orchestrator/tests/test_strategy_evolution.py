@@ -71,8 +71,11 @@ class StrategyEvolutionTests(unittest.TestCase):
             safeguards._identities([case, dict(case, id="changed", field=["issues"], expected_output=None)])
 
     def test_mock_release_uses_real_development_and_sealed_comparisons(self):
+        import os
+
         for name in ("rsi-analysis", "rsi-mock"):
-            shutil.copytree(ROOT / name, self.root / name, symlinks=True,
+            shutil.copytree(ROOT / name, self.root / name, symlinks=(os.name != "nt"),
+                            ignore_dangling_symlinks=True,
                             ignore=shutil.ignore_patterns("mock-runtime", "mock-hardening", "__pycache__", ".venv"))
         target = self.root / policy.DISTRIBUTED
         correct = "world_size_across_dp = world_size * dp_size"

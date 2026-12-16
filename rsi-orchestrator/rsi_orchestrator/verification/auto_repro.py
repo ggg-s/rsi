@@ -673,22 +673,47 @@ def _execute_remote_rsimock(
     exec_script = f"{exec_case_dir}/case_script.py"
     exec_patch = f"{exec_case_dir}/fix.patch"
 
-    mk = _run_ssh_with_retry(
-        ["ssh", ssh_host, f"mkdir -p {shlex.quote(host_case_dir)}"],
-        timeout=60,
-    )
-    if mk.returncode != 0:
-        raise RuntimeError(f"Failed to mkdir remote case dir on {ssh_host}: {mk.stderr[-600:]}")
-    files_to_send = [str(case_script)]
+    files_to_send = [case_script]
     has_patch = fix_patch is not None and fix_patch.is_file() and bool(fix_patch.read_text(encoding="utf-8").strip())
-    if has_patch:
-        files_to_send.append(str(fix_patch))
-    scp_put = _run_ssh_with_retry(
-        ["scp", "-q", *files_to_send, f"{ssh_host}:{host_case_dir}/"],
-        timeout=60,
-    )
-    if scp_put.returncode != 0:
-        raise RuntimeError(f"Failed to scp probe artifacts to {ssh_host}: {scp_put.stderr[-600:]}")
+    if has_patch and fix_patch is not None:
+        files_to_send.append(fix_patch)
+
+    uploaded = False
+    if os.name != "nt" and shutil.which("scp") is not None:
+        mk = _run_ssh_with_retry(
+            ["ssh", ssh_host, f"mkdir -p {shlex.quote(host_case_dir)}"],
+            timeout=60,
+        )
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed to mkdir remote case dir on {ssh_host}: {mk.stderr[-600:]}")
+        scp_put = _run_ssh_with_retry(
+            ["scp", "-q", *(str(f) for f in files_to_send), f"{ssh_host}:{host_case_dir}/"],
+            timeout=60,
+        )
+        uploaded = scp_put.returncode == 0
+
+    if not uploaded:
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for fpath in files_to_send:
+                raw_bytes = fpath.read_bytes().replace(b"\r\n", b"\n")
+                info = tarfile.TarInfo(name=fpath.name)
+                info.size = len(raw_bytes)
+                info.mode = 0o644
+                tf.addfile(info, io.BytesIO(raw_bytes))
+        up_cmd = f"mkdir -p {shlex.quote(host_case_dir)} && tar -xzf - -C {shlex.quote(host_case_dir)}"
+        up_proc = subprocess.run(
+            ["ssh", ssh_host, up_cmd],
+            input=buf.getvalue(),
+            capture_output=True,
+            timeout=60,
+        )
+        if up_proc.returncode != 0:
+            err = (up_proc.stderr or b"").decode("utf-8", errors="replace")[-600:]
+            raise RuntimeError(f"Failed to upload probe artifacts to {ssh_host}: {err}")
 
     entry_flag = f" --target-entry {shlex.quote(target_entry)}" if target_entry else ""
     e2e_finder = (
@@ -817,6 +842,46 @@ def _file_diff_for_hunks(target_repo: Path, base_sha: str | None, head_sha: str 
     return fallback_diff
 
 
+def _extract_git_tar_archive(archive_fh, dest_dir: Path) -> None:
+    """Extract a `git archive` tar stream in pure Python (cross-platform; avoids Windows `tar` `\\\\.\\tape0` error)."""
+    import tarfile
+
+    dest_root = dest_dir.resolve()
+    with tarfile.open(fileobj=archive_fh, mode="r:*") as tf:
+        for member in tf.getmembers():
+            rel_name = member.name.lstrip("/")
+            if not rel_name or rel_name == "." or rel_name == "pax_global_header":
+                continue
+            target_path = (dest_root / rel_name).resolve()
+            if os.path.commonpath([str(dest_root), str(target_path)]) != str(dest_root):
+                raise ValueError(f"Archive entry escapes snapshot directory: {member.name}")
+            if member.isdir():
+                target_path.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is not None:
+                    with src, target_path.open("wb") as out_fh:
+                        shutil.copyfileobj(src, out_fh)
+                if os.name != "nt" and (member.mode & 0o111):
+                    try:
+                        target_path.chmod(target_path.stat().st_mode | 0o111)
+                    except OSError:
+                        pass
+            elif member.issym():
+                link_target = (target_path.parent / member.linkname).resolve()
+                if os.path.commonpath([str(dest_root), str(link_target)]) != str(dest_root):
+                    continue
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if target_path.exists() or target_path.is_symlink():
+                        target_path.unlink()
+                    os.symlink(member.linkname, target_path)
+                except OSError:
+                    if link_target.is_file():
+                        shutil.copy2(link_target, target_path)
+
+
 def _verification_snapshot(report, target_repo, out_dir, head_sha):
     """Bind every probe (including active probes) to the analyzed tree."""
     from rsi_analysis.inputs.repository import open_repository
@@ -838,11 +903,10 @@ def _verification_snapshot(report, target_repo, out_dir, head_sha):
         snap = Path(tempfile.mkdtemp(prefix="_pr_snapshot_", dir=out_dir))
         try:
             with tempfile.TemporaryFile() as archive:
-                subprocess.run(["git", "--no-replace-objects", "-C", repo.path, "archive", repo.commit],
+                subprocess.run(["git", "--no-replace-objects", "-C", repo.path, "archive", "--format=tar", repo.commit],
                                stdout=archive, stderr=subprocess.PIPE, timeout=120, check=True)
                 archive.seek(0)
-                subprocess.run(["tar", "-x", "-C", str(snap)], stdin=archive,
-                               capture_output=True, timeout=60, check=True)
+                _extract_git_tar_archive(archive, snap)
         except BaseException:
             shutil.rmtree(snap, ignore_errors=True)
             raise
@@ -1060,7 +1124,7 @@ def verify_report(
             matched_probe = match_probe(issue, probe_lib_dir=probe_lib_dir)
             if matched_probe is not None:
                 try:
-                    script_path.write_text(matched_probe["script_text"], encoding="utf-8")
+                    script_path.write_bytes(str(matched_probe["script_text"]).replace("\r\n", "\n").encode("utf-8"))
                     if matched_probe.get("entry"):
                         entry_point = str(matched_probe["entry"])
                     lib_res = _run_probe_once(use_patch=False, target_entry_arg=entry_point)
@@ -1092,13 +1156,13 @@ def verify_report(
                     try:
                         artifact = synth_fn(issue_for_synth, attempt_snippets, last_err)
                         last_script_text = str(artifact["case_script"])
-                        script_path.write_text(last_script_text, encoding="utf-8")
+                        script_path.write_bytes(last_script_text.replace("\r\n", "\n").encode("utf-8"))
                         raw_patch, patch_build_err = _materialize_fix_patch(exec_repo, artifact)
                         if patch_build_err:
                             raise RuntimeError(f"Invalid fix_edits: {patch_build_err}")
                         has_patch = bool(raw_patch.strip())
                         if has_patch:
-                            patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
+                            patch_path.write_bytes((raw_patch.replace("\r\n", "\n").rstrip() + "\n").encode("utf-8"))
                         elif patch_path.exists():
                             patch_path.unlink()
                         if artifact.get("entry"):
@@ -1385,11 +1449,11 @@ def verify_report(
             for attempt in range(1, max(1, max_attempts) + 1):
                 try:
                     artifact = synth_fn(probe_issue, snippets, last_err)
-                    script_path.write_text(artifact["case_script"], encoding="utf-8")
+                    script_path.write_bytes(str(artifact["case_script"]).replace("\r\n", "\n").encode("utf-8"))
                     raw_patch, s1_patch_err = _materialize_fix_patch(exec_repo, artifact)
                     has_patch = bool(raw_patch.strip())
                     if has_patch:
-                        patch_path.write_text(raw_patch.rstrip() + "\n", encoding="utf-8")
+                        patch_path.write_bytes((raw_patch.replace("\r\n", "\n").rstrip() + "\n").encode("utf-8"))
                     elif patch_path.exists():
                         patch_path.unlink()
                     if artifact.get("entry"):
@@ -1502,14 +1566,14 @@ def verify_report(
                                 continue
                             s2_script = str(stage2_art.get("case_script") or "")
                             if s2_script.strip():
-                                script_path.write_text(s2_script, encoding="utf-8")
+                                script_path.write_bytes(s2_script.replace("\r\n", "\n").encode("utf-8"))
                             else:
-                                script_path.write_text(stage1_script, encoding="utf-8")
-                            patch_path.write_text(stage2_patch.rstrip() + "\n", encoding="utf-8")
+                                script_path.write_bytes(stage1_script.replace("\r\n", "\n").encode("utf-8"))
+                            patch_path.write_bytes((stage2_patch.replace("\r\n", "\n").rstrip() + "\n").encode("utf-8"))
                             try:
                                 s2_res = _exec_active_probe(True)
                             except Exception as s2_exc:  # noqa: BLE001
-                                script_path.write_text(stage1_script, encoding="utf-8")
+                                script_path.write_bytes(stage1_script.replace("\r\n", "\n").encode("utf-8"))
                                 exc_text = str(s2_exc)
                                 s2_snippets.extend(_extract_traceback_snippets(exec_repo, exc_text, s2_snippets))
                                 stage2_ctx["last_patch_error"] = exc_text[-1000:]

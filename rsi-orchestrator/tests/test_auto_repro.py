@@ -489,6 +489,52 @@ class AutoReproTests(unittest.TestCase):
         # Unmatched file falls back to top 160 lines
         self.assertEqual(auto_repro._extract_diff_hunk_windows(sample_diff, "other.py", 500), [(1, 160)])
 
+    def test_windows_snapshot_extraction_and_patchless_apply(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from rsi_mock import pr_mock_e2e
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "git_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True, capture_output=True)
+            (repo / "pkg").mkdir()
+            (repo / "pkg" / "calc.py").write_text("def div(a, b):\n    return a / b\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            # 1. Pure-Python snapshot extraction works without invoking any external `tar` binary
+            snap_dir, resolved_sha = auto_repro._verification_snapshot(
+                {"commit": sha, "snapshots": {"target": sha}}, repo, root / "snaps", sha
+            )
+            self.assertEqual(resolved_sha, sha)
+            self.assertTrue((snap_dir / "pkg" / "calc.py").is_file())
+
+            # 2. Pure-Python fallback applies CRLF unified diff even when neither `patch` nor `git` is in PATH
+            work = root / "work"
+            (work / "pkg").mkdir(parents=True)
+            (work / "pkg" / "calc.py").write_bytes(b"# header\r\ndef div(a, b):\r\n    return a / b\r\n")
+            patch_file = root / "fix.patch"
+            patch_file.write_bytes(
+                b"--- a/pkg/calc.py\r\n"
+                b"+++ b/pkg/calc.py\r\n"
+                b"@@ -1,2 +1,4 @@\r\n"
+                b" def div(a, b):\r\n"
+                b"+    if b == 0:\r\n"
+                b"+        return 0\r\n"
+                b"     return a / b\r\n"
+            )
+            with patch.object(pr_mock_e2e.shutil, "which", return_value=None), \
+                    patch.object(pr_mock_e2e, "_find_patch_executable", return_value=None):
+                ok, err = pr_mock_e2e._apply_fix_patch(work, patch_file)
+            self.assertTrue(ok, msg=err)
+            self.assertIn("if b == 0:", (work / "pkg" / "calc.py").read_text(encoding="utf-8"))
+
+
 
 if __name__ == "__main__":
     unittest.main()
