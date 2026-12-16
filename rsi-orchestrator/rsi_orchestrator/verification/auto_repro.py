@@ -403,14 +403,18 @@ def _extract_traceback_snippets(
     return extra
 
 
-def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict, list[dict], str | None], dict]:
+def _build_synthesizer(
+    provider: str,
+    model_name: str | None,
+    reasoning_effort: str | None = None,
+) -> Callable[[dict, list[dict], str | None], dict]:
     """Build an LLM-backed probe + patch synthesizer."""
     if provider == "antigravity":
         from rsi_analysis.models.antigravity_model import AntigravityModel
-        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180)
+        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180, reasoning_effort=reasoning_effort)
     elif provider == "codex":
         from rsi_analysis.models.codex_model import CodexModel
-        model = CodexModel(model_name, timeout=180)
+        model = CodexModel(model_name, timeout=180, reasoning_effort=reasoning_effort)
     else:
         from rsi_analysis.cli.main import ChatModel
         model = ChatModel(
@@ -418,6 +422,7 @@ def _build_synthesizer(provider: str, model_name: str | None) -> Callable[[dict,
             model_name or os.getenv("RSI_MODEL", ""),
             os.getenv("RSI_API_KEY"),
             timeout=120,
+            reasoning_effort=reasoning_effort,
         )
 
     sys_prompt = (
@@ -926,6 +931,7 @@ def verify_report(
     synthesizer: Callable[[dict, list[dict], str | None], dict] | None = None,
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     max_attempts: int = 3,
     active_mock_probe: bool = False,
     max_active_probes: int = 3,
@@ -1148,7 +1154,7 @@ def verify_report(
 
             if exec_res is None:
                 if synth_fn is None:
-                    synth_fn = _build_synthesizer(provider, model_name)
+                    synth_fn = _build_synthesizer(provider, model_name, reasoning_effort=reasoning_effort)
                 attempt_snippets = list(snippets)
                 last_script_text = ""
                 total_attempts = max(1, max_attempts)
@@ -1354,7 +1360,7 @@ def verify_report(
             case_dir = cases_dir / case_id
             case_dir.mkdir(parents=True, exist_ok=True)
             if synth_fn is None:
-                synth_fn = _build_synthesizer(provider, model_name)
+                synth_fn = _build_synthesizer(provider, model_name, reasoning_effort=reasoning_effort)
 
             snippets: list[dict] = []
             for rel_f in (p_target.get("files") or [])[:4]:
@@ -1760,6 +1766,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-workspace-container", default="/workspace", help="Remote container workspace path")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Synthesizer model name")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
     parser.add_argument("--max-attempts", type=int, default=3, help="Max probe synthesis/repair attempts per issue")
     parser.add_argument("--active-mock-probe", action="store_true", help="Run Mock-First active probing on high-risk PR diffs even when static review emitted APPROVE")
     parser.add_argument("--max-active-probes", type=int, default=3, help="Max active probe categories to execute per PR")
@@ -1782,6 +1789,7 @@ def main(argv: list[str] | None = None) -> int:
         remote_workspace_container=args.remote_workspace_container,
         provider=args.provider,
         model_name=args.model,
+        reasoning_effort=args.reasoning_effort,
         max_attempts=args.max_attempts,
         active_mock_probe=args.active_mock_probe,
         max_active_probes=args.max_active_probes,

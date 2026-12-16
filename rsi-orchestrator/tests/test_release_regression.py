@@ -182,3 +182,43 @@ class ReleaseRegressionTests(unittest.TestCase):
             )
         self.assertEqual(res["outcome"], "NEEDS_VERIFY")
         self.assertEqual(res["blocked_count"], 1)
+
+    def test_verify_mock_error_is_surfaced_and_reasoning_effort_is_forwarded(self):
+        sha = "b" * 40
+        base = sha + "~1"
+        case = {"id": "PRDIFF-09", "repo": "vllm", "label": "positive", "failure_mode": "CRASH",
+                "intro_sha": sha, "base_sha": base, "target_file": "vllm/runner.py"}
+        fake_report = {
+            "commit": sha,
+            "snapshots": {"target": sha},
+            "investigation_status": "converged",
+            "review_status": "partial",
+            "comparison": {"target_commit": sha, "requested_ref": base},
+            "pr_verdict": {"decision": "NEEDS_DYNAMIC_VERIFY"},
+            "issues": [
+                {"id": "B1", "status": "blocked", "question": "runtime check needed",
+                 "blocker": {"kind": "runtime_evidence"}}
+            ],
+        }
+        proc = subprocess.CompletedProcess(args=["main.py"], returncode=0, stdout=json.dumps(fake_report), stderr="")
+        captured_kwargs = {}
+
+        def failing_verify_report(**kwargs):
+            captured_kwargs.update(kwargs)
+            raise RuntimeError("mock container unreachable")
+
+        with patch.object(exam, "_ensure_clean_intro_commit"), \
+                patch.object(exam.subprocess, "run", return_value=proc), \
+                patch("rsi_orchestrator.verification.auto_repro.verify_report", side_effect=failing_verify_report):
+            res = exam._run_one_case(
+                case, clean_cache_root=self.root, full_cache_root=self.root, out_dir=self.root / "out_mock_err",
+                provider="chat", model_name="deepseek-flash", max_turns=5, upstream_vllm=None,
+                judge_gt=lambda c, r, act: {"verdict": "OTHER_DEFECT", "matched_issue_ids": []},
+                audit_extra=lambda c, r, i: {"verdict": "PLAUSIBLE_EDGE_CASE"},
+                audit_extras_enabled=False, methods_store=self.root / "m.json",
+                verify_mock=True, reasoning_effort="high",
+            )
+        self.assertEqual(captured_kwargs.get("reasoning_effort"), "high")
+        self.assertEqual(res["mock_verify_status"], "error")
+        self.assertIn("mock container unreachable", res["mock_verify_error"])
+

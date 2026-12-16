@@ -247,6 +247,7 @@ def run_inner_loop(
             synthesizer=repro_synthesizer,
             provider=provider,
             model_name=model_name,
+            reasoning_effort=reasoning_effort,
             max_attempts=max_repro_attempts,
             mock_runtime_pkgs=mock_runtime_pkgs,
             mock_hardening_root=mock_hardening_root,

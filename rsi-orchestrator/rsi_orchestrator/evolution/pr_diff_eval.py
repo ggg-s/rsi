@@ -510,37 +510,70 @@ def _run_one_case(
                 "detail": "Incomplete review or mismatched revision", "duration_s": round(time.time() - t0, 1)}
     issues = [i for i in report.get("issues") or [] if (i.get("critic_review") or {}).get("verdict")
               not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")]
-    if verify_mock and any(str(i.get("status") or "").lower() in ("supported", "blocked") for i in issues):
-        try:
-            from rsi_orchestrator.verification.auto_repro import verify_report
-            repro = verify_report(
-                register_probes=False,
-                report_path=report_path,
-                target_repo=clean_repo,
-                out_dir=case_dir / "repro",
-                target_name=cid,
-                head_sha=case["intro_sha"],
-                executor=executor,
-                remote_mock=remote_mock,
-                provider=provider,
-                model_name=model_name,
-            )
-            vp = repro.get("verified_report")
-            if vp and Path(vp).is_file():
-                v_rep = json.loads(Path(vp).read_text(encoding="utf-8"))
-                for row in v_rep.get("issues") or []:
-                    if row.get("status") == "supported" and not row.get("attribution"):
-                        row["attribution"] = "introduced_by_pr"
-                try:
-                    from rsi_analysis.inputs.pr_input import build_pr_verdict
-                    v_rep["pr_verdict"] = build_pr_verdict(v_rep.get("issues") or [])
-                except Exception:
-                    pass
-                report = v_rep
-                issues = [i for i in report.get("issues") or [] if (i.get("critic_review") or {}).get("verdict")
-                          not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")]
-        except Exception:
-            pass
+    mock_verify_status = "not_requested"
+    mock_verify_error: str | None = None
+    mock_repro_summary: dict[str, Any] | None = None
+    if verify_mock:
+        if any(str(i.get("status") or "").lower() in ("supported", "blocked") for i in issues):
+            try:
+                from rsi_orchestrator.verification.auto_repro import verify_report
+                repro = verify_report(
+                    register_probes=False,
+                    report_path=report_path,
+                    target_repo=clean_repo,
+                    out_dir=case_dir / "repro",
+                    target_name=cid,
+                    head_sha=case["intro_sha"],
+                    executor=executor,
+                    remote_mock=remote_mock,
+                    provider=provider,
+                    model_name=model_name,
+                    reasoning_effort=reasoning_effort,
+                )
+                if repro.get("env_down"):
+                    mock_verify_status = "env_down"
+                    mock_verify_error = str(
+                        (repro.get("remote_health") or {}).get("detail") or "verification_environment_down"
+                    )[:400]
+                    print(f"[WARN] {cid}: mock verification env_down: {mock_verify_error}", file=sys.stderr, flush=True)
+                else:
+                    mock_verify_status = "ok"
+                    mock_repro_summary = {
+                        "confirmed_ids": list(repro.get("confirmed_ids") or []),
+                        "refuted_ids": list(repro.get("refuted_ids") or []),
+                        "unreachable_ids": list(repro.get("unreachable_ids") or []),
+                        "inconclusive_ids": list(repro.get("inconclusive_ids") or []),
+                    }
+                    vp = repro.get("verified_report")
+                    if vp and Path(vp).is_file():
+                        v_rep = json.loads(Path(vp).read_text(encoding="utf-8"))
+                        for row in v_rep.get("issues") or []:
+                            if row.get("status") == "supported" and not row.get("attribution"):
+                                row["attribution"] = "introduced_by_pr"
+                        try:
+                            from rsi_analysis.inputs.pr_input import build_pr_verdict
+                            v_rep["pr_verdict"] = build_pr_verdict(v_rep.get("issues") or [])
+                        except Exception as verdict_exc:
+                            print(
+                                f"[WARN] {cid}: build_pr_verdict after mock verify failed: {verdict_exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        report = v_rep
+                        issues = [i for i in report.get("issues") or [] if (i.get("critic_review") or {}).get("verdict")
+                                  not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")]
+            except Exception as exc:
+                mock_verify_status = "error"
+                mock_verify_error = f"{type(exc).__name__}: {exc}"[:400]
+                print(f"[WARN] {cid}: verify_report failed: {mock_verify_error}", file=sys.stderr, flush=True)
+        else:
+            mock_verify_status = "skipped_no_actionable"
+
+    mock_meta: dict[str, Any] = {"mock_verify_status": mock_verify_status}
+    if mock_verify_error is not None:
+        mock_meta["mock_verify_error"] = mock_verify_error
+    if mock_repro_summary is not None:
+        mock_meta["mock_repro_summary"] = mock_repro_summary
     actionable = [i for i in issues if str(i.get("status") or "").lower() in ("supported", "blocked")]
     supported = [i for i in issues if str(i.get("status") or "").lower() == "supported"]
     blocked = [i for i in issues if str(i.get("status") or "").lower() == "blocked"]
@@ -557,6 +590,7 @@ def _run_one_case(
                 "failure_mode": case.get("failure_mode", "NONE"),
                 "outcome": "ERROR",
                 "detail": f"judge_failed: {exc}",
+                **mock_meta,
                 "report_path": str(report_path),
                 "duration_s": round(time.time() - t0, 1),
             }
@@ -611,6 +645,7 @@ def _run_one_case(
             "strict_gates": strict_info,
             "judge": jres,
             "extra_audits": extra_audits,
+            **mock_meta,
             "report_path": str(report_path),
             "duration_s": round(time.time() - t0, 1),
         }
@@ -663,6 +698,7 @@ def _run_one_case(
             else ("NEEDS_VERIFY" if pr_verdict.get("decision") == "NEEDS_DYNAMIC_VERIFY" else "TN")
         ),
         "extra_audits": extra_audits,
+        **mock_meta,
         "report_path": str(report_path),
         "duration_s": round(time.time() - t0, 1),
     }
@@ -873,7 +909,13 @@ def run_pr_diff_suite(
     check_inputs = _run_inputs(args)
     check_inputs["verify_mock"] = bool(verify_mock)
     unchanged = inputs == check_inputs
-    complete = unchanged and not (pos_err or neg_err) and len(results) == len(cases)
+    mock_errors = [
+        {"case_id": r["id"], "status": r.get("mock_verify_status"), "error": r.get("mock_verify_error")}
+        for r in results
+        if r.get("mock_verify_status") in ("error", "env_down")
+    ]
+    mock_ok = (not verify_mock) or (len(mock_errors) == 0)
+    complete = unchanged and mock_ok and not (pos_err or neg_err) and len(results) == len(cases)
     strict_recall = round(strict_hits / len(pos), 4) if pos else 0.0
     semantic_recall = round(semantic_hits / len(pos), 4) if pos else 0.0
     scorecard = {
@@ -887,6 +929,14 @@ def run_pr_diff_suite(
         "defect_recall": semantic_recall,
         "false_positives": neg_fp,
         "elapsed_s": round(time.time() - t_start, 1),
+        "mock_verification": {
+            "enabled": bool(verify_mock),
+            "verified_cases": sum(1 for r in results if r.get("mock_verify_status") == "ok"),
+            "skipped_cases": sum(1 for r in results if r.get("mock_verify_status") == "skipped_no_actionable"),
+            "error_cases": sum(1 for r in results if r.get("mock_verify_status") == "error"),
+            "env_down_cases": sum(1 for r in results if r.get("mock_verify_status") == "env_down"),
+            "errors": mock_errors,
+        },
         "positive": {
             "total": len(pos),
             "strict_hits": strict_hits,
@@ -957,6 +1007,13 @@ def run_pr_diff_suite(
         f"FALSE_POSITIVE={extra_counts.get('FALSE_POSITIVE', 0)}",
         flush=True,
     )
+    if verify_mock:
+        mv = scorecard["mock_verification"]
+        print(
+            f"Mock Verification: verified={mv['verified_cases']}, skipped={mv['skipped_cases']}, "
+            f"errors={mv['error_cases']}, env_down={mv['env_down_cases']}",
+            flush=True,
+        )
     print(f"WROTE: {sc_path} and {eb_path}", flush=True)
     return scorecard
 

@@ -128,8 +128,14 @@ def patched_text(root: Path, patch: Path) -> str:
         target = Path(tmp) / rel
         target.parent.mkdir(parents=True)
         target.write_bytes(old.replace("\r\n", "\n").encode("utf-8"))
-        subprocess.run(["git", "apply", "--no-index", "-"], cwd=tmp, input=text.replace("\r\n", "\n"),
-                       text=True, check=True, capture_output=True, timeout=30)
+        subprocess.run(
+            ["git", "apply", "--no-index", "-"],
+            cwd=tmp,
+            input=text.replace("\r\n", "\n").encode("utf-8"),
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
         new = target.read_text(encoding="utf-8")
     if rel == PROMPTS:
         prompt_diff(old, new)

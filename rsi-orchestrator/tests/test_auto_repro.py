@@ -534,6 +534,13 @@ class AutoReproTests(unittest.TestCase):
             self.assertTrue(ok, msg=err)
             self.assertIn("if b == 0:", (work / "pkg" / "calc.py").read_text(encoding="utf-8"))
 
+            # 3. Synthesizer forwards reasoning_effort to ChatModel
+            with patch.dict("os.environ", {"RSI_MODEL_URL": "http://newapi.internal/v1/chat/completions"}):
+                with patch("rsi_analysis.cli.main.ChatModel") as mock_chat:
+                    auto_repro._build_synthesizer("chat", "deepseek-flash", reasoning_effort="high")
+                    self.assertEqual(mock_chat.call_args.kwargs.get("reasoning_effort"), "high")
+
+
 
 
 if __name__ == "__main__":

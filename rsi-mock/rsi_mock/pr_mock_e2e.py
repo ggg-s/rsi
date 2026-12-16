@@ -513,6 +513,7 @@ def _apply_fix_patch(work_repo: Path, fix_patch: Path) -> tuple[bool, str | None
     # Tier 2: `git apply --no-index` (available out-of-the-box on Windows whenever Git is installed)
     git_exe = shutil.which("git")
     if git_exe:
+        patch_bytes = patch_text.encode("utf-8")
         for extra_flags in (
             ["--recount", "--whitespace=nowarn"],
             ["--recount", "--ignore-space-change", "--whitespace=nowarn", "-C1"],
@@ -521,25 +522,25 @@ def _apply_fix_patch(work_repo: Path, fix_patch: Path) -> tuple[bool, str | None
                 chk = subprocess.run(
                     [git_exe, "apply", "--no-index", "--check", "-p1", *extra_flags, "-"],
                     cwd=work_repo,
-                    input=patch_text,
+                    input=patch_bytes,
                     capture_output=True,
-                    text=True,
                     timeout=30,
                 )
                 if chk.returncode == 0:
                     app = subprocess.run(
                         [git_exe, "apply", "--no-index", "-p1", *extra_flags, "-"],
                         cwd=work_repo,
-                        input=patch_text,
+                        input=patch_bytes,
                         capture_output=True,
-                        text=True,
                         timeout=30,
                     )
                     if app.returncode == 0:
                         return True, None
-                    errors.append(f"git apply: {app.stderr.strip()}")
+                    err_txt = (app.stderr or b"").decode("utf-8", errors="replace").strip()
+                    errors.append(f"git apply: {err_txt}")
                 else:
-                    errors.append(f"git apply --check: {chk.stderr.strip()}")
+                    err_txt = (chk.stderr or b"").decode("utf-8", errors="replace").strip()
+                    errors.append(f"git apply --check: {err_txt}")
             except (OSError, subprocess.SubprocessError) as exc:
                 errors.append(f"git apply error: {exc}")
                 break

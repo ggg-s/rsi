@@ -317,6 +317,7 @@ def build_llm_mechanism_judge(
     *,
     provider: str = "antigravity",
     model: str = "gemini-4-neon-medium",
+    reasoning_effort: str | None = None,
     cache_path: Path | None = None,
 ):
     """Build a frozen, content-hashed LLM-as-a-Judge that evaluates defect mechanism alignment.
@@ -412,10 +413,10 @@ def build_llm_mechanism_judge(
 
         if provider == "antigravity":
             from rsi_analysis.models.antigravity_model import AntigravityModel
-            llm = AntigravityModel(model or "gemini-4-neon-medium", timeout=180)
+            llm = AntigravityModel(model or "gemini-4-neon-medium", timeout=180, reasoning_effort=reasoning_effort)
         elif provider == "codex":
             from rsi_analysis.models.codex_model import CodexModel
-            llm = CodexModel(model, timeout=180)
+            llm = CodexModel(model, timeout=180, reasoning_effort=reasoning_effort)
         else:
             from rsi_analysis.cli.main import ChatModel
             llm = ChatModel(
@@ -423,6 +424,7 @@ def build_llm_mechanism_judge(
                 model or os.getenv("RSI_MODEL", ""),
                 os.getenv("RSI_API_KEY"),
                 timeout=120,
+                reasoning_effort=reasoning_effort,
             )
 
         try:
@@ -945,6 +947,7 @@ def run_suite_batch(
         build_llm_mechanism_judge(
             provider=provider,
             model=model,
+            reasoning_effort=reasoning_effort,
             cache_path=out_dir / "mechanism_judge_cache.json",
         )
         if llm_judge
@@ -1097,6 +1100,7 @@ def run_suite_batch(
                         remote_workspace_container=remote_workspace_container,
                         provider=provider,
                         model_name=model,
+                        reasoning_effort=reasoning_effort,
                         active_mock_probe=active_mock_probe,
                         base_sha=case.get("base_sha"),
                         head_sha=case.get("head_sha"),
@@ -1254,6 +1258,7 @@ def main(argv: list[str] | None = None) -> int:
         build_llm_mechanism_judge(
             provider=args.provider,
             model=args.model,
+            reasoning_effort=args.reasoning_effort,
             cache_path=args.judge_cache or (args.reports_dir / "mechanism_judge_cache.json"),
         )
         if args.llm_judge
