@@ -1041,7 +1041,7 @@ def run_suite_batch(
                 "--model", model,
                 "--checkpoint", str(ckpt_path),
             ])
-            if reasoning_effort and provider in ("antigravity", "codex"):
+            if reasoning_effort:
                 base_cmd.extend(["--reasoning-effort", reasoning_effort])
             if max_turns and max_turns > 0:
                 base_cmd.extend(["--max-turns", str(max_turns)])

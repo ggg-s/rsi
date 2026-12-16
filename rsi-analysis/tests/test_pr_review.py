@@ -638,6 +638,61 @@ class PRReviewTests(unittest.TestCase):
             matched = resolve_matching_upstream_ref(bare_bundle / "vllm-ascend", pl_sha, bare_bundle / "vllm")
             self.assertEqual(matched, old_up_sha)
 
+    def test_pinned_upstream_ref_and_shallow_cache_upgrade_and_windows_nolock(self):
+        from unittest.mock import patch
+        from rsi_analysis.inputs import pr_input
+        from rsi_analysis.inputs.repository import discover_vllm_sources, resolve_matching_upstream_ref
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Full upstream checkout with 2 commits
+            full_up = root / "workspaces" / "vllm"
+            (full_up / "vllm").mkdir(parents=True)
+            subprocess.run(["git", "init", str(full_up)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(full_up), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(full_up), "config", "user.name", "t"], check=True, capture_output=True)
+            (full_up / "vllm" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(full_up), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(full_up), "commit", "-m", "c1"], check=True, capture_output=True)
+            pinned_sha = subprocess.check_output(["git", "-C", str(full_up), "rev-parse", "HEAD"], text=True).strip()
+
+            (full_up / "vllm" / "__init__.py").write_text("v = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(full_up), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(full_up), "commit", "-m", "c2"], check=True, capture_output=True)
+
+            # 2. Plugin repo explicitly pinning `VLLM_COMMIT: <pinned_sha>` even though commit timestamp is newer
+            pl_src = root / "src_ascend"
+            pl_src.mkdir()
+            subprocess.run(["git", "init", str(pl_src)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pl_src), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pl_src), "config", "user.name", "t"], check=True, capture_output=True)
+            (pl_src / "Dockerfile").write_text(f"ARG VLLM_COMMIT={pinned_sha}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(pl_src), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pl_src), "commit", "-m", "pin"], check=True, capture_output=True)
+            pl_sha = subprocess.check_output(["git", "-C", str(pl_src), "rev-parse", "HEAD"], text=True).strip()
+            self.assertEqual(resolve_matching_upstream_ref(pl_src, pl_sha, full_up), pinned_sha)
+
+            # 3. Shallow bare cache sibling is upgraded to full_up via search_roots; PR-cache owner__repo name also resolves
+            cache_dir = root / "cache"
+            for name, src, sha in (("vllm-ascend", pl_src, pl_sha), ("vllm", full_up, "HEAD")):
+                bp = cache_dir / name
+                subprocess.run(["git", "init", "--bare", str(bp)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(bp), "fetch", "--depth=1", f"file://{src}", sha], check=True, capture_output=True)
+            pair = discover_vllm_sources(cache_dir / "vllm-ascend", search_roots=[root / "workspaces"])
+            self.assertEqual(pair, ((cache_dir / "vllm-ascend").resolve(), full_up.resolve()))
+
+            pr_cache = root / "pr_cache" / "vllm-project__vllm-ascend.git"
+            subprocess.run(["git", "init", "--bare", str(pr_cache)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pr_cache), "fetch", str(pl_src), pl_sha], check=True, capture_output=True)
+            pr_pair = discover_vllm_sources(pr_cache, search_roots=[root / "workspaces"])
+            self.assertEqual(pr_pair, (pr_cache.resolve(), full_up.resolve()))
+
+            # 4. Windows fcntl=None fallback runs cleanly without ImportError/AttributeError
+            with patch.object(pr_input, "fcntl", None), \
+                    patch.object(pr_input, "_fetch_pr_checkout_locked", return_value={"ok": True}):
+                res = pr_input.fetch_pr_checkout({"owner": "o", "repo": "r", "kind": "pr"}, cache_root=root / "locks")
+                self.assertEqual(res, {"ok": True})
+
 
 if __name__ == "__main__":
     unittest.main()

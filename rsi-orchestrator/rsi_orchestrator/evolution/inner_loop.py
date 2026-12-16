@@ -72,6 +72,7 @@ def _default_run_analysis(
     analysis_main: Path = ANALYSIS_MAIN,
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     base_ref: str | None = None,
     previous_release: str | None = None,
     target_ref: str | None = None,
@@ -101,6 +102,8 @@ def _default_run_analysis(
     ]
     if model_name:
         cmd.extend(["--model", model_name])
+    if reasoning_effort:
+        cmd.extend(["--reasoning-effort", reasoning_effort])
     if base_ref:
         cmd.extend(["--base", base_ref])
     elif previous_release:
@@ -145,6 +148,7 @@ def run_inner_loop(
     remote_workspace_container: str = "/workspace",
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     base_ref: str | None = None,
     previous_release: str | None = None,
     target_ref: str | None = None,
@@ -185,6 +189,7 @@ def run_inner_loop(
             analysis_main=analysis_main,
             provider=provider,
             model_name=model_name,
+            reasoning_effort=reasoning_effort,
             base_ref=base_ref,
             previous_release=previous_release,
             target_ref=target_ref,
@@ -526,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-workspace-container", default="/workspace")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Model name for analysis, probe synthesis, and reflection")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"),
+                        help="Explicit reasoning effort for analysis and synthesis models")
     parser.add_argument("--base", dest="base_ref", help="Optional git base ref for PR/branch diff analysis")
     parser.add_argument("--previous-release", dest="previous_release", help="Optional git ref for direct diff without merge-base")
     parser.add_argument("--ref", dest="target_ref", help="Optional git target ref")
@@ -556,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         remote_workspace_container=args.remote_workspace_container,
         provider=args.provider,
         model_name=args.model,
+        reasoning_effort=args.reasoning_effort,
         base_ref=args.base_ref,
         previous_release=args.previous_release,
         target_ref=args.target_ref,

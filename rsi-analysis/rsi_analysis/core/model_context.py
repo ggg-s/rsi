@@ -14,6 +14,14 @@ COUNTERCHECK_SCHEMA = {"type": "object", "properties": {
     "outcome": {"type": "string", "enum": ["refutes", "does_not_refute", "unresolved"]},
     "reason": {"type": "string"}, "evidence": {**EVIDENCE_SCHEMA, "minItems": 1}},
     "required": ["outcome", "reason", "evidence"], "additionalProperties": False}
+VERIFICATION_HINT_SCHEMA = {"type": "object", "properties": {
+    "surface": {"type": "string", "enum": [
+        "control_flow", "collective_symmetry", "config_budget",
+        "kv_lifecycle", "http_routing", "real_hardware_timing"]},
+    "requires_real_hardware": {"type": "boolean"},
+    "required_levels": {"type": "array", "items": {"type": "string", "enum": ["L1", "L2", "L3", "L4"]}, "maxItems": 4},
+    "required_evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 6}},
+    "additionalProperties": False}
 RECORD_FIELDS = {
     "phase": {"type": "string", "enum": list(ALL_PHASES)},
     **{key: {"type": "string"} for key in ("id", "question", "resource", "configuration", "observation",
@@ -27,6 +35,7 @@ ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
     "attribution": {"type": "string", "enum": ["introduced_by_pr", "amplified_by_pr", "pre_existing"]},
     "explains_symptom": {"type": "string"},
     "repair": {"type": ["object", "string"]},
+    "verification_hint": VERIFICATION_HINT_SCHEMA,
     "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]}},
     "required": ["id", "phase", "status", "question", "resource", "configuration", "observation", "evidence"],
     "allOf": [

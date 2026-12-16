@@ -224,6 +224,53 @@ def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
             row["attribution"] = attr
         if raw.get("explains_symptom") not in (None, ""):
             row["explains_symptom"] = text_field(raw["explains_symptom"], "explains_symptom")
+        if isinstance(raw.get("verification_hint"), dict):
+            vh = raw["verification_hint"]
+            clean_vh = {}
+            surf = str(vh.get("surface") or "").strip().lower()
+            surf_aliases = {
+                "collective_control_flow": "collective_symmetry",
+                "collective": "collective_symmetry",
+                "comm_ledger": "collective_symmetry",
+                "python_control_flow": "control_flow",
+                "state_machine": "control_flow",
+                "config": "config_budget",
+                "kv": "kv_lifecycle",
+                "http": "http_routing",
+                "router": "http_routing",
+                "hardware": "real_hardware_timing",
+                "real_npu": "real_hardware_timing",
+            }
+            surf = surf_aliases.get(surf, surf)
+            if surf in (
+                "control_flow", "collective_symmetry", "config_budget",
+                "kv_lifecycle", "http_routing", "real_hardware_timing",
+            ):
+                clean_vh["surface"] = surf
+            if isinstance(vh.get("requires_real_hardware"), bool):
+                clean_vh["requires_real_hardware"] = vh["requires_real_hardware"]
+            elif isinstance(vh.get("requires_real_hardware"), str) and vh["requires_real_hardware"].strip().lower() in ("true", "false"):
+                clean_vh["requires_real_hardware"] = vh["requires_real_hardware"].strip().lower() == "true"
+            raw_lvls = vh.get("required_levels")
+            if isinstance(raw_lvls, str):
+                raw_lvls = [raw_lvls]
+            if isinstance(raw_lvls, list):
+                lvls = []
+                for item in raw_lvls[:4]:
+                    up = str(item or "").strip().upper()
+                    if up in ("L1", "L2", "L3", "L4") and up not in lvls:
+                        lvls.append(up)
+                if lvls:
+                    clean_vh["required_levels"] = lvls
+            raw_ev = vh.get("required_evidence")
+            if isinstance(raw_ev, str):
+                raw_ev = [raw_ev]
+            if isinstance(raw_ev, list):
+                evs = [str(x).strip()[:64] for x in raw_ev[:6] if str(x or "").strip()]
+                if evs:
+                    clean_vh["required_evidence"] = evs
+            if clean_vh:
+                row["verification_hint"] = clean_vh
     else:
         row["boundaries"] = [text_field(entry, "boundary") for entry in
                              items(raw.get("boundaries", []), "boundaries", minimum=int(status == "checked"), maximum=16)]

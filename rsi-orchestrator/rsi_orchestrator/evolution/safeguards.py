@@ -4,7 +4,10 @@ from __future__ import annotations
 import ast
 import contextlib
 import difflib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows compatibility
+    fcntl = None
 import hashlib
 import json
 import os
@@ -319,7 +322,8 @@ def _record_exposure(store, keys, *, sealed=False):
     development = store.parent / "development_seen.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with ledger.open("a+", encoding="utf-8") as fh, development.open("a+", encoding="utf-8") as dev:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_EX)
         fh.seek(0)
         if any(keys.intersection(json.loads(line)) for line in fh):
             raise ValueError("Holdout already consumed")

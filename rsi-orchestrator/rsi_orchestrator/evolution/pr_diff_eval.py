@@ -40,6 +40,17 @@ REPO_URLS: dict[str, str] = {
     "vllm": "https://github.com/vllm-project/vllm.git",
     "sglang": "https://github.com/sgl-project/sglang.git",
 }
+
+
+def _repo_origin_url(repo_name: str) -> str:
+    env_key = f"RSI_{repo_name.upper().replace('-', '_')}_GIT_URL"
+    if os.getenv(env_key, "").strip():
+        return os.getenv(env_key, "").strip()
+    mirror = os.getenv("RSI_GIT_MIRROR", "").strip().rstrip("/")
+    default_url = REPO_URLS[repo_name]
+    if mirror and default_url.startswith("https://github.com/"):
+        return f"{mirror}/{default_url[len('https://github.com/'):]}"
+    return default_url
 DEFAULT_CLEAN_CACHE = Path.home() / ".cache" / "rsi-analysis" / "dev_corpus_repos"
 DEFAULT_FULL_CACHE = Path.home() / ".cache" / "rsi-analysis" / "full_repos"
 
@@ -65,7 +76,7 @@ def _ensure_clean_intro_commit(repo_name: str, clean_repo: Path, intro_sha: str)
             clean_repo.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(["git", "init", "--bare", str(clean_repo)], check=True, capture_output=True, text=True)
             subprocess.run(
-                ["git", "-C", str(clean_repo), "remote", "add", "origin", REPO_URLS[repo_name]],
+                ["git", "-C", str(clean_repo), "remote", "add", "origin", _repo_origin_url(repo_name)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -119,19 +130,20 @@ def _read_diff(repo: Path, base_ref: str, head_ref: str, files: list[str] | None
     return ""
 
 
-def _make_model(provider: str, model_name: str):
+def _make_model(provider: str, model_name: str, reasoning_effort: str | None = None):
     if provider == "antigravity":
         from rsi_analysis.models.antigravity_model import AntigravityModel
-        return AntigravityModel(model_name, timeout=120)
+        return AntigravityModel(model_name, timeout=120, reasoning_effort=reasoning_effort)
     if provider == "codex":
         from rsi_analysis.models.codex_model import CodexModel
-        return CodexModel(model_name, timeout=120)
+        return CodexModel(model_name, timeout=120, reasoning_effort=reasoning_effort)
     from rsi_analysis.cli.main import ChatModel
     return ChatModel(
         os.getenv("RSI_MODEL_URL", ""),
         model_name or os.getenv("RSI_MODEL", ""),
         os.getenv("RSI_API_KEY"),
         timeout=120,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -174,7 +186,7 @@ def _compact_issue(iss: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_judges(provider: str, model_name: str, cache_path: Path):
+def _build_judges(provider: str, model_name: str, cache_path: Path, reasoning_effort: str | None = None):
     cache_lock = threading.Lock()
     cache: dict[str, dict[str, Any]] = {}
     if cache_path.is_file():
@@ -193,7 +205,7 @@ def _build_judges(provider: str, model_name: str, cache_path: Path):
 
     def ask(messages):
         # Never share a stateful judge conversation across cases or worker threads.
-        model = _make_model(provider, model_name)
+        model = _make_model(provider, model_name, reasoning_effort=reasoning_effort)
         try:
             return model.respond(messages)
         finally:
@@ -366,6 +378,7 @@ def _run_inputs(args):
             "analyzer_sha256": code.hexdigest(), "grader_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "methods_sha256": hashlib.sha256(args.methods_store.read_bytes()).hexdigest(),
             "model": f"{args.provider}:{args.model}",
+            "reasoning_effort": getattr(args, "reasoning_effort", None),
             "judge": f"{args.judge_provider or args.provider}:{args.judge_model or args.model}",
             "max_turns": args.max_turns, "audit_extras": not args.no_extra_audit,
             "upstream": str(args.upstream_vllm) if args.upstream_vllm else None}
@@ -389,6 +402,7 @@ def _run_one_case(
     executor: str = "auto",
     remote_mock: str | None = None,
     analysis_main: Path = ANALYSIS_MAIN,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     cid = case["id"]
     repo_name = case["repo"]
@@ -429,6 +443,8 @@ def _run_one_case(
         "--ref",
         case["intro_sha"],
     ]
+    if reasoning_effort:
+        cmd.extend(["--reasoning-effort", reasoning_effort])
     if max_turns > 0:
         cmd.extend(["--max-turns", str(max_turns)])
     else:
@@ -658,6 +674,7 @@ def run_pr_diff_suite(
     out_dir: Path,
     provider: str = "antigravity",
     model: str = "gemini-4-neon-medium",
+    reasoning_effort: str | None = None,
     methods_store: Path = RESOURCES_DIR / "learned_methods.json",
     judge_provider: str | None = None,
     judge_model: str | None = None,
@@ -678,6 +695,7 @@ def run_pr_diff_suite(
         out_dir=out_dir,
         provider=provider,
         model=model,
+        reasoning_effort=reasoning_effort,
         methods_store=methods_store,
         judge_provider=judge_provider,
         judge_model=judge_model,
@@ -692,13 +710,48 @@ def run_pr_diff_suite(
     if args.upstream_vllm and not args.upstream_vllm.is_dir():
         raise ValueError("Missing requested upstream checkout")
     if args.upstream_vllm is None:
-        for cand_up in (args.full_cache_root / "vllm", args.clean_cache_root / "vllm"):
-            if cand_up.is_dir() and (
-                (cand_up / ".git").exists() or ((cand_up / "HEAD").is_file() and (cand_up / "objects").is_dir())
-            ):
-                if _git(cand_up, "rev-list", "-n", "1", "--all", timeout=10).returncode == 0:
-                    args.upstream_vllm = cand_up
-                    break
+        env_up = os.getenv("RSI_UPSTREAM_VLLM", "").strip()
+        workspace_sibling = ANALYSIS_MAIN.resolve().parents[2] / "vllm"
+        cand_list = [
+            *([Path(env_up)] if env_up else []),
+            workspace_sibling,
+            Path("/vllm-workspace/vllm"),
+            Path("/work/rsi-mock/mock-runtime/vllm_src"),
+            args.full_cache_root / "vllm",
+            args.clean_cache_root / "vllm",
+        ]
+        shallow_fallback: Path | None = None
+        for cand_up in cand_list:
+            try:
+                if not cand_up.is_dir():
+                    continue
+                is_git = (cand_up / ".git").exists() or ((cand_up / "HEAD").is_file() and (cand_up / "objects").is_dir())
+            except OSError:
+                continue
+            if not is_git:
+                continue
+            if _git(cand_up, "rev-list", "-n", "1", "--all", timeout=10).returncode != 0:
+                continue
+            try:
+                is_shallow = (cand_up / "shallow").is_file() or (cand_up / ".git" / "shallow").is_file()
+            except OSError:
+                is_shallow = False
+            if not is_shallow:
+                sh_probe = _git(cand_up, "rev-parse", "--is-shallow-repository", timeout=5)
+                is_shallow = sh_probe.returncode == 0 and sh_probe.stdout.strip().lower() == "true"
+            if not is_shallow:
+                args.upstream_vllm = cand_up
+                break
+            if shallow_fallback is None:
+                shallow_fallback = cand_up
+        if args.upstream_vllm is None and shallow_fallback is not None:
+            args.upstream_vllm = shallow_fallback
+            print(
+                f"[WARN] Auto-discovered upstream vllm at {shallow_fallback} is a shallow repository; "
+                f"clone a full vllm repo to {workspace_sibling} (or pass --upstream) for complete historical baseline resolution.",
+                file=sys.stderr,
+                flush=True,
+            )
     inputs = _run_inputs(args)
     inputs["verify_mock"] = bool(verify_mock)
     suite = json.loads(args.suite.read_text(encoding="utf-8"))
@@ -724,6 +777,7 @@ def run_pr_diff_suite(
         args.judge_provider or args.provider,
         args.judge_model or args.model,
         args.out_dir / "judge_cache.json",
+        reasoning_effort=args.reasoning_effort,
     )
 
     results: list[dict[str, Any]] = []
@@ -751,6 +805,8 @@ def run_pr_diff_suite(
         case_kwargs.update(verify_mock=True, executor=executor, remote_mock=remote_mock)
     if analysis_main != ANALYSIS_MAIN:
         case_kwargs["analysis_main"] = analysis_main
+    if args.reasoning_effort:
+        case_kwargs["reasoning_effort"] = args.reasoning_effort
 
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futs = {
@@ -911,6 +967,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--provider", default="antigravity")
     parser.add_argument("--model", default="gemini-4-neon-high")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
     parser.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json")
     parser.add_argument("--judge-provider", default=None)
     parser.add_argument("--judge-model", default=None)
@@ -930,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         provider=args.provider,
         model=args.model,
+        reasoning_effort=args.reasoning_effort,
         methods_store=args.methods_store,
         judge_provider=args.judge_provider,
         judge_model=args.judge_model,

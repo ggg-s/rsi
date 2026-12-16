@@ -1,5 +1,7 @@
 """Read-only tools over a pinned Git snapshot."""
 
+from __future__ import annotations
+
 import ast
 import mmap
 import os
@@ -52,13 +54,94 @@ def _resolve_git_default_rev(path):
     return None
 
 
+_PINNED_UPSTREAM_PATTERNS = (
+    re.compile(r"(?:VLLM_COMMIT|VLLM_VERSION|vllm_version|SGLANG_COMMIT|SGLANG_VERSION)\s*[:=?]+\s*['\"]?([0-9a-fA-F]{7,40}|v?\d+\.\d+\.\d+(?:rc\d+|a\d+|b\d+)?)['\"]?"),
+    re.compile(r"(?:vllm|sglang)(?:\.git)?@([0-9a-fA-F]{7,40}|v?\d+\.\d+\.\d+(?:rc\d+|a\d+|b\d+)?)"),
+)
+_PIN_CANDIDATE_FILES = (
+    "Dockerfile",
+    "Dockerfile.a3",
+    "Dockerfile.openEuler",
+    "requirements.txt",
+    "pyproject.toml",
+    ".github/workflows/vllm_ascend_test.yaml",
+    ".github/workflows/pr_test.yaml",
+)
+
+
+def is_shallow_git_repo(path) -> bool:
+    """Return True when `path` is a shallow Git repository (e.g. `--depth=2` bare cache)."""
+    p = Path(path)
+    if (p / "shallow").is_file() or (p / ".git" / "shallow").is_file():
+        return True
+    try:
+        probe = subprocess.run(
+            ["git", "-C", str(p), "rev-parse", "--is-shallow-repository"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if probe.returncode == 0:
+            return probe.stdout.strip().lower() == "true"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def _extract_pinned_upstream_refs(target_path, target_commit) -> list[str]:
+    """Extract explicit upstream vllm/sglang commit SHAs or version tags pinned inside `target_path@target_commit`."""
+    pins: list[str] = []
+    for rel_file in _PIN_CANDIDATE_FILES:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(target_path), "show", f"{target_commit}:{rel_file}"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0 or not proc.stdout:
+            continue
+        text = proc.stdout[:32000]
+        for pat in _PINNED_UPSTREAM_PATTERNS:
+            for m in pat.finditer(text):
+                cand = m.group(1).strip()
+                if cand and cand.lower() not in ("main", "master", "head") and cand not in pins:
+                    pins.append(cand)
+                    if not cand.startswith("v") and re.match(r"^\d+\.\d+\.\d+", cand):
+                        pins.append("v" + cand)
+    return pins
+
+
+def _verify_commit_in_repo(repo_path, ref_candidate: str) -> str | None:
+    try:
+        probe = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{ref_candidate}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            return probe.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
-    """Match upstream's parent-branch commit to target_commit's timestamp when --upstream-ref is omitted."""
+    """Match upstream's pinned or parent-branch commit to target_commit when --upstream-ref is omitted."""
     if not target_commit:
         return _resolve_git_default_rev(upstream_path)
     default_up = _resolve_git_default_rev(upstream_path)
     if not default_up:
         return None
+    # 1. Prefer an exact commit/tag pinned by the plugin repo itself (Dockerfile / CI workflow) when available locally.
+    for pin in _extract_pinned_upstream_refs(target_path, target_commit):
+        verified = _verify_commit_in_repo(upstream_path, pin)
+        if verified:
+            return verified
+    # 2. Match by commit timestamp on upstream default branch, then across `--all` refs (helps bare caches).
     try:
         ts_proc = subprocess.run(
             ["git", "-C", str(target_path), "show", "-s", "--format=%ct", str(target_commit)],
@@ -69,21 +152,53 @@ def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
         raw_ts = ts_proc.stdout.strip() if ts_proc.returncode == 0 else ""
         if raw_ts.isdigit():
             cutoff = int(raw_ts) + 60
-            matched = subprocess.run(
-                ["git", "-C", str(upstream_path), "rev-list", "-n", "1", f"--before={cutoff}", default_up],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if matched.returncode == 0 and matched.stdout.strip():
-                return matched.stdout.strip()
+            for rev_scope in (default_up, "--all"):
+                matched = subprocess.run(
+                    ["git", "-C", str(upstream_path), "rev-list", "-n", "1", f"--before={cutoff}", rev_scope],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if matched.returncode == 0 and matched.stdout.strip():
+                    return matched.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
     return default_up
 
 
-def discover_vllm_sources(directory):
-    """Find the local upstream engine and plugin repo (working tree or bare repo) in a bundle or beside a plugin root."""
+def default_upstream_search_roots() -> list[Path]:
+    """Standard machine-local locations where full upstream `vllm`/`sglang` checkouts may reside."""
+    rsi_workspace_parent = Path(__file__).resolve().parents[4]
+    home_cache = Path.home() / ".cache" / "rsi-analysis"
+    roots: list[Path] = []
+    for env_key in ("RSI_UPSTREAM_VLLM", "RSI_UPSTREAM_SGLANG", "RSI_UPSTREAM_ROOT"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            roots.append(Path(val))
+    roots.extend([
+        rsi_workspace_parent,
+        Path("/vllm-workspace"),
+        Path("/work/rsi-mock/mock-runtime"),
+        home_cache / "full_repos",
+        home_cache / "dev_corpus_repos",
+    ])
+    out: list[Path] = []
+    seen: set[str] = set()
+    for r in roots:
+        key = str(r)
+        if key in seen:
+            continue
+        try:
+            if r.exists():
+                seen.add(key)
+                out.append(r)
+        except OSError:
+            continue
+    return out
+
+
+def discover_vllm_sources(directory, *, search_roots=()):
+    """Find the local upstream engine and plugin repo (working tree or bare repo) in a bundle, beside a plugin root, or in `search_roots`."""
     root = Path(directory).resolve()
 
     def contains_package(path, package):
@@ -112,20 +227,64 @@ def discover_vllm_sources(directory):
         name = path.name.lower()
         if name.endswith(".git"):
             name = name[:-4]
+        if "__" in name:
+            name = name.split("__", 1)[1]
         if name in ("vllm-ascend", "vllm_ascend"):
             return ("vllm_ascend", "plugin")
-        if name == "vllm":
+        if name in ("vllm", "vllm_src"):
             return ("vllm", "engine")
         if name in ("sglang-npu", "sglang_npu"):
             return ("sglang_npu", "plugin")
-        if name == "sglang":
+        if name in ("sglang", "sglang_src"):
             return ("sglang", "engine")
         return None
+
+    def is_engine_tree(path, engine_pkg):
+        return path.is_dir() and (
+            contains_package(path, engine_pkg) or bare_repo_kind(path) == (engine_pkg, "engine")
+        )
+
+    def find_best_fallback_engine(engine_pkg, exclude_path=None):
+        best_shallow = None
+        for sr in search_roots:
+            sr_path = Path(sr)
+            try:
+                if not sr_path.exists():
+                    continue
+            except OSError:
+                continue
+            direct_candidates = [sr_path]
+            try:
+                if sr_path.is_dir():
+                    for sub_name in (engine_pkg, f"{engine_pkg}_src", f"{engine_pkg}.git"):
+                        sub = sr_path / sub_name
+                        try:
+                            if sub.is_dir():
+                                direct_candidates.append(sub)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            for cand in direct_candidates:
+                try:
+                    resolved = cand.resolve()
+                    if exclude_path is not None and resolved == exclude_path:
+                        continue
+                    if not is_engine_tree(resolved, engine_pkg):
+                        continue
+                except OSError:
+                    continue
+                if not is_shallow_git_repo(resolved):
+                    return resolved
+                if best_shallow is None:
+                    best_shallow = resolved
+        return best_shallow
 
     # Support both vLLM-Ascend -> vLLM and SGLang-NPU -> SGLang plugin/engine pairs.
     pairs = (("vllm_ascend", "vllm"), ("sglang_npu", "sglang"))
     for plugin_pkg, engine_pkg in pairs:
-        if contains_package(root, plugin_pkg) or bare_repo_kind(root) == (plugin_pkg, "plugin"):
+        direct_plugin = contains_package(root, plugin_pkg) or bare_repo_kind(root) == (plugin_pkg, "plugin")
+        if direct_plugin:
             plugins = [root]
             candidates = list(root.parent.iterdir()) if root.parent.is_dir() else []
         elif contains_package(root, engine_pkg) or bare_repo_kind(root) == (engine_pkg, "engine"):
@@ -140,16 +299,26 @@ def discover_vllm_sources(directory):
             continue
         engines = [
             path for path in candidates
-            if contains_package(path, engine_pkg) or bare_repo_kind(path) == (engine_pkg, "engine")
+            if is_engine_tree(path, engine_pkg)
         ]
         if not engines:
+            if direct_plugin and search_roots:
+                fb_engine = find_best_fallback_engine(engine_pkg, exclude_path=plugins[0])
+                if fb_engine is not None:
+                    return plugins[0], fb_engine
             continue
         if len(plugins) != 1 or len(engines) != 1 or plugins[0] == engines[0]:
             label = "vLLM" if engine_pkg == "vllm" else "SGLang"
             raise ValueError(
                 f"Multiple {label} source trees match; choose the plugin path and pass its matching engine with --upstream"
             )
-        return plugins[0], engines[0]
+        chosen_engine = engines[0]
+        # If the sibling engine is a shallow bare cache (e.g. `--depth=2`), upgrade to a full local checkout if one exists.
+        if direct_plugin and search_roots and is_shallow_git_repo(chosen_engine):
+            fb_full = find_best_fallback_engine(engine_pkg, exclude_path=plugins[0])
+            if fb_full is not None and not is_shallow_git_repo(fb_full):
+                chosen_engine = fb_full
+        return plugins[0], chosen_engine
     return None
 
 

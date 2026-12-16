@@ -216,6 +216,7 @@ def run_goal_driven_outer_loop(
                     out_dir=out_d,
                     provider=provider,
                     model=model,
+                    reasoning_effort=reasoning_effort,
                     methods_store=store,
                     judge_provider=judge_provider,
                     judge_model=judge_model,

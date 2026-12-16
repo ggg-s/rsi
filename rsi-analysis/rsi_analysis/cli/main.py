@@ -56,6 +56,7 @@ from rsi_analysis.inputs.pr_sharding import (
 from rsi_analysis.inputs.repository import (
     Comparison,
     Sources,
+    default_upstream_search_roots,
     discover_vllm_sources,
     open_repository,
     resolve_matching_upstream_ref,
@@ -115,14 +116,20 @@ def _detect_diff_cross_cutting_phases(pr_diff_excerpt: str) -> list[str]:
 
 
 class ChatModel:
-    def __init__(self, url, model, key, timeout=90, json_mode="auto"):
+    def __init__(self, url, model, key, timeout=90, json_mode="auto", reasoning_effort=None):
         if not url.startswith(("http://", "https://")):
             raise ValueError("Set RSI_MODEL_URL to the full HTTP(S) chat completions endpoint")
         if not model.strip():
             raise ValueError("Set RSI_MODEL to the model name")
+        eff = reasoning_effort if reasoning_effort is not None else (os.getenv("RSI_REASONING_EFFORT") or None)
+        if isinstance(eff, str):
+            eff = eff.strip().lower() or None
+        if eff not in (None, "low", "medium", "high", "xhigh", "max", "ultra"):
+            raise ValueError("reasoning_effort must be low, medium, high, xhigh, max, or ultra")
         self.url = url
         self.model = model
         self.timeout = timeout
+        self.reasoning_effort = eff
         self.json_object = json_mode == "on" or (json_mode == "auto" and urlsplit(url).hostname == "api.deepseek.com")
         self.native_investigation = self.json_object and urlsplit(url).hostname == "api.deepseek.com"
         self.headers = {"Content-Type": "application/json"}
@@ -137,6 +144,8 @@ class ChatModel:
         messages, self.last_context_stats = compact_messages(messages)
         self.last_usage = {}
         body = {"model": self.model, "messages": messages}
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         native = self.native_investigation and "included_source_characters" in self.last_context_stats
         if native:
             messages[0] = {**messages[0], "content": messages[0]["content"] +
@@ -1125,7 +1134,7 @@ def main():
     parser.add_argument("--model-url", help="Full chat completions URL (or RSI_MODEL_URL)")
     parser.add_argument("--model", help="Override the selected provider's model name")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"),
-                        help="Explicit reasoning effort for the Codex or Antigravity provider")
+                        help="Explicit reasoning effort for chat (OpenAI/NewAPI/DeepSeek), codex, or antigravity providers")
     parser.add_argument("--codex-base-url", help="Explicit Codex Responses API endpoint; uses existing CLI authentication")
     parser.add_argument("--json-mode", choices=("auto", "on", "off"), default="auto",
                         help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
@@ -1150,8 +1159,6 @@ def main():
                         help="Maximum rounds of targeted cross-phase follow-ups (0 disables them)")
     parser.add_argument("--no-swarm-critic", action="store_true", help="Disable Stage-3 independent Critic pass")
     args = parser.parse_args()
-    if args.reasoning_effort and args.provider not in ("codex", "antigravity"):
-        parser.error("--reasoning-effort requires --provider codex or --provider antigravity")
     if args.codex_base_url and args.provider != "codex":
         parser.error("--codex-base-url requires --provider codex")
     if args.max_turns is not None and args.max_turns < 1:
@@ -1182,7 +1189,11 @@ def main():
             args.ref = args.ref or fetched["ref"]
             pr_metadata = fetched["pr_metadata"]
         with ExitStack() as stack:
-            pair = discover_vllm_sources(args.repository) if not args.upstream else None
+            pair = (
+                discover_vllm_sources(args.repository, search_roots=default_upstream_search_roots())
+                if not args.upstream
+                else None
+            )
             target_path, upstream_path = pair or (args.repository, args.upstream)
             target_kind = args.source_kind
             upstream_kind = (
@@ -1233,7 +1244,8 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
         model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
         model_name = args.model or os.getenv("RSI_MODEL", "")
         return ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"),
-                         timeout=args.model_timeout or 90, json_mode=args.json_mode)
+                         timeout=args.model_timeout or 90, json_mode=args.json_mode,
+                         reasoning_effort=args.reasoning_effort)
 
     model = make_model()
     scenario = text_field(args.scenario, "scenario") if args.scenario is not None else None
@@ -1317,8 +1329,8 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
     report["analysis_schema"] = "rsi.analysis/v1"
     report["model_provider"] = args.provider
     report["model_configuration"] = {"model": model.model}
-    if args.provider in ("codex", "antigravity"):
-        report["model_configuration"]["reasoning_effort"] = model.reasoning_effort
+    if args.provider in ("codex", "antigravity") or getattr(model, "reasoning_effort", None):
+        report["model_configuration"]["reasoning_effort"] = getattr(model, "reasoning_effort", None)
     if args.provider == "codex":
         report["model_configuration"]["base_url"] = model.base_url
     output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

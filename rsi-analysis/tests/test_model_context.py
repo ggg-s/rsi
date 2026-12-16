@@ -163,3 +163,14 @@ class ModelContextTests(unittest.TestCase):
                 client.respond(self.messages({"work_item": {"id": "I1"}}))
         self.assertEqual(client.usage_totals["total_tokens"], 5)
 
+    def test_chat_model_sends_reasoning_effort_for_newapi_chat_endpoints(self):
+        client = ChatModel("http://newapi.internal/v1/chat/completions", "deepseek-flash", "k", reasoning_effort="high")
+        body = {"choices": [{"message": {"content": '{"calls":[]}'}}], "usage": {"total_tokens": 12}}
+        with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(body).encode())) as send:
+            result = client.respond([{"role": "system", "content": "s"}, {"role": "user", "content": "{}"}])
+        self.assertEqual(result, '{"calls":[]}')
+        request = json.loads(send.call_args.args[0].data)
+        self.assertEqual(request["model"], "deepseek-flash")
+        self.assertEqual(request["reasoning_effort"], "high")
+
+

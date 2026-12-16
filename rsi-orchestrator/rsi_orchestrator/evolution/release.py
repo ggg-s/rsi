@@ -1,7 +1,10 @@
 """Trusted publication path. Model output and serialized scorecards confer no write authority."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows compatibility
+    fcntl = None
 import json
 import os
 import shutil
@@ -50,8 +53,9 @@ def publish(root, store, candidate, patch, expected, log, record, *, retention, 
         raise ValueError("Independent release approval required")
     store.parent.mkdir(exist_ok=True, parents=True)
     with (root / ".rsi-release.lock").open("a") as global_lock, store.with_suffix(store.suffix + ".lock").open("a") as lock:
-        fcntl.flock(global_lock, fcntl.LOCK_EX)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(global_lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         reviewed = review.take_approval(root, store, candidate, patch, expected, retention)
         if reviewed != record["holdout"]:
             raise ValueError("Review receipt mismatch")

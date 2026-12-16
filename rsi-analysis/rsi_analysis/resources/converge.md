@@ -134,7 +134,8 @@ Issue record example (supported — every edge under call_chain.edges wraps {rea
    "consumer":{"evidence":{"read_id":"target:R4","start":50,"end":58},"anchor":"free_blocks(ids)","identity":"...","observation":"..."},
    "guard":{"evidence":{"read_id":"target:R3","start":18,"end":25},"anchor":"return","identity":"...","observation":"未先排空队列"}
  }},
- "repair":{"category":"framework_adaptation_defect","site":"file.py:20-25","change":"...","rationale":"..."}}
+ "repair":{"category":"framework_adaptation_defect","site":"file.py:20-25","change":"...","rationale":"..."},
+ "verification_hint":{"surface":"kv_lifecycle","requires_real_hardware":false}}
 
 - open: provide a concrete next source read and explain the gap in observation. Keep it open while a
   decisive source read remains available. A hypothesis is worth recording when a cited implementation
@@ -146,7 +147,14 @@ Issue record example (supported — every edge under call_chain.edges wraps {rea
   Check decisive protections and competing explanations. A source-reachable feature combination
   may support a conditional risk even if deployment is unknown. You may also include an optional
   repair object (category: "framework_adaptation_defect" or "unreasonable_combination", site,
-  change, rationale, preserve) describing how framework code should be patched.
+  change, rationale, preserve) describing how framework code should be patched, and an optional
+  verification_hint object ({surface, requires_real_hardware, required_levels}) to guide dynamic
+  rsi-mock verification: set requires_real_hardware=false with surface in "control_flow",
+  "collective_symmetry" (rank/branch collective mismatch verifiable via mock_hcom), "kv_lifecycle",
+  "config_budget", or "http_routing" whenever Python/Mock execution can reproduce the mechanism;
+  only set requires_real_hardware=true (surface="real_hardware_timing") for physical NPU/GPU
+  multi-stream kernel races, AIV memory stomps, or physical HBM fragmentation. Only include
+  required_levels (e.g. ["L1"] or ["L3"]) when live HTTP routing or content comparison is strictly mandatory.
 
 Framework-First Accommodation Principle (框架代码补强优先，兼顾合理性判断):
 - Evaluate independently whether each feature combination or parameter setting in scenario is

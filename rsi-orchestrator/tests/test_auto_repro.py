@@ -258,6 +258,33 @@ class AutoReproTests(unittest.TestCase):
         p_kv_local = auto_repro.select_verification_level(kv_issue, triage_issue(kv_issue), "local")
         self.assertEqual((p_kv_local["level"], p_kv_local["execution_mode"]), ("L4", "local_unit"))
 
+        # 4. Hybrid verification_hint: rank/branch collective asymmetry mentioning "hccl deadlock" & "vllm serve"
+        # runs in mock-e2e (L2 rsimock_module) instead of being skipped as real-npu or blocked on L1 HTTP
+        coll_issue = {
+            "phase": "decode",
+            "question": "rank 1 early return skips hccl all_reduce causing deadlock under vllm serve",
+            "verification_hint": {"surface": "collective_symmetry", "requires_real_hardware": False},
+        }
+        t_coll = triage_issue(coll_issue)
+        self.assertEqual((t_coll["route"], t_coll["level"]), ("mock-e2e", "L2"))
+        self.assertIn("comm_ledger", t_coll["observe"])
+        p_coll = auto_repro.select_verification_level(coll_issue, t_coll, "rsimock", http_serve_available=False)
+        self.assertEqual((p_coll["level"], p_coll["execution_mode"]), ("L2", "rsimock_module"))
+
+        # 5. Python AsyncStream / stream=True lifecycle bug is not misclassified as NPU physical stream hardware
+        py_stream_issue = {"phase": "cleanup", "question": "AsyncStream stream=True client disconnect leaks request state"}
+        p_stream = auto_repro.select_verification_level(py_stream_issue, triage_issue(py_stream_issue), "rsimock")
+        self.assertEqual((p_stream["level"], p_stream["execution_mode"]), ("L2", "rsimock_module"))
+
+        # 6. Explicit real_hardware_timing hint still enforces skip_hardware
+        real_hw_hint = {
+            "phase": "decode",
+            "question": "kernel race under concurrent dispatch",
+            "verification_hint": {"surface": "real_hardware_timing", "requires_real_hardware": True},
+        }
+        p_real = auto_repro.select_verification_level(real_hw_hint, triage_issue(real_hw_hint), "rsimock")
+        self.assertEqual((p_real["level"], p_real["execution_mode"]), ("L4", "skip_hardware"))
+
     def test_remote_mock_parsing_and_executor_resolution(self) -> None:
         from rsi_orchestrator.verification.mock_bridge import triage_issue
 

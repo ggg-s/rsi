@@ -16,13 +16,19 @@ HARDWARE_KEYWORDS = (
     "死锁",
     "multistream",
     "多流",
+    "npu_stream",
+    "npu stream",
+    "cuda_stream",
+    "cuda stream",
+    "aclrtstream",
+    "current_stream",
+    "record_stream",
     "aiv",
     "hbm",
     "oom",
     "显存",
     "npugraph",
     "cudagraph",
-    "stream",
 )
 CONFIG_KEYWORDS = (
     "ascend_config",
@@ -52,12 +58,33 @@ def _primary_path(issue: dict) -> str:
     return "config_check.py"
 
 
+VALID_HINT_SURFACES = (
+    "control_flow",
+    "collective_symmetry",
+    "config_budget",
+    "kv_lifecycle",
+    "http_routing",
+    "real_hardware_timing",
+)
+
+
 def triage_issue(issue: dict) -> dict:
-    """Classify an rsi-analysis issue into a concrete verification route and e2e metadata."""
+    """Classify an rsi-analysis issue into a concrete verification route and e2e metadata (hybrid hint + deterministic rules)."""
     blob = " ".join(
         str(issue.get(k) or "")
         for k in ("phase", "question", "resource", "configuration", "observation", "decision")
     ).lower()
+
+    hint = issue.get("verification_hint") if isinstance(issue.get("verification_hint"), dict) else {}
+    required = list(dict.fromkeys(hint.get("required_levels") or []))
+    if any(item not in ("L1", "L2", "L3", "L4") for item in required):
+        raise ValueError("Invalid verification_hint.required_levels")
+    surface = str(hint.get("surface") or "").strip().lower()
+    if surface and surface not in VALID_HINT_SURFACES:
+        surface = ""
+    hint_real_hw = hint.get("requires_real_hardware")
+    if not isinstance(hint_real_hw, bool):
+        hint_real_hw = None
 
     has_hw = any(k in blob for k in HARDWARE_KEYWORDS)
     has_cfg = any(k in blob for k in CONFIG_KEYWORDS)
@@ -65,36 +92,77 @@ def triage_issue(issue: dict) -> dict:
     has_kv = any(k in blob for k in KV_KEYWORDS)
     has_router = any(k in blob for k in ROUTER_KEYWORDS)
 
-    # Control-plane offload / router / pure KV issues are best verified in mock-runtime (L2/L1).
-    if has_offload:
+    # Hybrid override: structured LLM verification_hint disambiguates control-plane / mock_hcom bugs
+    # from true physical NPU multi-stream/HBM bugs, while deterministic guardrails enforce environment constraints.
+    software_surface = surface in ("control_flow", "collective_symmetry", "kv_lifecycle", "config_budget", "http_routing")
+    force_real_hw = (hint_real_hw is True) or (surface == "real_hardware_timing")
+    allow_mock_for_hw_kw = (hint_real_hw is False) or software_surface
+
+    if surface == "http_routing":
+        route = "mock-e2e"
+        level = "L1"
+        entry = "http:/v1/completions"
+        observe = "http;log;prefix_hit_rate;dp_rank_dispatch" if has_router else "http;log;ingress_contract"
+        control = "dedicated_port_per_dp_rank_control" if has_router else "baseline_without_trigger_condition_control"
+        notes = "mock-e2e: explicit HTTP/router ingress verification"
+    elif force_real_hw:
+        if has_cfg or "L4" in required:
+            route = "l4-and-real-npu"
+            level = "L4"
+            entry = f"analysis:{_primary_path(issue)}"
+            observe = "config_guard;budget_formula;comm_ledger"
+            control = "safe_config_guard_enabled_control"
+            notes = "L4 config/budget guard testable on CPU; real HBM OOM or HCCL deadlock requires 910B/910C hardware"
+        else:
+            route = "real-npu"
+            level = "L4"
+            entry = f"analysis:{_primary_path(issue)}"
+            observe = "comm_ledger;runtime_pool;real_npu_trace"
+            control = "NA:requires_real_910b_hardware_for_stream_or_hbm_repro"
+            notes = "real-npu: physical NPU multi-stream timing or HBM fragmentation requires real hardware"
+    elif surface == "collective_symmetry":
+        route = "mock-e2e"
+        level = "L2"
+        entry = "http:/v1/completions"
+        observe = "http;log;comm_ledger;engine_probe"
+        control = "symmetric_rank_collective_participation_control"
+        notes = "mock-e2e: rank/branch collective symmetry verifiable via mock_hcom ledger"
+    elif surface == "config_budget" and not has_hw:
+        route = "mock-e2e"
+        level = "L4"
+        entry = f"analysis:{_primary_path(issue)}"
+        observe = "config_guard;budget_formula"
+        control = "safe_config_guard_enabled_control"
+        notes = "mock-e2e: deterministic config/budget invariant check"
+    elif has_offload:
         route = "mock-e2e"
         level = "L2"
         entry = "http:/v1/completions"
         observe = "http;log;offload_hook;kv_contract"
         control = "disable_or_serialize_trigger_condition_control"
         notes = "mock-e2e: control-plane KV/offload path executable on mock-runtime"
-    elif has_router and not has_hw:
+    elif has_router and (not has_hw or allow_mock_for_hw_kw):
         route = "mock-e2e"
         level = "L2"
         entry = "http:/v1/completions"
         observe = "http;log;prefix_hit_rate;dp_rank_dispatch"
         control = "dedicated_port_per_dp_rank_control"
         notes = "mock-e2e: verify X-data-parallel-rank dispatch and prefix cache locality"
-    elif has_hw and has_cfg:
+    elif has_hw and has_cfg and not (allow_mock_for_hw_kw and surface in ("control_flow", "kv_lifecycle")):
         route = "l4-and-real-npu"
         level = "L4"
         entry = f"analysis:{_primary_path(issue)}"
         observe = "config_guard;budget_formula;comm_ledger"
         control = "safe_config_guard_enabled_control"
         notes = "L4 config/budget guard testable on CPU; real HBM OOM or HCCL deadlock requires 910B hardware"
-    elif has_hw:
+    elif has_hw and not allow_mock_for_hw_kw:
         route = "real-npu"
         level = "L4"
         entry = f"analysis:{_primary_path(issue)}"
         observe = "comm_ledger;runtime_pool;real_npu_trace"
         control = "NA:requires_real_910b_hardware_for_stream_or_hbm_repro"
         notes = "real-npu: mock_hcom/HBM accounting cannot reproduce real NPU stream deadlock or HBM fragmentation"
-    elif has_kv:
+    elif has_kv or surface == "kv_lifecycle":
         route = "mock-e2e"
         level = "L2"
         entry = "http:/v1/completions"
@@ -109,18 +177,15 @@ def triage_issue(issue: dict) -> dict:
         control = "baseline_without_trigger_condition_control"
         notes = "mock-e2e: verify state transition and error path under mock-runtime"
 
-    hint = issue.get("verification_hint") or {}
-    required = list(dict.fromkeys(hint.get("required_levels") or []))
-    if any(item not in ("L1", "L2", "L3", "L4") for item in required):
-        raise ValueError("Invalid verification_hint.required_levels")
     if route == "mock-e2e":
-        if has_router or any(cue in blob for cue in _HTTP_CUES):
+        non_http_surface = surface in ("control_flow", "collective_symmetry", "kv_lifecycle", "config_budget")
+        if has_router or (not non_http_surface and any(cue in blob for cue in _HTTP_CUES)):
             level = "L1"
         if "L1" in required or level == "L1":
             level = "L1"
         elif "L3" in required:
             level = "L3"
-        elif required == ["L4"]:
+        elif required == ["L4"] or level == "L4":
             level = "L4"
             entry = f"analysis:{_primary_path(issue)}"
     return {
@@ -132,6 +197,8 @@ def triage_issue(issue: dict) -> dict:
         "observe": observe,
         "control": control,
         "notes": notes,
+        **({"surface": surface} if surface else {}),
+        **({"requires_real_hardware": hint_real_hw} if hint_real_hw is not None else {}),
     }
 
 

@@ -1,6 +1,9 @@
 """Persist compact refinements to existing methods, with atomic concurrent updates."""
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows compatibility
+    fcntl = None
 import json
 import os
 import re
@@ -16,7 +19,8 @@ class MethodLibrary(MethodReader):
         method_id, identifier, citations = entry["method_id"], entry["id"], entry["sources"]
         self.store.parent.mkdir(parents=True, exist_ok=True)
         with self.store.with_suffix(self.store.suffix + ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
             entries = self.load()
             current = next(method for method in self.methods(entries) if method["id"] == method_id)
             previous = next((item for item in entries if (item["method_id"], item["id"]) == (method_id, identifier)), None)
@@ -90,7 +94,8 @@ class MethodLibrary(MethodReader):
         }
         self.store.parent.mkdir(parents=True, exist_ok=True)
         with self.store.with_suffix(self.store.suffix + ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
             entries = self.load()
             previous = next((item for item in entries if (item["method_id"], item["id"]) == (method_id, identifier)), None)
             if previous:

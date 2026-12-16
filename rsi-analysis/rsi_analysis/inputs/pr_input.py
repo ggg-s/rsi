@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows compatibility
+    fcntl = None
 import json
 import os
 import re
@@ -165,7 +168,8 @@ def fetch_pr_checkout(spec: dict, *, cache_root: Path | None = None) -> dict:
     root.mkdir(parents=True, exist_ok=True)
     lock_path = root / f"{owner}__{repo}.lock"
     with lock_path.open("a", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
         return _fetch_pr_checkout_locked(spec, root, owner, repo, kind)
 
 
