@@ -109,6 +109,8 @@ def _run_git(cwd: Path | None, *args: str) -> str:
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return proc.stdout.strip()

@@ -57,6 +57,33 @@ from rsi_orchestrator.verification.planner import active_plan, manifest_entry, s
 HERE = PROJECT_DIR
 
 
+_BANNER_NOISE_RE = re.compile(
+    r"^(?:\[?(?:INFO|WARNING|WARN|DEBUG)\]?\b|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|STDOUT:$|STDERR:$|Traceback \(most recent call last\):$)",
+    re.I,
+)
+
+
+def _compact_probe_failure_note(prefix: str, err: object, max_len: int = 180) -> str:
+    """Keep the tail Python exception / actionable failure line instead of leading INFO/WARNING banners."""
+    raw = str(err or "").strip()
+    if not raw:
+        return _sanitize_tsv(prefix, max_len=max_len)
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return _sanitize_tsv(f"{prefix}: {raw}", max_len=max_len)
+    head = lines[0]
+    m_att = re.match(r"^(attempt\s+\d+(?:\s*\([^)]+\))?:)\s*(.*)$", head)
+    att_tag = m_att.group(1) if m_att else ""
+    meaningful = [ln for ln in lines if not _BANNER_NOISE_RE.match(ln)]
+    tail_lines = meaningful[-2:] if meaningful else lines[-2:]
+    tail_summary = " | ".join(tail_lines)
+    if att_tag and not tail_summary.startswith(att_tag):
+        combined = f"{prefix}: {att_tag} {tail_summary}"
+    else:
+        combined = f"{prefix}: {tail_summary}"
+    return _sanitize_tsv(combined, max_len=max_len)
+
+
 def parse_remote_mock(spec: str) -> tuple[str, str | None]:
     """Parse 'ssh_host[:docker_container]' into (ssh_host, container_or_none)."""
     cleaned = str(spec or "").strip()
@@ -539,7 +566,9 @@ def _run_ssh_with_retry(
     """Run an ssh/scp/rsync command with short backoff on transient connection drops."""
     last_proc: subprocess.CompletedProcess | None = None
     for attempt in range(1, max(1, max_retries) + 1):
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
+        )
         last_proc = proc
         if proc.returncode == 0 or not _is_transient_ssh_failure(proc) or attempt >= max_retries:
             return proc
@@ -837,6 +866,8 @@ def _file_diff_for_hunks(target_repo: Path, base_sha: str | None, head_sha: str 
             out = subprocess.check_output(
                 ["git", "-C", str(target_repo), "diff", "-U0", f"{base_sha}..{head_sha}", "--", rel_path],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stderr=subprocess.DEVNULL,
                 timeout=30,
             )
@@ -1232,7 +1263,7 @@ def verify_report(
 
             if exec_res is None:
                 verdict = "INCONCLUSIVE"
-                note = _sanitize_tsv(f"probe_failed: {last_err}", max_len=180)
+                note = _compact_probe_failure_note("probe_failed", last_err, max_len=180)
                 gate_path = None
                 before_res = None
                 after_res = None
@@ -1670,7 +1701,7 @@ def verify_report(
 
             if exec_res is None:
                 verdict = "INCONCLUSIVE"
-                note = _sanitize_tsv(f"active_probe_failed: {last_err}", max_len=180)
+                note = _compact_probe_failure_note("active_probe_failed", last_err, max_len=180)
                 gate_path = None
                 before_res = None
                 after_res = None

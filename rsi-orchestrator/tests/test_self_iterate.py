@@ -157,6 +157,99 @@ class SelfIterateTests(unittest.TestCase):
         self.assertTrue(promoted["mock_gate"]["passed"])
         self.assertFalse(current_store.exists())
 
+    def test_orthogonal_phases_and_active_probe_code_anchor_alignment(self):
+        current_store = self.root / "live_orth.json"
+        candidate_store = self.root / "cand_orth.json"
+        evo = evolve_candidate(
+            [
+                {
+                    "method_id": "participant_consistency",
+                    "case_ids": ["t1-m1"],
+                    "refinement": {
+                        "id": "verify_padded_slot_mask_across_modes",
+                        "phases": ["cross_replica_sync", "execution_mode_parity", "async_step_handoff"],
+                        "when": "Padding negative slot markers enter gather or index select helpers.",
+                        "steps": ["Check negative slot indices are clamped and masked before gather."],
+                        "countercheck": "Verify upstream masks negative slots before indexing.",
+                        "example": "Unmasked -1 slot causes out-of-bounds gather under graph padding.",
+                    },
+                }
+            ],
+            self.methods_base,
+            current_store,
+            candidate_store,
+        )
+        self.assertEqual(len(evo["accepted"]), 1)
+        self.assertEqual(evo["rejected"], [])
+
+        base_rep = self.root / "baseline.json"
+        base_rep.write_text(json.dumps({
+            "commit": "a" * 40,
+            "investigation_status": "converged",
+            "issues": [],
+        }), encoding="utf-8")
+        ver_rep = self.root / "verified.json"
+        ver_rep.write_text(json.dumps({
+            "commit": "a" * 40,
+            "investigation_status": "converged",
+            "issues": [{
+                "id": "M1",
+                "status": "supported",
+                "question": "Active rsi-mock probe (spec_decode) on vllm_ascend/proposer.py:propose",
+                "evidence": [{"path": "vllm_ascend/proposer.py"}],
+            }],
+        }), encoding="utf-8")
+        case_dir = self.root / "cases" / "t1-m1"
+        case_dir.mkdir(parents=True)
+        (case_dir / "fix.patch").write_text(
+            "--- a/vllm_ascend/proposer.py\n"
+            "+++ b/vllm_ascend/proposer.py\n"
+            "@@ -165,4 +165,5 @@\n"
+            " def propose():\n"
+            "-    idx = slots\n"
+            "+    idx = slots.clamp_min(0)\n",
+            encoding="utf-8",
+        )
+        manifest = self.root / "manifest_m1.tsv"
+        manifest.write_text(
+            "case_id\ttarget\tfinding\tlevel\tentry\ttrigger_conditions\texpected_symptom\tcontrol\tobserve\tverdict\tfingerprint\trerun\tlast_run\tnotes\n"
+            "t1-m1\tt1\tM1\tL1\tL1:vllm_ascend/proposer.py:propose\tc\ts\tctrl\tlog\tCONFIRMED\tfp\tcmd\t2026-12-16\tn\n",
+            encoding="utf-8",
+        )
+
+        # 1. Line-less candidate citation must NOT earn code-anchor credit
+        lineless_cand = self.root / "cand_lineless.json"
+        lineless_cand.write_text(json.dumps({
+            "commit": "a" * 40,
+            "investigation_status": "converged",
+            "issues": [{
+                "id": "I1",
+                "status": "supported",
+                "question": "propose negative slot index",
+                "evidence": [{"path": "vllm_ascend/proposer.py"}],
+            }],
+        }), encoding="utf-8")
+        sc_no_line = score_run(lineless_cand, manifest, target="t1", reference_report=base_rep, verified_report=ver_rep)
+        self.assertEqual(sc_no_line["confirmed_hits"], 0)
+
+        # 2. Grounded integer line-range overlap aligns static I1 -> M1 (and incomplete Critic does not wipe it out)
+        grounded_cand = self.root / "cand_grounded.json"
+        grounded_cand.write_text(json.dumps({
+            "commit": "a" * 40,
+            "investigation_status": "converged",
+            "issues": [{
+                "id": "I1",
+                "status": "supported",
+                "question": "propose negative slot index",
+                "critic_review": {"verdict": "DOWNGRADE_NEEDS_VERIFY", "incomplete": True},
+                "evidence": [{"path": "vllm_ascend/proposer.py", "start": 160, "end": 175}],
+            }],
+        }), encoding="utf-8")
+        sc_hit = score_run(grounded_cand, manifest, target="t1", reference_report=base_rep, verified_report=ver_rep)
+        self.assertEqual(sc_hit["confirmed_hits"], 1)
+        self.assertEqual(sc_hit["hit_ids"], ["M1"])
+        self.assertEqual(sc_hit["recall"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

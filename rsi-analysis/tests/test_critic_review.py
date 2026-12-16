@@ -38,7 +38,40 @@ class CriticReviewTest(unittest.TestCase):
             model, repo = Mock(), Mock(commit="a", files={"cache.py"})
             model.respond.return_value = json.dumps(result)
             report = run_critic_pass(report_for("a"), model, repositories={"target": repo})
+            self.assertEqual(report["investigation_status"], "converged")
+            self.assertEqual(report["critic_status"], "partial")
             self.assertEqual(report["review_status"], "partial")
             self.assertEqual(report["critic_summary"]["unreviewed"], 1)
+            self.assertTrue(report["issues"][0]["critic_review"]["incomplete"])
             self.assertEqual(report["findings"][0]["status"], "needs_verify")
             repo.read_file.assert_not_called()
+
+    def test_recoverable_read_normalization_and_tool_error_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "cache.py").write_text("def guarded(): return True\n", encoding="utf-8")
+            Path(tmp, "tests").mkdir()
+            Path(tmp, "tests", "test_cache.py").write_text("def test_guarded(): assert True\n", encoding="utf-8")
+            with open_repository(tmp) as repo:
+                model = Mock()
+                model.respond.side_effect = [
+                    json.dumps({"calls": [
+                        {"tool": "read_file", "args": {"repo": "target", "path": "./cache.py", "center": 1}},
+                        {"tool": "read_file", "args": {"path": "tests/test_cache.py", "start": 1, "end": 1}},
+                        {"tool": "read_file", "args": {"path": "nonexistent.py", "center": 1}},
+                    ]}),
+                    json.dumps({"reviews": [{"id": "0", "verdict": "KEEP", "reason": "verified"}]}),
+                ]
+                report = run_critic_pass(report_for(repo.commit, 1), model, repositories={"target": repo})
+                self.assertEqual(report["investigation_status"], "converged")
+                self.assertEqual(report["critic_status"], "complete")
+                self.assertEqual(report["review_status"], "complete")
+                self.assertEqual(report["critic_summary"]["kept"], 1)
+                self.assertEqual(report["critic_summary"]["unreviewed"], 0)
+                self.assertEqual(len(report["critic_summary"]["source_reads"]), 2)
+                second_turn = json.loads(model.respond.call_args_list[1].args[0][-1]["content"])
+                self.assertEqual(len(second_turn["source_windows"]), 3)
+                self.assertIn("not found in snapshot", second_turn["source_windows"][2]["tool_error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

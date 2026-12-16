@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, items, text_field
+from rsi_analysis.core.lifecycle import ALL_PHASES, items, text_field
 
 
 def revision(value):
@@ -35,8 +35,8 @@ class MethodLibrary:
         return methods
 
     def get(self, phase):
-        if phase not in LIFECYCLE_PHASES:
-            raise ValueError("Use a phase from lifecycle_phases")
+        if phase not in ALL_PHASES:
+            raise ValueError("Use a phase from lifecycle_phases or cross_cutting_phases")
         methods = self.methods()
         for method in methods:
             method["refinements"] = [entry for entry in method["refinements"] if phase in entry["phases"]]
@@ -49,9 +49,9 @@ class MethodLibrary:
         identifier = text_field(refinement["id"], "refinement ID")
         if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", identifier):
             raise ValueError("Use a stable mechanism-based refinement ID, e.g. retain_async_completion_owner")
-        phases = [text_field(phase, "refinement phase") for phase in items(refinement["phases"], "refinement phases", minimum=1, maximum=6)]
-        if len(set(phases)) != len(phases) or any(phase not in LIFECYCLE_PHASES for phase in phases):
-            raise ValueError("Use distinct lifecycle phase IDs")
+        phases = [text_field(phase, "refinement phase") for phase in items(refinement["phases"], "refinement phases", minimum=1, maximum=len(ALL_PHASES))]
+        if len(set(phases)) != len(phases) or any(phase not in ALL_PHASES for phase in phases):
+            raise ValueError("Use distinct lifecycle or cross-cutting phase IDs")
         citations = [community.cite(item) for item in items(evidence, "fix evidence", minimum=1, maximum=4)]
         entry = {
             "method_id": method_id, "id": identifier, "phases": phases,

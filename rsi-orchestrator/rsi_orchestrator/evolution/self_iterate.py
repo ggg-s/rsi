@@ -27,11 +27,252 @@ from pathlib import Path
 from rsi_orchestrator.paths_util import METHODS_BASE, PROJECT_DIR, RESOURCES_DIR
 
 from rsi_analysis.core.convergence import _unwrap_json_envelope
-from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
+from rsi_analysis.core.lifecycle import ALL_PHASES
 from rsi_orchestrator.knowledge.method_library import MethodLibrary
 from rsi_orchestrator.verification.mock_bridge import validate_mock_gate
 
 HERE = PROJECT_DIR
+
+
+_DIFF_FILE_RE = re.compile(r"^\+\+\+\s+(?:b/)?(\S+)")
+_DIFF_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_IDENT_STOPWORDS = frozenset({
+    "active", "after", "before", "blocked", "call", "check", "code", "confirmed",
+    "decode", "default", "does", "error", "execution", "fail", "failed", "failure",
+    "false", "file", "from", "handoff", "ingress", "into", "issue", "line", "mock",
+    "mode", "none", "null", "open", "parity", "path", "phase", "prefill", "probe",
+    "rank", "replica", "request", "response", "review", "runtime", "scheduling",
+    "step", "supported", "sync", "that", "this", "transfer", "true", "verify",
+    "when", "with",
+})
+
+
+def _norm_anchor_path(raw: str) -> str:
+    p = raw.strip().replace("\\", "/")
+    for prefix in ("./", "a/", "b/"):
+        if p.startswith(prefix):
+            p = p[len(prefix):]
+    return p.lstrip("/")
+
+
+def _paths_match(p1: str, p2: str) -> bool:
+    if not p1 or not p2:
+        return False
+    return p1 == p2 or p1.endswith("/" + p2) or p2.endswith("/" + p1)
+
+
+def _parse_patch_hunk_ranges(patch_text: str) -> list[tuple[str, int, int]]:
+    ranges: list[tuple[str, int, int]] = []
+    cur_path = ""
+    for raw_line in patch_text.splitlines():
+        m_file = _DIFF_FILE_RE.match(raw_line)
+        if m_file:
+            candidate = m_file.group(1).strip()
+            cur_path = "" if candidate == "/dev/null" else _norm_anchor_path(candidate)
+            continue
+        if not cur_path:
+            continue
+        m_hunk = _DIFF_HUNK_RE.match(raw_line)
+        if m_hunk:
+            old_lo = max(1, int(m_hunk.group(1)))
+            old_cnt = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            old_hi = max(old_lo, old_lo + max(1, old_cnt) - 1)
+            ranges.append((cur_path, old_lo, old_hi))
+    return ranges
+
+
+def _extract_issue_line_ranges(issue: dict) -> list[tuple[str, int, int]]:
+    out: list[tuple[str, int, int]] = []
+    refs = list(issue.get("evidence") or [])
+    cc = issue.get("call_chain")
+    if isinstance(cc, dict) and isinstance(cc.get("edges"), dict):
+        for edge in cc["edges"].values():
+            if isinstance(edge, dict) and isinstance(edge.get("evidence"), dict):
+                refs.append(edge["evidence"])
+    for ref in refs:
+        if not isinstance(ref, dict) or not ref.get("path"):
+            continue
+        raw_s = ref.get("start") if ref.get("start") is not None else ref.get("start_line")
+        if not isinstance(raw_s, int) or isinstance(raw_s, bool) or raw_s < 1:
+            continue
+        raw_e = ref.get("end") if ref.get("end") is not None else ref.get("end_line")
+        end_ln = raw_e if (isinstance(raw_e, int) and not isinstance(raw_e, bool) and raw_e >= raw_s) else raw_s
+        out.append((_norm_anchor_path(str(ref["path"])), raw_s, end_ln))
+    return out
+
+
+def _extract_issue_identifiers(issue: dict) -> set[str]:
+    chunks = [
+        str(issue.get(k) or "")
+        for k in ("resource", "initial_resource", "question", "initial_question", "anchor")
+    ]
+    cc = issue.get("call_chain")
+    if isinstance(cc, dict):
+        chunks.append(str(cc.get("resource") or ""))
+    tokens = {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", " ".join(chunks))
+    }
+    return {t for t in tokens if t not in _IDENT_STOPWORDS and not t.endswith(".py")}
+
+
+def _critic_blocks_supported(row: dict) -> bool:
+    cr = row.get("critic_review") or {}
+    verdict = cr.get("verdict")
+    if verdict == "DUPLICATE":
+        return True
+    if verdict == "DOWNGRADE_NEEDS_VERIFY" and not cr.get("incomplete"):
+        return True
+    return False
+
+
+def _align_unmatched_by_code_anchors(
+    *,
+    aligned: dict[str, dict],
+    unmatched_fids: list[str],
+    candidate_issues: list[dict],
+    ref_issues_by_id: dict[str, dict],
+    manifest_rows_by_fid: dict[str, dict],
+    manifest_dir: Path,
+) -> None:
+    """Pass-2 objective code-anchor alignment for active-probe (M*) or reworded static issues."""
+    claimed_ids = {id(v) for v in aligned.values()}
+    unclaimed = [(idx, iss) for idx, iss in enumerate(candidate_issues) if id(iss) not in claimed_ids]
+    if not unmatched_fids or not unclaimed:
+        return
+
+    cand_info: dict[int, tuple[list[tuple[str, int, int]], str, set[str]]] = {}
+    for idx, cand in unclaimed:
+        c_ranges = _extract_issue_line_ranges(cand)
+        if not c_ranges:
+            continue
+        blob_parts = [
+            str(cand.get(k) or "")
+            for k in ("question", "observation", "decision", "resource", "anchor")
+        ]
+        for ev in cand.get("evidence") or []:
+            if isinstance(ev, dict) and ev.get("code"):
+                blob_parts.append(str(ev["code"]))
+        cand_info[idx] = (
+            c_ranges,
+            " ".join(blob_parts).lower(),
+            _extract_issue_identifiers(cand),
+        )
+    if not cand_info:
+        return
+
+    pair_scores: dict[tuple[str, int], tuple[int, int, int, int, int]] = {}
+    for fid in unmatched_fids:
+        anchor_ranges: list[tuple[str, int, int]] = []
+        anchor_paths: set[str] = set()
+        entry_symbols: set[str] = set()
+        ref_idents: set[str] = set()
+
+        ref_iss = ref_issues_by_id.get(fid)
+        if isinstance(ref_iss, dict):
+            anchor_ranges.extend(_extract_issue_line_ranges(ref_iss))
+            for ev in ref_iss.get("evidence") or []:
+                if isinstance(ev, dict) and ev.get("path"):
+                    anchor_paths.add(_norm_anchor_path(str(ev["path"])))
+            ref_idents |= _extract_issue_identifiers(ref_iss)
+
+        mrow = manifest_rows_by_fid.get(fid) or {}
+        case_id = str(mrow.get("case_id") or "").strip()
+        if case_id:
+            patch_file = manifest_dir / "cases" / case_id / "fix.patch"
+            if patch_file.is_file():
+                try:
+                    for p_path, p_lo, p_hi in _parse_patch_hunk_ranges(
+                        patch_file.read_text(encoding="utf-8", errors="replace")
+                    ):
+                        anchor_ranges.append((p_path, p_lo, p_hi))
+                        anchor_paths.add(p_path)
+                except OSError:
+                    pass
+
+        raw_entry = re.sub(r"^L[1-4]:", "", str(mrow.get("entry") or "").strip()).strip()
+        if raw_entry and raw_entry != "unknown":
+            if ".py" in raw_entry:
+                epath, _, esym = raw_entry.partition(":")
+                norm_ep = _norm_anchor_path(epath)
+                if norm_ep:
+                    anchor_paths.add(norm_ep)
+                esym = esym.strip()
+                if esym.isdigit() and int(esym) >= 1:
+                    anchor_ranges.append((norm_ep, int(esym), int(esym)))
+                elif esym:
+                    last_sym = esym.split(".")[-1].strip().lower()
+                    if len(last_sym) >= 4 and last_sym not in _IDENT_STOPWORDS:
+                        entry_symbols.add(last_sym)
+            elif "." in raw_entry and "/" not in raw_entry:
+                parts = [p.strip() for p in raw_entry.split(".") if p.strip()]
+                if len(parts) >= 2:
+                    last_sym = parts[-1].lower()
+                    if len(last_sym) >= 4 and last_sym not in _IDENT_STOPWORDS:
+                        entry_symbols.add(last_sym)
+                    for cut in range(len(parts) - 1, 0, -1):
+                        anchor_paths.add("/".join(parts[:cut]) + ".py")
+
+        for idx, (c_ranges, c_blob, c_idents) in cand_info.items():
+            sym_hits = sum(
+                1 for sym in entry_symbols
+                if re.search(r"(?<![a-z0-9_])" + re.escape(sym) + r"(?![a-z0-9_])", c_blob)
+            )
+            shared_idents = len((entry_symbols | ref_idents) & c_idents)
+            if anchor_ranges:
+                best_overlap = -1
+                best_dist = 10**9
+                for c_path, c_lo, c_hi in c_ranges:
+                    for a_path, a_lo, a_hi in anchor_ranges:
+                        if not _paths_match(c_path, a_path):
+                            continue
+                        ov = max(0, min(c_hi, a_hi) - max(c_lo, a_lo) + 1)
+                        dist = 0 if ov > 0 else min(abs(c_lo - a_hi), abs(a_lo - c_hi))
+                        if (ov, -dist) > (best_overlap, -best_dist):
+                            best_overlap = ov
+                            best_dist = dist
+                if best_overlap > 0:
+                    pair_scores[(fid, idx)] = (2, best_overlap, sym_hits, shared_idents, 0)
+                elif best_overlap == 0 and best_dist <= 15 and (sym_hits > 0 or shared_idents > 0):
+                    pair_scores[(fid, idx)] = (1, 0, sym_hits, shared_idents, -best_dist)
+            elif anchor_paths and (entry_symbols or ref_idents):
+                path_ok = any(
+                    _paths_match(c_path, a_path)
+                    for c_path, _, _ in c_ranges
+                    for a_path in anchor_paths
+                )
+                if path_ok and (sym_hits > 0 or shared_idents >= 2):
+                    pair_scores[(fid, idx)] = (1, 0, sym_hits, shared_idents, 0)
+
+    rem_fids = set(unmatched_fids)
+    rem_cands = set(cand_info.keys())
+    while True:
+        active = {
+            pair: sc for pair, sc in pair_scores.items()
+            if pair[0] in rem_fids and pair[1] in rem_cands
+        }
+        if not active:
+            break
+        top_score = max(active.values())
+        top_pairs = [pair for pair, sc in active.items() if sc == top_score]
+        fid_counts = Counter(f for f, _ in top_pairs)
+        cand_counts = Counter(c for _, c in top_pairs)
+        progressed = False
+        for f, c in top_pairs:
+            if fid_counts[f] > 1 or cand_counts[c] > 1:
+                # Conservative tie rejection on ambiguous multi-match
+                if fid_counts[f] > 1:
+                    rem_fids.discard(f)
+                if cand_counts[c] > 1:
+                    rem_cands.discard(c)
+                progressed = True
+            else:
+                aligned[f] = candidate_issues[c]
+                rem_fids.discard(f)
+                rem_cands.discard(c)
+                progressed = True
+        if not progressed:
+            break
 
 
 def score_run(
@@ -40,6 +281,7 @@ def score_run(
     *,
     target: str | None = None,
     reference_report: Path | None = None,
+    verified_report: Path | None = None,
 ) -> dict:
     """Compare an rsi-analysis JSON report against verified verdicts in manifest.tsv."""
     report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -53,16 +295,16 @@ def score_run(
                 comparison.get("baseline_commit"), snapshots.get("upstream"))
 
     mismatch = False
+    reference: dict = {}
 
     if reference_report is not None:
         reference = json.loads(reference_report.read_text(encoding="utf-8"))
         mismatch = revisions(reference) != revisions(report)
         issues_by_id = guard.align_issues(reference.get("issues") or [], issues) if not mismatch else {}
-    supported_ids = {iid for iid, row in issues_by_id.items() if row.get("status") == "supported"
-                     and (row.get("critic_review") or {}).get("verdict") not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")}
 
     confirmed_findings: list[str] = []
     negative_findings: list[str] = []
+    manifest_rows_by_fid: dict[str, dict] = {}
     with manifest_path.open(newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh, delimiter="\t"):
             if target and row.get("target", "").strip() != target:
@@ -71,6 +313,8 @@ def score_run(
             raw_finding = (row.get("finding") or "").strip()
             # Support slash-grouped IDs like "R6/R8/R10"
             finding_ids = [tok.strip() for tok in raw_finding.split("/") if tok.strip()]
+            for fid in finding_ids:
+                manifest_rows_by_fid.setdefault(fid, row)
             if verdict == "CONFIRMED":
                 confirmed_findings.extend(finding_ids)
             elif verdict == "REFUTED":
@@ -78,6 +322,36 @@ def score_run(
 
     confirmed_set = sorted(set(confirmed_findings))
     negative_set = sorted(set(negative_findings))
+
+    if reference_report is not None and not mismatch:
+        unmatched_fids = [fid for fid in [*confirmed_set, *negative_set] if fid not in issues_by_id]
+        if unmatched_fids:
+            ref_issues_by_id: dict[str, dict] = {
+                str(i.get("id", "")).strip(): i
+                for i in (reference.get("issues") or [])
+                if isinstance(i, dict) and i.get("id")
+            }
+            if verified_report is not None and verified_report.is_file():
+                try:
+                    v_doc = json.loads(verified_report.read_text(encoding="utf-8"))
+                    for i in v_doc.get("issues") or []:
+                        if isinstance(i, dict) and i.get("id"):
+                            ref_issues_by_id.setdefault(str(i["id"]).strip(), i)
+                except (OSError, ValueError):
+                    pass
+            _align_unmatched_by_code_anchors(
+                aligned=issues_by_id,
+                unmatched_fids=unmatched_fids,
+                candidate_issues=issues,
+                ref_issues_by_id=ref_issues_by_id,
+                manifest_rows_by_fid=manifest_rows_by_fid,
+                manifest_dir=manifest_path.parent,
+            )
+
+    supported_ids = {
+        iid for iid, row in issues_by_id.items()
+        if row.get("status") == "supported" and not _critic_blocks_supported(row)
+    }
     hits = [fid for fid in confirmed_set if fid in supported_ids]
     missed = [fid for fid in confirmed_set if fid not in supported_ids]
     false_positives = [fid for fid in negative_set if fid in supported_ids]
@@ -381,7 +655,7 @@ def build_reflection_packet(
             "flow_issues": diagnosis.get("flow_issues") or [],
         },
         "allowed_method_ids": method_ids,
-        "allowed_phases": list(LIFECYCLE_PHASES),
+        "allowed_phases": list(ALL_PHASES),
         "existing_refinements": existing_summary,
         "unverified_method_proposals": report.get("method_proposals") or [],
     }
@@ -917,7 +1191,7 @@ def _run_component_tests(root: Path) -> subprocess.CompletedProcess:
         result = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", "discover", "-s",
              "tests" if (directory / "tests").is_dir() else "."],
-            cwd=directory, capture_output=True, text=True, timeout=180,
+            cwd=directory, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
             env={**os.environ, "PYTHONPATH": str(directory)},
         )
         if not result.returncode and not re.search(r"Ran [1-9]\d* tests? in ", result.stderr):
@@ -1557,7 +1831,7 @@ def run_autonomous_evolution(
                     "missed_confirmed_ids": [c["case_id"] for c in misses],
                     "existing_refinements": MethodLibrary(methods_base, cand_store).load(),
                     "allowed_method_ids": [m["id"] for m in json.loads(methods_base.read_text(encoding="utf-8"))],
-                    "allowed_phases": list(LIFECYCLE_PHASES),
+                    "allowed_phases": list(ALL_PHASES),
                     "diagnosis": diagnosis,
                 }
                 propose = rule_proposer or _build_reflection_proposer(provider, model_name)

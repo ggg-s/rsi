@@ -7,13 +7,16 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, items, text_field
+from rsi_analysis.core.lifecycle import ALL_PHASES, items, text_field
 
 DEFAULT_REPOSITORIES = ["vllm-project/vllm", "vllm-project/vllm-ascend", "sgl-project/sglang"]
 VLLM_REPOSITORIES = DEFAULT_REPOSITORIES[:2]
 PUBLIC_QUERIES = {
     "ingress": "request parsing", "scheduling": "scheduler preemption", "prefill": "prefill cache",
     "kv_transfer": "KV load failure", "decode": "decode padding", "response_cleanup": "abort cleanup",
+    "cross_replica_sync": "collective deadlock all_reduce",
+    "execution_mode_parity": "cudagraph compile mismatch",
+    "async_step_handoff": "async scheduling preemption",
 }
 PUBLIC_TOPICS = {
     "dispatch": "platform plugin worker",
@@ -76,8 +79,8 @@ class Community:
         return value
 
     def search(self, phase, query=None, repository=None, *, topic=None):
-        if phase not in LIFECYCLE_PHASES:
-            raise ValueError("Use a phase from lifecycle_phases")
+        if phase not in ALL_PHASES:
+            raise ValueError("Use a phase from lifecycle_phases or cross_cutting_phases")
         if topic is not None and topic not in PUBLIC_TOPICS:
             raise ValueError("Unknown public community topic")
         if topic:

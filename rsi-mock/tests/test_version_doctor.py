@@ -93,6 +93,49 @@ class VersionDoctorAndV030Tests(unittest.TestCase):
             self.assertEqual(sa["drifted_hooks"], [])
             self.assertTrue(sa["ready_for_runtime"])
 
+    def test_prepare_vllm_patch_overlay_isolates_base_vllm_inodes(self) -> None:
+        from rsi_mock.pr_mock_e2e import _prepare_vllm_patch_overlay
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_vllm = root / "vllm_src"
+            (base_vllm / "vllm").mkdir(parents=True)
+            orig_file = base_vllm / "vllm" / "spec.py"
+            orig_file.write_text("METHODS = ['eagle']\n", encoding="utf-8")
+            untouched_file = base_vllm / "vllm" / "keep.py"
+            untouched_file.write_text("KEEP = True\n", encoding="utf-8")
+
+            good_patch = root / "vllm-v0.30.0.patch"
+            good_patch.write_text(
+                "--- a/vllm/spec.py\n"
+                "+++ b/vllm/spec.py\n"
+                "@@ -1 +1 @@\n"
+                "-METHODS = ['eagle']\n"
+                "+METHODS = ['eagle', 'dspark']\n",
+                encoding="utf-8",
+            )
+            overlay_dir, meta = _prepare_vllm_patch_overlay(base_vllm, [good_patch], root / "exp1")
+            self.assertNotEqual(overlay_dir, base_vllm)
+            self.assertEqual(meta["in_repo_patches_applied"], ["vllm-v0.30.0.patch"])
+            self.assertEqual((overlay_dir / "vllm" / "spec.py").read_text(encoding="utf-8"), "METHODS = ['eagle', 'dspark']\n")
+            self.assertEqual((overlay_dir / "vllm" / "keep.py").read_text(encoding="utf-8"), "KEEP = True\n")
+            # Original base_vllm file MUST remain completely untouched
+            self.assertEqual(orig_file.read_text(encoding="utf-8"), "METHODS = ['eagle']\n")
+
+            bad_patch = root / "vllm-mismatch.patch"
+            bad_patch.write_text(
+                "--- a/vllm/spec.py\n"
+                "+++ b/vllm/spec.py\n"
+                "@@ -1 +1 @@\n"
+                "-NONEXISTENT_LINE = 1\n"
+                "+NONEXISTENT_LINE = 2\n",
+                encoding="utf-8",
+            )
+            fb_dir, fb_meta = _prepare_vllm_patch_overlay(base_vllm, [bad_patch], root / "exp2")
+            self.assertEqual(fb_dir, base_vllm)
+            self.assertEqual(fb_meta["in_repo_patches_applied"], [])
+            self.assertEqual(fb_meta["in_repo_patch_skew"]["failed_patch"], "vllm-mismatch.patch")
+
 
 if __name__ == "__main__":
     unittest.main()

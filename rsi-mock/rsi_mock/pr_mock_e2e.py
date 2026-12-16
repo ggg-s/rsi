@@ -265,6 +265,8 @@ with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=300,
     )
     if proc.returncode != 0 or not result_file.is_file():
@@ -302,6 +304,8 @@ with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
         cwd=work_repo,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
     if proc.returncode != 0 or not result_file.is_file():
@@ -501,6 +505,8 @@ def _apply_fix_patch(work_repo: Path, fix_patch: Path) -> tuple[bool, str | None
                 cwd=work_repo,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 stdin=subprocess.DEVNULL,
             )
@@ -554,6 +560,97 @@ def _apply_fix_patch(work_repo: Path, fix_patch: Path) -> tuple[bool, str | None
     return False, "\n".join(e for e in errors if e)[-800:] or "Failed to apply patch"
 
 
+def _extract_patch_touched_paths(patch_text: str) -> list[str]:
+    touched: list[str] = []
+    for line in patch_text.splitlines():
+        if line.startswith("--- ") or line.startswith("+++ "):
+            raw = line[4:].split("\t", 1)[0].strip()
+            if not raw or raw == "/dev/null":
+                continue
+            if raw.startswith("a/") or raw.startswith("b/"):
+                raw = raw[2:]
+            raw = raw.lstrip("./")
+            if raw and raw not in touched:
+                touched.append(raw)
+    return touched
+
+
+def _prepare_vllm_patch_overlay(
+    base_vllm_src: Path,
+    patch_files: list[Path],
+    tmp_root: Path,
+) -> tuple[Path, dict]:
+    """Apply in-repo `patches/vllm*.patch` onto an isolated hardlink overlay without mutating `base_vllm_src`."""
+    overlay_root = tmp_root / "vllm_overlay"
+    touched_rel: list[str] = []
+    for pf in patch_files:
+        try:
+            txt = pf.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return base_vllm_src, {"in_repo_patches_applied": [], "in_repo_patch_skew": f"{pf.name}: {exc}"}
+        for rel in _extract_patch_touched_paths(txt):
+            norm = Path(rel)
+            if norm.is_absolute() or ".." in norm.parts:
+                return base_vllm_src, {
+                    "in_repo_patches_applied": [],
+                    "in_repo_patch_skew": f"{pf.name}: unsafe path {rel}",
+                }
+            if rel not in touched_rel:
+                touched_rel.append(rel)
+
+    top_entries = {"vllm"}
+    for rel in touched_rel:
+        parts = Path(rel).parts
+        if parts:
+            top_entries.add(parts[0])
+
+    def _link_or_copy(src: str, dst: str) -> None:
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    overlay_root.mkdir(parents=True, exist_ok=True)
+    try:
+        for name in sorted(top_entries):
+            src_entry = base_vllm_src / name
+            dst_entry = overlay_root / name
+            if src_entry.is_dir():
+                shutil.copytree(
+                    src_entry,
+                    dst_entry,
+                    copy_function=_link_or_copy,
+                    ignore_dangling_symlinks=True,
+                    ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
+                )
+            elif src_entry.is_file():
+                _link_or_copy(str(src_entry), str(dst_entry))
+
+        # Explicitly break hardlinks on every target file BEFORE running any patch tool so read-only
+        # `base_vllm_src` inodes can never be mutated in-place.
+        for rel in touched_rel:
+            tfile = overlay_root / rel
+            if tfile.is_file() and not tfile.is_symlink():
+                data = tfile.read_bytes()
+                tfile.unlink()
+                tfile.write_bytes(data)
+
+        applied: list[str] = []
+        for pf in patch_files:
+            ok, err = _apply_fix_patch(overlay_root, pf)
+            if not ok:
+                shutil.rmtree(overlay_root, ignore_errors=True)
+                return base_vllm_src, {
+                    "in_repo_patches_applied": [],
+                    "in_repo_patch_skew": {"failed_patch": pf.name, "error": (err or "")[-400:]},
+                }
+            applied.append(pf.name)
+        return overlay_root, {"in_repo_patches_applied": applied}
+    except OSError as exc:
+        shutil.rmtree(overlay_root, ignore_errors=True)
+        return base_vllm_src, {"in_repo_patches_applied": [], "in_repo_patch_skew": str(exc)}
+
+
 def run_experiment(
     *,
     pr_id: str,
@@ -591,6 +688,16 @@ def run_experiment(
         shutil.copytree(pr_repo, work_repo, ignore_dangling_symlinks=True,
                         ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".venv", "venv"))
 
+        effective_vllm_src = Path(env_adapt["resolved_path"]) if env_adapt else None
+        if executor == "rsimock" and effective_vllm_src is not None and effective_vllm_src.is_dir():
+            patches_dir = work_repo / "patches"
+            in_repo_patches = sorted(patches_dir.glob("vllm*.patch")) if patches_dir.is_dir() else []
+            if in_repo_patches:
+                effective_vllm_src, overlay_meta = _prepare_vllm_patch_overlay(
+                    effective_vllm_src, in_repo_patches, Path(tmp)
+                )
+                env_adapt = {**env_adapt, **overlay_meta}
+
         def run_phase(label):
             args = dict(case_script=case_script, phase_label=label, target_entry=target_entry,
                         result_file=Path(tmp) / (label + ".json"))
@@ -599,7 +706,7 @@ def run_experiment(
             return _run_e2e_phase(
                 pr_repo=work_repo, mock_runtime_pkgs=mock_runtime_pkgs or MOCK_ROOT / "mock-runtime/mock_packages",
                 mock_hardening_root=mock_hardening_root or MOCK_ROOT / "mock-hardening",
-                vllm_src=Path(env_adapt["resolved_path"]) if env_adapt else None, **args,
+                vllm_src=effective_vllm_src, **args,
             )
 
         before = run_phase("before_fix")

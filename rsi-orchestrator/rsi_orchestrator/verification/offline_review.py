@@ -41,7 +41,10 @@ def archived_sources(archive, report):
 
 def baseline_module(revision):
     root = REPO_ROOT
-    source = subprocess.check_output(['git', '-C', str(root), 'show', revision + ':rsi-analysis/convergence.py'], text=True)
+    source = subprocess.check_output(
+        ['git', '-C', str(root), 'show', revision + ':rsi-analysis/convergence.py'],
+        text=True, encoding='utf-8', errors='replace',
+    )
     namespace = {'__name__': '_recorded_convergence'}
     exec(compile(source, '<recorded convergence>', 'exec'), namespace)
     return namespace

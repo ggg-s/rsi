@@ -63,6 +63,8 @@ def _git(repo: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProc
             ["git", "-C", str(repo), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -74,12 +76,21 @@ def _ensure_clean_intro_commit(repo_name: str, clean_repo: Path, intro_sha: str)
     with _REPO_LOCKS[repo_name]:
         if not (clean_repo / "HEAD").is_file() and not (clean_repo / ".git").exists():
             clean_repo.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["git", "init", "--bare", str(clean_repo)], check=True, capture_output=True, text=True)
+            subprocess.run(
+                ["git", "init", "--bare", str(clean_repo)],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             subprocess.run(
                 ["git", "-C", str(clean_repo), "remote", "add", "origin", _repo_origin_url(repo_name)],
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
 
         def _has(rev: str) -> bool:
@@ -453,7 +464,7 @@ def _run_one_case(
         cmd.extend(["--upstream", str(upstream_vllm)])
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1500)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1500)
     except subprocess.TimeoutExpired:
         return {
             "id": cid,
@@ -503,13 +514,62 @@ def _run_one_case(
             or report.get("review_status") not in ("complete", "partial")
             or comparison.get("target_commit") != case["intro_sha"]
             or comparison.get("requested_ref") != case["base_sha"]
-            or decision not in ("APPROVE", "REQUEST_CHANGES", "NEEDS_DYNAMIC_VERIFY")
-            or critic.get("error") or critic.get("unreviewed")):
+            or decision not in ("APPROVE", "REQUEST_CHANGES", "NEEDS_DYNAMIC_VERIFY")):
         return {"id": cid, "repo": repo_name, "label": case["label"],
                 "failure_mode": case.get("failure_mode", "NONE"), "outcome": "ERROR",
                 "detail": "Incomplete review or mismatched revision", "duration_s": round(time.time() - t0, 1)}
-    issues = [i for i in report.get("issues") or [] if (i.get("critic_review") or {}).get("verdict")
-              not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")]
+
+    # If investigation converged cleanly but Stage-3 Critic had a batch error/unreviewed items,
+    # attempt one standalone Critic recovery pass instead of discarding the converged static report.
+    if critic.get("error") or critic.get("unreviewed"):
+        try:
+            from contextlib import ExitStack
+            from rsi_analysis.core.repo_swarm import run_critic_pass
+            from rsi_analysis.inputs.repository import open_repository
+
+            with ExitStack() as c_stack:
+                c_repos = {"target": c_stack.enter_context(open_repository(clean_repo, case["intro_sha"]))}
+                up_sha = (report.get("snapshots") or {}).get("upstream")
+                if repo_name == "vllm-ascend" and upstream_vllm and upstream_vllm.is_dir() and up_sha:
+                    c_repos["upstream"] = c_stack.enter_context(
+                        open_repository(upstream_vllm, up_sha, name="upstream")
+                    )
+                c_model = _make_model(provider, model_name, reasoning_effort=reasoning_effort)
+                try:
+                    report = run_critic_pass(report, c_model, repositories=c_repos)
+                finally:
+                    if hasattr(c_model, "close"):
+                        c_model.close()
+            critic = report.get("critic_summary") or {}
+            if not critic.get("error") and not critic.get("unreviewed"):
+                if not any(
+                    i.get("status") == "blocked" for i in (report.get("issues") or [])
+                ) and not any(
+                    c.get("status") == "blocked" for c in (report.get("coverage") or [])
+                ):
+                    report["review_status"] = "complete"
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except Exception as c_exc:
+            print(f"[WARN] {cid}: standalone Critic recovery failed: {c_exc}", file=sys.stderr, flush=True)
+            critic = report.get("critic_summary") or {}
+
+    critic_incomplete = bool(critic.get("error") or critic.get("unreviewed"))
+    critic_meta: dict[str, Any] = {
+        "critic_status": "partial" if critic_incomplete else "complete",
+        **({"critic_error": str(critic.get("error") or f"unreviewed={critic.get('unreviewed')}")[:240]}
+           if critic_incomplete else {}),
+    }
+
+    def _keep_after_critic(issue_row: dict[str, Any]) -> bool:
+        crev = issue_row.get("critic_review") or {}
+        verdict = crev.get("verdict")
+        if verdict == "DUPLICATE":
+            return False
+        if verdict == "DOWNGRADE_NEEDS_VERIFY" and not crev.get("incomplete"):
+            return False
+        return True
+
+    issues = [i for i in report.get("issues") or [] if _keep_after_critic(i)]
     mock_verify_status = "not_requested"
     mock_verify_error: str | None = None
     mock_repro_summary: dict[str, Any] | None = None
@@ -579,8 +639,7 @@ def _run_one_case(
                                 flush=True,
                             )
                         report = v_rep
-                        issues = [i for i in report.get("issues") or [] if (i.get("critic_review") or {}).get("verdict")
-                                  not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")]
+                        issues = [i for i in report.get("issues") or [] if _keep_after_critic(i)]
             except Exception as exc:
                 mock_verify_status = "error"
                 mock_verify_error = f"{type(exc).__name__}: {exc}"[:400]
@@ -588,7 +647,7 @@ def _run_one_case(
         else:
             mock_verify_status = "skipped_no_actionable"
 
-    mock_meta: dict[str, Any] = {"mock_verify_status": mock_verify_status}
+    mock_meta: dict[str, Any] = {**critic_meta, "mock_verify_status": mock_verify_status}
     if mock_verify_error is not None:
         mock_meta["mock_verify_error"] = mock_verify_error
     if mock_repro_summary is not None:
@@ -934,7 +993,8 @@ def run_pr_diff_suite(
         if r.get("mock_verify_status") in ("error", "env_down")
     ]
     mock_ok = (not verify_mock) or (len(mock_errors) == 0)
-    complete = unchanged and mock_ok and not (pos_err or neg_err) and len(results) == len(cases)
+    critic_incomplete_cases = sum(1 for r in results if r.get("critic_status") == "partial")
+    complete = unchanged and mock_ok and critic_incomplete_cases == 0 and not (pos_err or neg_err) and len(results) == len(cases)
     strict_recall = round(strict_hits / len(pos), 4) if pos else 0.0
     semantic_recall = round(semantic_hits / len(pos), 4) if pos else 0.0
     scorecard = {
@@ -948,6 +1008,7 @@ def run_pr_diff_suite(
         "defect_recall": semantic_recall,
         "false_positives": neg_fp,
         "elapsed_s": round(time.time() - t_start, 1),
+        "critic_incomplete_cases": critic_incomplete_cases,
         "mock_verification": {
             "enabled": bool(verify_mock),
             "verified_cases": sum(1 for r in results if r.get("mock_verify_status") == "ok"),

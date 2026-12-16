@@ -28,7 +28,8 @@ def evaluate(case, root):
     with tempfile.TemporaryDirectory() as tmp:
         proc = subprocess.run(
             [sys.executable, "-I", "-B", str(Path(__file__).with_name("strategy_worker.py")), str(root.resolve())],
-            cwd=tmp, input=json.dumps(payload), capture_output=True, text=True, timeout=15,
+            cwd=tmp, input=json.dumps(payload), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=15,
             env={"PYTHONUTF8": "1"}, check=True,
         )
     response = json.loads(proc.stdout)

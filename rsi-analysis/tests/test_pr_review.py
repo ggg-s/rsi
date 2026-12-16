@@ -740,6 +740,32 @@ class PRReviewTests(unittest.TestCase):
                 convergence.write_checkpoint(ckpt_file, {"ok": 1})
             self.assertEqual(json.loads(ckpt_file.read_text(encoding="utf-8")), {"ok": 1})
 
+            # 6. Upstream version skew detection & in-repo patches/vllm*.patch guidance
+            from rsi_analysis.inputs.repository import detect_upstream_version_skew
+
+            skew_plugin = root / "skew_plugin"
+            (skew_plugin / "patches").mkdir(parents=True)
+            subprocess.run(["git", "init", str(skew_plugin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(skew_plugin), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(skew_plugin), "config", "user.name", "t"], check=True, capture_output=True)
+            (skew_plugin / "Dockerfile").write_text("ARG VLLM_VERSION=v0.30.0\n", encoding="utf-8")
+            (skew_plugin / "patches" / "vllm-v0.30.0.patch").write_text("--- a/vllm/__init__.py\n+++ b/vllm/__init__.py\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(skew_plugin), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(skew_plugin), "commit", "-m", "v030"], check=True, capture_output=True)
+
+            with open_repository(skew_plugin) as p_repo, open_repository(full_up) as u_repo:
+                skew = detect_upstream_version_skew(p_repo, u_repo)
+                self.assertTrue(skew["skew_detected"])
+                self.assertIn("v0.30.0", skew["pinned_upstream_refs"])
+                self.assertEqual(skew["in_repo_patches"], ["patches/vllm-v0.30.0.patch"])
+                self.assertIn("missing_source", skew["guidance"])
+
+            subprocess.run(["git", "-C", str(full_up), "tag", "v0.30.0"], check=True, capture_output=True)
+            with open_repository(skew_plugin) as p_repo, open_repository(full_up, "v0.30.0") as u_repo:
+                aligned = detect_upstream_version_skew(p_repo, u_repo)
+                self.assertFalse(aligned["skew_detected"])
+                self.assertEqual(aligned["matched_pinned_ref"], "v0.30.0")
+
 
 if __name__ == "__main__":
     unittest.main()

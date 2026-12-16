@@ -645,6 +645,7 @@ def _git_out(repo_dir: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(repo_dir), *args],
         text=True,
+        encoding="utf-8",
         errors="replace",
         stderr=subprocess.DEVNULL,
     )
@@ -1062,7 +1063,9 @@ def run_suite_batch(
                 cmd = list(base_cmd)
                 if ckpt_path.exists():
                     cmd.append("--resume")
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=case_timeout)
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=case_timeout
+                )
                 proc_returncode = proc.returncode
                 proc_stderr = proc.stderr or ""
                 invalid_transport_msg = None

@@ -57,6 +57,7 @@ from rsi_analysis.inputs.repository import (
     Comparison,
     Sources,
     default_upstream_search_roots,
+    detect_upstream_version_skew,
     discover_vllm_sources,
     open_repository,
     resolve_matching_upstream_ref,
@@ -453,6 +454,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         comparison = Comparison(repo, base or previous_release, previous_release=bool(previous_release))
         extra_tools.update(list_changes=comparison.list_changes, read_change=comparison.read_change)
     sources = Sources(repo, upstream, comparison.baseline if comparison else None)
+    upstream_skew = detect_upstream_version_skew(repo, upstream) if upstream is not None else {}
     changed_set = set(comparison.paths) if comparison else set()
     snapshots = {
         name: {
@@ -550,6 +552,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                 with ThreadPoolExecutor(max_workers=max_shard_workers) as pool:
                     shard_results = list(pool.map(_run_shard, clusters))
                 merged = merge_shard_reports(shard_results, comparison=comparison, pr_metadata=pr_metadata)
+                if upstream_skew:
+                    merged["upstream_version_skew"] = upstream_skew
                 if enable_critic and merged.get("issue_summary", {}).get("supported"):
                     critic_repos = {"target": repo}
                     if upstream is not None:
@@ -700,6 +704,11 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             "investigation_mode": effective_mode,
             "scope": "joint_runtime" if upstream else "target_snapshot",
             "snapshots": snapshots,
+            **(
+                {"upstream_version_skew": upstream_skew}
+                if (upstream_skew.get("skew_detected") or upstream_skew.get("in_repo_patches"))
+                else {}
+            ),
             "comparison": comparison.description if comparison else None,
             **({"changed_paths": active_changed[:80]} if comparison else {}),
             **({"changed_hunks": changed_hunks} if changed_hunks else {}),
@@ -786,6 +795,8 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             report["pr_verdict"] = build_pr_verdict(report)
         if pr_metadata:
             report["pr_metadata"] = pr_metadata
+        if upstream_skew:
+            report["upstream_version_skew"] = upstream_skew
         return report
     lifecycle = None
     saved_reviews = {}

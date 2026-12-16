@@ -9,7 +9,7 @@ import os
 import re
 from tempfile import NamedTemporaryFile
 
-from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES, items, text_field
+from rsi_analysis.core.lifecycle import ALL_PHASES, items, text_field
 from rsi_analysis.core.method_library import MethodLibrary as MethodReader
 
 
@@ -56,9 +56,9 @@ class MethodLibrary(MethodReader):
         if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", identifier):
             raise ValueError("Use a stable mechanism-based refinement ID, e.g. drain_queue_before_event_sync")
         phases = [text_field(phase, "refinement phase")
-                  for phase in items(refinement["phases"], "refinement phases", minimum=1, maximum=6)]
-        if len(set(phases)) != len(phases) or any(phase not in LIFECYCLE_PHASES for phase in phases):
-            raise ValueError("Use distinct lifecycle phase IDs")
+                  for phase in items(refinement["phases"], "refinement phases", minimum=1, maximum=len(ALL_PHASES))]
+        if len(set(phases)) != len(phases) or any(phase not in ALL_PHASES for phase in phases):
+            raise ValueError("Use distinct lifecycle or cross-cutting phase IDs")
         steps = [text_field(step, "refinement step")
                  for step in items(refinement["steps"], "refinement steps", minimum=1, maximum=5)]
         fields = {key: text_field(refinement[key], key) for key in ("when", "countercheck", "example")}

@@ -86,6 +86,8 @@ def _nm_defined_symbols(so_path: Path) -> set[str]:
             ["nm", "-D", "--defined-only", str(so_path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         if proc.returncode != 0:

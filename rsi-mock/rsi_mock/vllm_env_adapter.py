@@ -105,6 +105,8 @@ def _git_rev_parse(repo: Path, ref: str) -> str | None:
             ["git", "-C", str(repo), "rev-parse", "--verify", f"{ref}^{{commit}}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         if proc.returncode == 0:
@@ -179,6 +181,8 @@ def resolve_vllm_worktree(
             ["git", "-C", str(cache), "worktree", "add", "--detach", "--force", str(wt_dir), resolved_sha],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
         if proc.returncode == 0 and (wt_dir / "vllm" / "__init__.py").is_file():

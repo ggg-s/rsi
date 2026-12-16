@@ -125,7 +125,9 @@ def _default_run_analysis(
         cmd.extend(["--symptom-log", str(symptom_log)])
 
     print(f"[inner_loop] running main.py -> {report_out.name} (ckpt={ckpt_path.name})", file=sys.stderr, flush=True)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"main.py failed (rc={proc.returncode}):\n"
@@ -439,8 +441,13 @@ def run_inner_loop(
                 candidate_report = _run_analyzer(candidate_store, round_dir / "candidate_report.json", source / "main.py")
         else:
             candidate_report = _run_analyzer(candidate_store, round_dir / "candidate_report.json")
-        candidate_score = score_run(candidate_report, manifest_path, target=target_label,
-                                    reference_report=baseline_report)
+        candidate_score = score_run(
+            candidate_report,
+            manifest_path,
+            target=target_label,
+            reference_report=baseline_report,
+            verified_report=verified_report_path,
+        )
         round_record["candidate_report"] = str(candidate_report)
         round_record["candidate_score"] = candidate_score
 

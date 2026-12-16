@@ -35,6 +35,8 @@ def _resolve_git_default_rev(path):
                 ["git", "-C", str(p), "rev-parse", "--verify", f"{candidate}^{{commit}}"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             if probe.returncode == 0 and probe.stdout.strip():
@@ -46,6 +48,8 @@ def _resolve_git_default_rev(path):
             ["git", "-C", str(p), "rev-list", "-n", "1", "--all"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         if any_rev.returncode == 0 and any_rev.stdout.strip():
@@ -80,6 +84,8 @@ def is_shallow_git_repo(path) -> bool:
             ["git", "-C", str(p), "rev-parse", "--is-shallow-repository"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if probe.returncode == 0:
@@ -98,6 +104,8 @@ def _extract_pinned_upstream_refs(target_path, target_commit) -> list[str]:
                 ["git", "-C", str(target_path), "show", f"{target_commit}:{rel_file}"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
         except (OSError, subprocess.SubprocessError):
@@ -117,6 +125,8 @@ def _extract_pinned_upstream_refs(target_path, target_commit) -> list[str]:
             ["git", "-C", str(target_path), "ls-tree", "--name-only", str(target_commit), "patches/"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if ls_proc.returncode == 0 and ls_proc.stdout:
@@ -138,6 +148,8 @@ def _verify_commit_in_repo(repo_path, ref_candidate: str) -> str | None:
             ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{ref_candidate}^{{commit}}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=8,
         )
         if probe.returncode == 0 and probe.stdout.strip():
@@ -145,6 +157,96 @@ def _verify_commit_in_repo(repo_path, ref_candidate: str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         pass
     return None
+
+
+def _commit_unix_timestamp(repo_path, commit_ref) -> int | None:
+    if not repo_path or not commit_ref:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), "show", "-s", "--format=%ct", str(commit_ref)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+        raw = proc.stdout.strip() if proc.returncode == 0 else ""
+        if raw.isdigit():
+            return int(raw)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def detect_upstream_version_skew(repo, upstream) -> dict:
+    """Detect whether the loaded `upstream` snapshot diverges from `repo`'s pinned upstream version or commit era."""
+    if repo is None or upstream is None:
+        return {}
+    t_info = getattr(repo, "source_info", None) or {}
+    u_info = getattr(upstream, "source_info", None) or {}
+    target_path = t_info.get("path")
+    upstream_path = u_info.get("path")
+    target_kind = t_info.get("kind")
+    upstream_kind = u_info.get("kind")
+    target_commit = getattr(repo, "commit", None)
+    upstream_commit = getattr(upstream, "commit", None)
+
+    repo_files = getattr(repo, "files", ()) or ()
+    in_repo_patches = sorted(
+        str(p) for p in repo_files
+        if str(p).startswith("patches/") and str(p).endswith(".patch")
+    )
+    pinned_refs: list[str] = []
+    if target_kind != "directory" and target_path and target_commit:
+        pinned_refs = _extract_pinned_upstream_refs(target_path, target_commit)
+    else:
+        for p in in_repo_patches:
+            m_patch = re.search(r"(?:vllm|sglang)-v?(\d+\.\d+\.\d+(?:rc\d+|a\d+|b\d+)?)", p, re.I)
+            if m_patch:
+                ver = m_patch.group(1)
+                for tag in (f"v{ver}", ver):
+                    if tag not in pinned_refs:
+                        pinned_refs.append(tag)
+
+    matched_pin = None
+    if pinned_refs and upstream_kind != "directory" and upstream_path and upstream_commit:
+        for pin in pinned_refs:
+            verified = _verify_commit_in_repo(upstream_path, pin)
+            if verified and (
+                verified.startswith(upstream_commit[:12]) or upstream_commit.startswith(verified[:12])
+            ):
+                matched_pin = pin
+                break
+
+    delta_days = None
+    if target_kind != "directory" and upstream_kind != "directory":
+        t_ts = _commit_unix_timestamp(target_path, target_commit)
+        u_ts = _commit_unix_timestamp(upstream_path, upstream_commit)
+        if t_ts is not None and u_ts is not None:
+            delta_days = round(abs(t_ts - u_ts) / 86400.0, 1)
+
+    unmatched_pins = bool(pinned_refs and matched_pin is None and upstream_kind != "directory")
+    timestamp_skew = bool(delta_days is not None and delta_days > 21.0 and matched_pin is None)
+    skew_detected = unmatched_pins or timestamp_skew
+
+    info = {
+        "skew_detected": skew_detected,
+        "pinned_upstream_refs": pinned_refs,
+        "matched_pinned_ref": matched_pin,
+        "upstream_commit": upstream_commit,
+        "commit_age_delta_days": delta_days,
+        "in_repo_patches": in_repo_patches,
+    }
+    if skew_detected or in_repo_patches:
+        info["guidance"] = (
+            "Local upstream snapshot does NOT match the exact pinned upstream version or target carries in-repo "
+            "`patches/*.patch` overlays. Do NOT mark cross-repo symbol/signature differences (`ImportError`, "
+            "`AttributeError`, `TypeError` between target and upstream) as `supported` unless verified against "
+            "`patches/*.patch` and target callers; close unverified cross-repo version assumptions as `blocked` "
+            "with `kind=\"missing_source\"`."
+        )
+    return info
 
 
 def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
@@ -165,6 +267,8 @@ def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
             ["git", "-C", str(target_path), "show", "-s", "--format=%ct", str(target_commit)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         raw_ts = ts_proc.stdout.strip() if ts_proc.returncode == 0 else ""
@@ -175,6 +279,8 @@ def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
                     ["git", "-C", str(upstream_path), "rev-list", "-n", "1", f"--before={cutoff}", rev_scope],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                 )
                 if matched.returncode == 0 and matched.stdout.strip():

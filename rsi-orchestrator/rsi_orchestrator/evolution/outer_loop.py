@@ -29,7 +29,9 @@ def _check_antigravity_quota() -> dict | None:
     if not exe:
         return None
     try:
-        proc = subprocess.run([exe, "usage"], capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(
+            [exe, "usage"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+        )
         if proc.returncode != 0:
             return None
         text = (proc.stdout or "") + "\n" + (proc.stderr or "")

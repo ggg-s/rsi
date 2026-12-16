@@ -246,12 +246,16 @@ def _git_diff_info(repo_path: Path, base_sha: str, head_sha: str) -> tuple[list[
     files_out = subprocess.check_output(
         ["git", "-C", str(repo_path), "diff", "--name-only", f"{base_sha}..{head_sha}"],
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stderr=subprocess.DEVNULL,
     )
     changed_paths = [line.strip() for line in files_out.splitlines() if line.strip()]
     diff_text = subprocess.check_output(
         ["git", "-C", str(repo_path), "diff", "--unified=3", f"{base_sha}..{head_sha}"],
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stderr=subprocess.DEVNULL,
     )
     return changed_paths, diff_text

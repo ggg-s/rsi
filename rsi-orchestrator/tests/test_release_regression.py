@@ -258,3 +258,39 @@ class ReleaseRegressionTests(unittest.TestCase):
         self.assertFalse(res2["strict_gates"]["attribution_ok"])
         self.assertEqual(res2["mock_repro_summary"].get("missing_attribution_ids"), ["B1"])
 
+    def test_incomplete_critic_does_not_discard_converged_pr_diff_case_as_error(self):
+        sha = "d" * 40
+        base = sha + "~1"
+        case = {"id": "PRDIFF-10", "repo": "vllm", "label": "positive", "failure_mode": "CRASH",
+                "intro_sha": sha, "base_sha": base, "target_file": "vllm/runner.py"}
+        fake_report = {
+            "commit": sha,
+            "snapshots": {"target": sha},
+            "investigation_status": "converged",
+            "critic_status": "partial",
+            "review_status": "partial",
+            "critic_summary": {"error": "Invalid Critic source request", "unreviewed": 1},
+            "comparison": {"target_commit": sha, "requested_ref": base},
+            "pr_verdict": {"decision": "REQUEST_CHANGES", "blocking_issue_ids": ["I1"]},
+            "issues": [
+                {"id": "I1", "status": "supported", "attribution": "introduced_by_pr",
+                 "question": "crash on unmasked slot",
+                 "critic_review": {"verdict": "DOWNGRADE_NEEDS_VERIFY", "reason": "Review incomplete", "incomplete": True},
+                 "evidence": [{"path": "vllm/runner.py", "repo": "target", "start": 10, "end": 18}]},
+            ],
+        }
+        proc = subprocess.CompletedProcess(args=["main.py"], returncode=0, stdout=json.dumps(fake_report), stderr="")
+        with patch.object(exam, "_ensure_clean_intro_commit"), \
+                patch.object(exam.subprocess, "run", return_value=proc):
+            res = exam._run_one_case(
+                case, clean_cache_root=self.root, full_cache_root=self.root, out_dir=self.root / "out_critic_inc",
+                provider="chat", model_name="deepseek-flash", max_turns=5, upstream_vllm=None,
+                judge_gt=lambda c, r, act: {"verdict": "SAME_MECHANISM", "matched_issue_ids": ["I1"]},
+                audit_extra=lambda c, r, i: {"verdict": "PLAUSIBLE_EDGE_CASE"},
+                audit_extras_enabled=False, methods_store=self.root / "m.json",
+            )
+        self.assertEqual(res["outcome"], "STRICT_HIT")
+        self.assertEqual(res["critic_status"], "partial")
+        self.assertIn("Invalid Critic source request", res["critic_error"])
+
+
