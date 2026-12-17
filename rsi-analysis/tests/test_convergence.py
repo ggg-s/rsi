@@ -248,6 +248,139 @@ class ConvergenceTests(unittest.TestCase):
         self.assertNotIn("I1", [row["id"] for row in following])
         self.assertNotIn("ingress", [row["id"] for row in following])
 
+    def test_backlog_gets_proportional_service_without_starving_phases_on_resume(self):
+        rotation = WorkRotation(phases=["ingress", "scheduling"])
+        self.assertEqual(rotation.choose({}, {})["id"], "ingress")
+        issues = {f"I{i}": {"status": "open"} for i in range(9)}
+        issues["delegated"] = {"status": "open", "handoff_phase": "prefill"}
+        self.assertEqual(rotation.choose(issues, {})["id"], "I0")
+        rotation = WorkRotation(rotation.snapshot())
+        for i in range(1, 5):
+            issues[f"fresh{i}"] = {"status": "open"}
+            self.assertEqual(rotation.choose(issues, {})["id"], f"I{i}")
+        self.assertEqual(rotation.choose(issues, {})["id"], "scheduling")
+        self.assertEqual(rotation.choose(issues, {})["id"], "I5")
+
+    def test_closing_siblings_early_returns_to_phase_without_repeating_the_survivor(self):
+        rotation = WorkRotation(phases=["ingress"])
+        issues = {k: {"status": "open"} for k in ("A", "B", "C")}
+        self.assertEqual(rotation.choose(issues, {})["kind"], "phase")
+        self.assertEqual(rotation.choose(issues, {})["id"], "A")
+        issues["B"]["status"] = "refuted"
+        issues["C"]["status"] = "blocked"
+        issues["D"] = {"status": "open"}
+        self.assertEqual(rotation.choose(issues, {})["kind"], "phase")
+        self.assertEqual(rotation.choose(issues, {})["id"], "A")
+        self.assertEqual(rotation.choose(issues, {})["id"], "D")
+
+    def test_resume_reuses_only_regenerated_pinned_reads(self):
+        checkpoint = self.root / "reuse.json"
+        self.run_agent(iter([self.read]), 1, checkpoint=checkpoint)
+        saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+        saved["observations"]["phase:ingress"][0][0]["result"]["lines"] = ["forged"]
+        checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+        result, prompts = self.run_agent(iter([{"coverage": [self.coverage("ingress")]}, self.read,
+                                               {"coverage": [self.coverage("scheduling")]}]),
+                                         3, checkpoint=checkpoint, resume=True)
+        self.assertEqual(result["work_history"][-2]["cache_hits"], 1)
+        self.assertEqual(result["work_history"][-2]["new_windows"], 0)
+        self.assertIn("return reject(request.key)", json.dumps(prompts[-1]["work_reads"]))
+        self.assertNotIn("forged", json.dumps(prompts))
+
+    def test_duplicate_discovery_keeps_owner_and_distinct_triggers_and_sites(self):
+        original = dict(self.discovery, id="I1")
+        again = dict(original, id="I2", hypothesis=original["hypothesis"].rstrip("?") + "？")
+        other = dict(again, id="I3", trigger="request.closed")
+        site = dict(again, id="I4", evidence="target:R1:1-2")
+        other_impact = dict(again, id="I5", impact="lost cleanup")
+        result, prompts = self.run_agent(iter([self.read, {"issues": [original, again, other, site, other_impact]},
+                                              {"issues": [again]}]), 3)
+        self.assertEqual([i["id"] for i in result["issues"]], ["I1", "I3", "I4", "I5"])
+        self.assertEqual(result["work_history"][-1]["duplicate_issues"], [{"submitted": "I2", "reuse": "I1"}])
+        self.assertEqual(prompts[2]["resolution_check"]["open_count"], 4)
+        self.assertCountEqual(prompts[2]["resolution_check"]["overlapping_issues"], ["I3", "I4", "I5"])
+        self.assertEqual(result["analysis_stats"]["controller_errors"], 0)
+
+    def test_new_ids_on_recycled_evidence_cannot_sustain_a_loop(self):
+        cases = [dict(self.discovery, id=f"I{i}", hypothesis=f"New wording {i}") for i in range(40)]
+        result, prompts = self.run_agent(iter([self.read, *cases]))
+        self.assertEqual(result["interruption_reason"], "no_new_state_or_tool_requests")
+        self.assertLess(len(prompts), len(cases))
+        self.assertEqual(result["issue_summary"]["open"], len(prompts) - 1)
+        self.assertEqual(result["review_status"], "partial")
+        self.assertFalse(result["findings"])
+
+    def test_equivalent_read_reuses_window_without_recursive_assessment(self):
+        alias = {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "repo": "target",
+                                                          "start": "1", "end": "4"}}]}
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        replies = [self.read, {"issues": [dict(self.discovery, id="I1")], "coverage": checked},
+                   alias, {"issues": [self.issue("I1", "ingress", "open") | {
+                       "question": self.discovery["hypothesis"], "configuration": self.discovery["trigger"],
+                       "countercheck": {"outcome": "unresolved", "reason": "Missing runtime condition",
+                                        "evidence": [self.citation]}}]}, alias, alias]
+        result, prompts = self.run_agent(iter(replies), len(replies))
+        self.assertEqual(result["analysis_stats"]["controller_errors"], 0)
+        self.assertEqual(result["analysis_stats"]["current_run_assessment_calls"], 2)
+        self.assertEqual(sum(w["new_windows"] for w in result["work_history"]), 1)
+        self.assertEqual(sum(w.get("cache_hits", 0) for w in result["work_history"]), 3)
+        self.assertEqual(prompts[-1]["recent_inspections"][0]["reads"], ["target:R1"])
+        self.assertTrue(prompts[-1]["resolution_check"]["no_new_evidence"])
+        self.assertEqual(len(prompts[-1]["work_observations"]), 1)
+
+    def test_cache_keys_distinguish_repository_query_and_diff_page(self):
+        from rsi_analysis.core.investigation_progress import failed_inspection, inspection_key
+
+        def key(name, **args):
+            return inspection_key({"tool": name, "args": args})
+
+        self.assertEqual(key("read_change", path="x"), key("read_change", path="x", offset=0))
+        self.assertNotEqual(key("read_change", path="x"), key("read_change", path="x", offset=10))
+        self.assertEqual(key("search_code", query="X"), key("search_code", query="X", repo="target", prefix=""))
+        self.assertNotEqual(key("search_code", query="X"), key("search_code", query="x"))
+        self.assertNotEqual(key("search_code", query="X"), key("search_code", query="X", repo="baseline"))
+        self.assertTrue(failed_inspection({"repo": "both", "result": {
+            "target": {"result": {}}, "upstream": {"tool_error": "temporary failure"}}}))
+        self.assertIsNone(key("external_request", query="X"))
+
+    def test_stalled_issue_survives_resume_and_requires_an_explicit_runtime_blocker(self):
+        checkpoint = self.root / "runtime.json"
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        original = self.issue("I1", "ingress", "open")
+        first, _ = self.run_agent(iter([self.read, {"issues": [original], "coverage": checked},
+                                        {"issues": [original]}]), 3, checkpoint=checkpoint)
+        self.assertEqual(first["issue_summary"]["open"], 1)
+        finish = {"coverage_review": [{"phase": p, "observation": "Reviewed"} for p in LIFECYCLE_PHASES]}
+        blocked = dict(original, status="blocked", next_read=None, blocker={
+            "kind": "runtime_evidence", "missing": "Event ordering",
+            "why_unavailable": "Scheduling depends on driver", "attempted": "Checked call order",
+            "next_action": "Inject cancellation during submission and capture the event sequence"})
+        result, prompts = self.run_agent(iter([{"issues": [blocked], "finish": finish}]),
+                                         checkpoint=checkpoint, resume=True)
+        self.assertTrue(prompts[0]["resolution_check"]["no_new_evidence"])
+        self.assertEqual(result["investigation_status"], "converged")
+        self.assertEqual(result["issue_summary"]["blocked"], 1)
+        self.assertEqual(result["review_status"], "partial")
+        self.assertFalse(result["findings"])
+
+    def test_novel_evidence_can_continue_until_the_model_finishes(self):
+        (self.source / "trace.py").write_text("".join(f"edge_{i}()\n" for i in range(48)), encoding="utf-8")
+        other_phases = [self.coverage(p) for p in LIFECYCLE_PHASES if p != "ingress"]
+        active = dict(self.coverage("ingress"), status="open", next_read="Follow the edge")
+        replies = [self.read, {"coverage": [*other_phases, active]}]
+        for i in range(1, 41):
+            replies.append({"calls": [{"tool": "read_file", "args": {"path": "trace.py", "start": i, "end": i}}],
+                            "coverage": [dict(self.coverage("ingress"), status="open", next_read="Follow the edge",
+                                              evidence=[{"read_id": f"target:R{i}", "start": i-1, "end": i-1}]
+                                              if i > 1 else [self.citation])]})
+        replies.append({"coverage": [self.coverage(p) for p in LIFECYCLE_PHASES],
+                        "finish": {"coverage_review": [{"phase": p, "observation": "Checked"}
+                                                       for p in LIFECYCLE_PHASES]}})
+        result, prompts = self.run_agent(iter(replies))
+        self.assertEqual(len(prompts), len(replies))
+        self.assertEqual(result["investigation_status"], "converged")
+        self.assertEqual(result["analysis_stats"]["controller_errors"], 0)
+
     def test_concatenated_updates_and_calls_are_kept_together(self):
         action = decode_action(json.dumps({"updates": {"issues": [{"id": "I1"}]}}) +
                                json.dumps({"calls": [{"tool": "read_file", "args": {"path": "engine.py", "center": 2}}]}))

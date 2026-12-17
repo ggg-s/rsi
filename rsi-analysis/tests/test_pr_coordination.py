@@ -42,6 +42,16 @@ class CoordinationTest(unittest.TestCase):
         self.assertIsNone(claims.publish("new", issue(configuration="sync")))
         self.assertIsNone(IssueClaims().publish("next_run", issue()))
 
+    def test_peer_question_variants_share_only_identical_open_claims(self):
+        claims = IssueClaims()
+        self.assertIsNone(claims.publish("a", issue(question="是否丢失完成通知？")))
+        same = issue(question="丢失完成通知吗？")
+        self.assertEqual(claims.publish("b", same), {"owner": "a", "id": "A"})
+        for change in ({"evidence": [dict(same["evidence"][0], start=12)]},
+                       {"countercheck": {"outcome": "unresolved"}}, {"configuration": "other"},
+                       {"question": "是否不会丢失完成通知？"}, {"status": "refuted"}):
+            self.assertIsNone(claims.publish(str(change), {**same, **change}))
+
     def test_unrecovered_issues_survive_merging_and_prevent_approval(self):
         checked = [{"phase": ph, "status": "checked"} for ph in ALL_PHASES]
         rejected = {"id": "D1", "kind": "issues", "record": "truncated"}

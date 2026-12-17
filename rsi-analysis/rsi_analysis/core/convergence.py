@@ -10,6 +10,9 @@ import tempfile
 import time
 from collections import Counter, deque
 
+from rsi_analysis.core.investigation_progress import (
+    duplicate_owner, failed_inspection, inspection_key, related_open_issues,
+)
 from rsi_analysis.core.lifecycle import ALL_PHASES, LIFECYCLE_PHASES, call_chain, items, text_field
 from rsi_analysis.core.evidence_protocol import align_anchor_line, behavior_line, canonical_reference, normalize_record
 
@@ -17,7 +20,6 @@ from rsi_analysis.core.evidence_protocol import align_anchor_line, behavior_line
 ISSUE_STATES = ("open", "supported", "refuted", "blocked")
 COVERAGE_STATES = ("open", "checked", "not_applicable", "blocked")
 BLOCKERS = ("missing_source", "missing_configuration", "runtime_evidence")
-SOURCE_READS = ("read_file", "find_definitions", "find_references", "search_code", "list_files")
 RECOVERABLE = (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired)
 
 
@@ -80,7 +82,7 @@ def _is_runtime_changed_path(path: str) -> bool:
 
 
 class WorkRotation:
-    """Alternate pending phases and issues while the model chooses source locations."""
+    """Share turns proportionally, freezing each issue batch so phases cannot starve."""
 
     def __init__(self, saved=None, phases=None):
         saved = saved or {}
@@ -88,25 +90,39 @@ class WorkRotation:
         self.phases = deque(saved.get("phases", default_phases))
         self.issues = deque(saved.get("issues", []))
         self.last_kind = saved.get("last_kind", "issue")
+        self.issue_batch = deque(saved.get("issue_batch", []))
 
     def snapshot(self):
-        return {"phases": list(self.phases), "issues": list(self.issues), "last_kind": self.last_kind}
+        return {"phases": list(self.phases), "issues": list(self.issues),
+                "last_kind": self.last_kind, "issue_batch": list(self.issue_batch)}
 
     def choose(self, issues, coverage):
-        for identifier in issues:
-            if identifier not in self.issues:
-                self.issues.append(identifier)
-        order = ("phase", "issue") if self.last_kind == "issue" else ("issue", "phase")
+        queued = set(self.issues)
+        self.issues.extend(key for key in issues if key not in queued)
+        pending = [key for key in self.issues if key in issues and
+                   issues[key].get("status", "open") == "open" and not issues[key].get("handoff_phase")]
+        phases = [p for p in self.phases if coverage.get(p, {}).get("status", "open") == "open"]
+        # Freeze the actual IDs after phase assessment. Newly registered leads
+        # wait behind this batch, and batch decisions can retire siblings early.
+        if self.last_kind == "phase" and phases:
+            share = (len(pending) + len(phases) - 1) // len(phases)
+            self.issue_batch.extend(pending[:share])
+        active = set(pending)
+        while self.issue_batch and self.issue_batch[0] not in active:
+            self.issue_batch.popleft()
+        order = ("phase", "issue") if self.last_kind == "issue" and not self.issue_batch else ("issue", "phase")
         for kind in order:
-            queue = self.phases if kind == "phase" else self.issues
-            for _ in range(len(queue)):
-                identifier = queue.popleft()
-                queue.append(identifier)
-                row = coverage.get(identifier, {}) if kind == "phase" else issues[identifier]
-                if row.get("status", "open") == "open" and not row.get("handoff_phase"):
-                    self.last_kind = kind
-                    return {"kind": kind, "id": identifier,
-                            "instruction": "Advance this work item with a decisive source inspection or an evidence-backed update. Choose queries and locations yourself. Register independent mechanisms under separate IDs."}
+            if kind == "issue" and pending:
+                identifier = self.issue_batch.popleft() if self.issue_batch else pending[0]
+                self.issues.rotate(-self.issues.index(identifier) - 1)
+                self.last_kind = kind
+                return {"kind": kind, "id": identifier,
+                        "instruction": "Resolve this original issue first. Reuse known evidence or inspect the missing distinguishing edge."}
+            if kind == "phase" and phases:
+                self.phases.rotate(-self.phases.index(phases[0]) - 1)
+                self.last_kind = kind
+                return {"kind": kind, "id": phases[0],
+                        "instruction": "Account for this phase's remaining coverage. Reuse existing issue IDs for the same mechanism."}
         return {"kind": "coverage_review", "instruction": "Recheck all phases for overlooked handoffs, modified branches, and independent defect mechanisms; register any new concrete issues, or submit finish with coverage_review and without calls once all items are decided."}
 
 
@@ -721,6 +737,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     feedback = {}
     total_calls = calls = errors = transport_errors = 0
     tool_history = {}
+    recent_inspections = deque(maxlen=12)
+    stalled_issues = set()
     repeated_rounds = 0
     stagnant_rounds = 0
     rotation = WorkRotation(phases=active_phases)
@@ -808,6 +826,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     read = repo.read_file(path, start, end)
                     if (read["read_id"], read["end"]) != (read_id, end):
                         raise ValueError("Checkpoint read IDs no longer match the source")
+                    # Reuse only the exact range regenerated from the pinned snapshot.
+                    args = {"repo": name, "path": path, "start": start, "end": end}
+                    key = inspection_key({"tool": "read_file", "args": args})
+                    lines = evidence_excerpt(sources, read_id, start, end)["lines"]
+                    tool_history[key] = {"tool": "read_file", "repo": name, "result": {**read, "lines": lines}}
                 elif (repo.reads[read_id]["path"], repo.reads[read_id]["start"], repo.reads[read_id]["end"]) != (path, start, end):
                     raise ValueError("Checkpoint initial source window no longer matches")
         recovery_log = prior.get("recovery_log", [])
@@ -834,6 +857,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 state[identifier] = row
                 saved[field][identifier] = raw
         total_calls = prior["model_calls"]
+        recent_inspections.extend(prior.get("recent_inspections", []))
+        stalled_issues.update(prior.get("stalled_issues", []))
         rotation = WorkRotation(prior.get("rotation"))
         work_history = prior.get("work_history", [])
         evidence_history = prior.get("evidence_history", {})
@@ -865,11 +890,21 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 repair_focus = {"kind": "issue", "id": identifier, "assessment": True}
         feedback["resumed"] = True
 
+    # Preserve progress across work items and restarts. Cache only live tool
+    # replies; checkpoint transcripts are never authoritative inspection results.
+    observed = set().union(*seen_observations.values())
+    cited_sites = set()
+    for refs in evidence_history.values():
+        for ref in refs:
+            repo = repositories[ref["read_id"].partition(":")[0]]
+            cited_sites.add((repo.name, repo.reads[ref["read_id"]]["path"], ref["start"], ref["end"]))
+
     def persist():
         if checkpoint is not None:
             write_checkpoint(checkpoint, {"version": 1, "snapshots": fingerprints, "scope": scope, **saved,
                 "model_calls": total_calls, "recovery_log": recovery_log,
                 "resource_pending": sorted(resource_pending),
+                "recent_inspections": list(recent_inspections), "stalled_issues": sorted(stalled_issues),
                 "rotation": rotation.snapshot(), "work_history": work_history,
                 "evidence_history": evidence_history, "observations": observations,
                 "item_feedback": item_feedback, "repair_focus": repair_focus, "repair_streak": repair_streak,
@@ -942,6 +977,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     def pending_issues():
         return [entry for pending in item_feedback.values() for entry in pending.get("update_errors", [])
                 if entry.get("kind") == "issues"]
+
+    def clear_correction(field, key):
+        # A valid correction can be submitted from another work item.
+        for pending in (feedback, *item_feedback.values()):
+            if "update_errors" in pending:
+                pending["update_errors"] = [entry for entry in pending["update_errors"]
+                    if not (entry.get("kind") == field and entry.get("id") == key)]
 
     def complete(arguments):
         # Rejected submissions are never decisions. Leave unresolved corrections in
@@ -1041,7 +1083,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "recent_source": [evidence_excerpt(sources, rid, window["start"], window["end"])
                               for name, repo in repositories.items() if name != "baseline"
                               for rid, window in repo.reads.items()],
-            "work_observations": observations.get(memory_key, [])}
+            "work_observations": observations.get(memory_key, []),
+            "recent_inspections": list(recent_inspections)}
         if focus["kind"] == "coverage_review" and pending_issues():
             payload["pending_corrections"] = pending_issues()
         if participant and issue_claims is not None:
@@ -1072,11 +1115,21 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         ),
                     }
         elif focus["kind"] == "issue":
+            stalled = focus["id"] in stalled_issues
             payload["resolution_check"] = {
                 "initial_question": selected.get("initial_question"),
                 "initial_resource": selected.get("initial_resource"),
                 "initial_configuration": selected.get("initial_configuration"),
-                "instruction": "Reconcile this exact hypothesis with shared_evidence from every phase and issue before further searching. If a verified guard or implementation rules it out, return refuted now with a whole behavior-line anchor. If still open, explain why the strongest counterevidence does not rule it out and name the single remaining distinguishing edge. Close the original hypothesis before registering a different mechanism; do not move the goalposts."}
+                "open_count": sum(r["status"] == "open" and not r.get("handoff_phase") for r in issues.values()),
+                "no_new_evidence": stalled,
+                "overlapping_issues": related_open_issues(issues, selected),
+                "instruction": (
+                    ("Previous work added no evidence to this issue. Reconcile existing reads before searching. "
+                     if stalled else "") +
+                    "Decide this original trigger and contract first. A new ID or a speculative downstream "
+                    "effect does not resolve it. If a guard refutes it, cite a whole behavior line. "
+                    "If only runtime evidence can decide, submit blocked with attempted checks and a concrete "
+                    "verification next_action. Otherwise inspect the specific missing edge.")}
         if changed_runtime_paths or changed_hunks:
             unread_changed = _unread_changed_runtime_paths()
             uncovered_hunks = _uncovered_changed_hunks()
@@ -1088,7 +1141,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "uncovered_changed_hunks": uncovered_hunks[:12],
                 "per_file_issue_counts": file_issue_counts,
             }
-            if (unread_changed or uncovered_hunks) and heavily_audited:
+            if focus["kind"] == "issue":
+                pr_cov["instruction"] = (
+                    "Resolve this issue against the changed contract and baseline. Leave unrelated hunks "
+                    "to their phase owner. Preserve independent defects with concrete triggers.")
+            elif (unread_changed or uncovered_hunks) and heavily_audited:
                 pr_cov["breadth_first_warning"] = (
                     f"File(s) {heavily_audited} already have >=3 registered issues while "
                     f"{len(unread_changed)} file(s) and {len(uncovered_hunks)} modified hunk(s) remain uncovered "
@@ -1157,6 +1214,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         previous_errors = errors
         changed = False
         state_changed = False
+        issue_advanced = False
+        fresh_reads = False
         known_reads = {rid for repo in repositories.values() for rid in repo.reads}
         reads_before = sum(len(repo.reads) for repo in repositories.values())
         action = None
@@ -1233,11 +1292,31 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         record_delta = (previous.get("status") != row["status"] or
                                         bool(new_evidence - previous_evidence) or
                                         previous.get("blocker") != row.get("blocker"))
+                        if field == "issues" and not previous:
+                            owner = duplicate_owner(issues, row)
+                            if owner:
+                                alias = {"submitted": key, "reuse": owner}
+                                work_entry.setdefault("duplicate_issues", []).append(alias)
+                                feedback.setdefault("duplicate_issues", []).append(alias)
+                                clear_correction(field, key)
+                                registered_discovery |= discovery
+                                continue
                         if field == "issues" and participant and issue_claims is not None:
                             peer = issue_claims.publish(participant["shard_id"], row)
                             if peer:
                                 work_entry.setdefault("shared_with", []).append(peer)
+                                clear_correction(field, key)
+                                registered_discovery |= discovery
                                 continue
+                        # Preserve independent leads, but minting IDs on already
+                        # cited sites cannot indefinitely reset the no-progress guard.
+                        opening = field == "issues" and not previous and row["status"] == "open"
+                        if opening and issues and not new_evidence - cited_sites:
+                            record_delta = False
+                        cited_sites.update(new_evidence)
+                        if field == "issues" and record_delta:
+                            stalled_issues.discard(key)
+                            issue_advanced |= focus["kind"] == "issue" and key == focus["id"]
                         changed |= record_delta
                         state_changed |= record_delta
                         normalized, _ = normalize_record(sources, raw)
@@ -1266,14 +1345,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             if citation not in known:
                                 known.append(citation)
                         work_entry["updated"].append({"kind": field, "id": key, "status": row["status"]})
-                        feedback["update_errors"] = [entry for entry in feedback["update_errors"]
-                            if not (entry.get("kind") == field and entry.get("id") == key)]
-                        # A correction can arrive from another phase. Do not replay
-                        # an obsolete rejected record when its old owner rotates back.
-                        for pending in item_feedback.values():
-                            if "update_errors" in pending:
-                                pending["update_errors"] = [entry for entry in pending["update_errors"]
-                                    if not (entry.get("kind") == field and entry.get("id") == key)]
+                        clear_correction(field, key)
                     except (ValueError, TypeError, KeyError) as error:
                         errors += 1
                         previous_id = raw.get("id" if field == "issues" else "phase") if isinstance(raw, dict) else None
@@ -1301,22 +1373,39 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             if calls_requested:
                 work_entry["calls"] = [call.get("tool") for call in calls_requested if isinstance(call, dict)]
                 feedback["results"] = []
+                read_refs = []
                 for call in calls_requested:
-                    cacheable = isinstance(call, dict) and call.get("tool") in (*SOURCE_READS, "get_evidence")
-                    key = json.dumps(call, sort_keys=True)
-                    if cacheable and key in tool_history:
+                    key = inspection_key(call)
+                    cached = key in tool_history
+                    if cached:
                         response = tool_history[key]
+                        work_entry["cache_hits"] = work_entry.get("cache_hits", 0) + 1
                     else:
                         response = inspect(call)
-                        if cacheable and "tool_error" not in response:
-                            tool_history[key] = response
+                    refs = observed_reads(sources, response)
+                    read_refs.extend(ref for ref in refs if ref not in read_refs)
+                    if not cached and key and not failed_inspection(response):
+                        tool_history[key] = response
+                        recent_inspections.append({"owner": memory_key, "tool": call["tool"],
+                            "args": call["args"], "reads": [r["read_id"] for r in refs]})
                     if "tool_error" not in response:
                         seen = seen_observations.setdefault(memory_key, set())
-                        signature = observation_fingerprint(response)
-                        changed |= signature not in seen
+                        if refs and response.get("tool") in ("read_file", "get_evidence"):
+                            # Aliases and recovery may wrap the same immutable source differently.
+                            signature = observation_fingerprint([
+                                (ref["read_id"].partition(":")[0], sources.cite(ref)["path"],
+                                 ref["start"], ref["end"]) for ref in refs])
+                        else:
+                            signature = observation_fingerprint(response)
                         if signature not in seen:
                             work_entry["new_observations"] = work_entry.get("new_observations", 0) + 1
-                        seen.add(signature)
+                            fresh_reads |= bool(refs)
+                            seen.add(signature)
+                        if signature not in observed:
+                            changed = True
+                            observed.add(signature)
+                        else:
+                            work_entry["repeated_results"] = work_entry.get("repeated_results", 0) + 1
                     feedback["results"].append(response)
                     if "tool_error" in response:
                         errors += 1
@@ -1324,13 +1413,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 # Keep successful source/search replies with their assigned work item.
                 # Rotation and malformed subsequent replies must not erase these facts.
                 recent = observations.setdefault(memory_key, [])
-                recent.append(feedback["results"])
-                read_refs = observed_reads(sources, feedback["results"])
+                if work_entry.get("new_observations") or feedback.get("tool_errors"):
+                    recent.append(feedback["results"])
                 work_entry["observed_evidence"] = read_refs
                 work_entry["observed_read_ids"] = list(dict.fromkeys(ref["read_id"] for ref in read_refs))
                 # One bounded assessment after source retrieval. Its own reads
                 # cannot recursively claim another assessment slot.
-                if (read_refs and focus["kind"] in ("phase", "issue")
+                if (fresh_reads and focus["kind"] in ("phase", "issue")
                         and not focus.get("assessment") and assessment_focus is None):
                     assessment_focus = {key: value for key, value in focus.items()
                                         if key in ("kind", "id")}
@@ -1371,6 +1460,12 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         # another repair turn every time their owner is scheduled.
         has_validation_error = (errors > previous_errors or
                                 (focus.get("mode") == "repair" and bool(feedback.get("update_errors"))))
+        if focus["kind"] == "issue" and not has_validation_error:
+            work_entry["issue_advanced"] = issue_advanced or fresh_reads
+            if issue_advanced or fresh_reads:
+                stalled_issues.discard(focus["id"])
+            elif issues[focus["id"]]["status"] == "open":
+                stalled_issues.add(focus["id"])
         open_work_count = (
             sum(1 for row in issues.values() if row.get("status") == "open" and not row.get("handoff_phase"))
             + sum(1 for phase in active_phases if coverage.get(phase, {}).get("status", "open") == "open")

@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 from threading import Lock
 
 from rsi_analysis.core.method_library import merge_method_proposals
+from rsi_analysis.core.investigation_progress import evidence_sites as _sites, open_claim
 from rsi_analysis.core.lifecycle import ALL_PHASES
 from rsi_analysis.inputs.paths import SOURCE_EXTENSIONS, SOURCE_GLOBS, is_source_file, site_score
 from rsi_analysis.inputs.pr_input import build_pr_verdict
@@ -229,12 +230,6 @@ def issue_scope(row):
                  for key in ("question", "resource", "configuration"))
 
 
-def _sites(row):
-    return {(ev.get("repo") or "target", ev["path"], ev["start"], ev["end"])
-            for ev in row.get("evidence") or [] if ev.get("path")
-            and isinstance(ev.get("start"), int) and isinstance(ev.get("end"), int)}
-
-
 class IssueClaims:
     """Per-analysis registry. Never share snapshot-local read IDs across workers."""
     def __init__(self):
@@ -245,15 +240,15 @@ class IssueClaims:
         key = (shard, row["id"])
         scope = issue_scope(row)
         sites = _sites(row)
+        claim = open_claim(row)
         with self._lock:
             # Suppress only a new repeat with no additional evidence. Let
             # independent decisions reach the merger, especially contradictions.
-            if (key not in self._rows and row["status"] == "open" and scope[0] and sites
-                    and not row.get("handoff_phase")):
+            if key not in self._rows and claim and sites:
                 for (owner, local_id), peer in self._rows.items():
-                    if owner != shard and peer["scope"] == scope and sites <= peer["sites"]:
+                    if owner != shard and peer["claim"] == claim and sites <= peer["sites"]:
                         return {"owner": owner, "id": local_id}
-            self._rows[key] = {"scope": scope, "sites": sites, "status": row["status"]}
+            self._rows[key] = {"scope": scope, "claim": claim, "sites": sites, "status": row["status"]}
 
     def peers(self, shard):
         with self._lock:
