@@ -1,13 +1,17 @@
 """Investigate request reliability in a local Git repository or source directory."""
 
+from __future__ import annotations
+
 import argparse
 import copy
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -119,8 +123,25 @@ def _detect_diff_cross_cutting_phases(pr_diff_excerpt: str) -> list[str]:
     return dims
 
 
+DEFAULT_MODEL_CALL_TIMEOUT = 300
+
+
+def resolve_model_timeout(explicit: int | None = None, default_seconds: int = DEFAULT_MODEL_CALL_TIMEOUT) -> int | None:
+    """Resolve per-call socket/CLI timeout (`0` disables; defaults to 300s so stalled gateways never hang forever)."""
+    if explicit is not None:
+        return int(explicit) if int(explicit) > 0 else None
+    env_raw = os.getenv("RSI_MODEL_TIMEOUT", "").strip()
+    if env_raw:
+        try:
+            val = int(env_raw)
+            return val if val > 0 else None
+        except ValueError:
+            pass
+    return default_seconds if default_seconds > 0 else None
+
+
 class ChatModel:
-    def __init__(self, url, model, key, timeout=90, json_mode="auto", reasoning_effort=None):
+    def __init__(self, url, model, key, timeout=DEFAULT_MODEL_CALL_TIMEOUT, json_mode="auto", reasoning_effort=None, max_retries=2):
         if not url.startswith(("http://", "https://")):
             raise ValueError("Set RSI_MODEL_URL to the full HTTP(S) chat completions endpoint")
         if not model.strip():
@@ -132,7 +153,8 @@ class ChatModel:
             raise ValueError("reasoning_effort must be low, medium, high, xhigh, max, or ultra")
         self.url = url
         self.model = model
-        self.timeout = timeout
+        self.timeout = resolve_model_timeout(timeout) if timeout is None else (timeout if timeout > 0 else None)
+        self.max_retries = max(0, int(max_retries))
         self.reasoning_effort = eff
         self.json_object = json_mode == "on" or (json_mode == "auto" and urlsplit(url).hostname == "api.deepseek.com")
         self.native_investigation = self.json_object and urlsplit(url).hostname == "api.deepseek.com"
@@ -160,13 +182,22 @@ class ChatModel:
             body["response_format"] = {"type": "json_object"}
         payload = json.dumps(body).encode("utf-8")
         request = Request(self.url, data=payload, headers=self.headers, method="POST")
-        try:
-            with self.opener.open(request, timeout=self.timeout) as response:
-                body = response.read(2 * 1024 * 1024 + 1)
-        except HTTPError as error:
-            raise ModelServiceError(error.code) from error
-        except (URLError, TimeoutError) as error:
-            raise ValueError("Model endpoint was unreachable or timed out") from error
+        body = b""
+        for attempt in range(self.max_retries + 1):
+            try:
+                with self.opener.open(request, timeout=self.timeout) as response:
+                    body = response.read(2 * 1024 * 1024 + 1)
+                break
+            except HTTPError as error:
+                if error.code in (502, 503, 504) and attempt < self.max_retries:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise ModelServiceError(error.code) from error
+            except (URLError, TimeoutError, socket.timeout) as error:
+                if attempt < self.max_retries:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise ValueError("Model endpoint was unreachable or timed out") from error
         if len(body) > 2 * 1024 * 1024:
             raise ValueError("Model response exceeded 2 MiB")
         try:
@@ -1197,7 +1228,7 @@ def main():
     parser.add_argument("--codex-base-url", help="Explicit Codex Responses API endpoint; uses existing CLI authentication")
     parser.add_argument("--json-mode", choices=("auto", "on", "off"), default="auto",
                         help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
-    parser.add_argument("--model-timeout", type=int, help="Optional seconds per model call (default: unlimited)")
+    parser.add_argument("--model-timeout", type=int, help="Seconds per single model call (default: 300; pass 0 for unlimited)")
     parser.add_argument("--max-turns", type=int, help="Optional interruption limit on model calls; does not determine completion")
     parser.add_argument("--max-seconds", type=int, default=0, help="Optional total runtime limit between calls (default: 0, disabled)")
     parser.add_argument("--max-stagnant-rounds", type=int, default=0,
@@ -1236,8 +1267,8 @@ def main():
         parser.error("Checkpoint already exists; use --resume or choose another path")
     if args.community_budget < 0:
         parser.error("--community-budget must be non-negative")
-    if args.model_timeout is not None and args.model_timeout <= 0:
-        parser.error("--model-timeout must be positive")
+    if args.model_timeout is not None and args.model_timeout < 0:
+        parser.error("--model-timeout must be non-negative (0 disables per-call timeout)")
     try:
         pr_metadata = None
         pr_spec = parse_pr_spec(args.repository)
@@ -1293,17 +1324,19 @@ def main():
 
 
 def run_analysis(args, repo, upstream, pr_metadata=None):
+    call_timeout = resolve_model_timeout(args.model_timeout)
+
     def make_model():
         if args.provider == "codex":
-            return CodexModel(args.model, timeout=args.model_timeout,
+            return CodexModel(args.model, timeout=call_timeout,
                               reasoning_effort=args.reasoning_effort, base_url=args.codex_base_url)
         if args.provider == "antigravity":
-            return AntigravityModel(args.model, timeout=args.model_timeout,
+            return AntigravityModel(args.model, timeout=call_timeout,
                                     reasoning_effort=args.reasoning_effort)
         model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
         model_name = args.model or os.getenv("RSI_MODEL", "")
         return ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"),
-                         timeout=args.model_timeout, json_mode=args.json_mode,
+                         timeout=call_timeout, json_mode=args.json_mode,
                          reasoning_effort=args.reasoning_effort)
 
     model = make_model()

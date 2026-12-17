@@ -38,7 +38,7 @@ def duplicate_owner(issues, row):
     sites = evidence_sites(row)
     if claim and sites:
         for key, peer in issues.items():
-            if open_claim(peer) == claim and sites <= evidence_sites(peer):
+            if open_claim(peer) == claim and sites == evidence_sites(peer):
                 return key
     return None
 

@@ -246,7 +246,7 @@ class IssueClaims:
             # independent decisions reach the merger, especially contradictions.
             if key not in self._rows and claim and sites:
                 for (owner, local_id), peer in self._rows.items():
-                    if owner != shard and peer["claim"] == claim and sites <= peer["sites"]:
+                    if owner != shard and peer["claim"] == claim and sites == peer["sites"]:
                         return {"owner": owner, "id": local_id}
             self._rows[key] = {"scope": scope, "claim": claim, "sites": sites, "status": row["status"]}
 

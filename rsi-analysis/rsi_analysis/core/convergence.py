@@ -102,27 +102,21 @@ class WorkRotation:
         pending = [key for key in self.issues if key in issues and
                    issues[key].get("status", "open") == "open" and not issues[key].get("handoff_phase")]
         phases = [p for p in self.phases if coverage.get(p, {}).get("status", "open") == "open"]
-        # Freeze the actual IDs after phase assessment. Newly registered leads
-        # wait behind this batch, and batch decisions can retire siblings early.
-        if self.last_kind == "phase" and phases:
-            share = (len(pending) + len(phases) - 1) // len(phases)
-            self.issue_batch.extend(pending[:share])
-        active = set(pending)
-        while self.issue_batch and self.issue_batch[0] not in active:
+        while self.issue_batch:
             self.issue_batch.popleft()
-        order = ("phase", "issue") if self.last_kind == "issue" and not self.issue_batch else ("issue", "phase")
+        order = ("phase", "issue") if self.last_kind == "issue" else ("issue", "phase")
         for kind in order:
             if kind == "issue" and pending:
-                identifier = self.issue_batch.popleft() if self.issue_batch else pending[0]
+                identifier = pending[0]
                 self.issues.rotate(-self.issues.index(identifier) - 1)
                 self.last_kind = kind
                 return {"kind": kind, "id": identifier,
-                        "instruction": "Resolve this original issue first. Reuse known evidence or inspect the missing distinguishing edge."}
+                        "instruction": "Advance this issue by checking real callers, consumers, and counterevidence (or decide it if proven). Immediately register any independent defect mechanism spotted in opened files or other modified hunks under a separate issue ID."}
             if kind == "phase" and phases:
                 self.phases.rotate(-self.phases.index(phases[0]) - 1)
                 self.last_kind = kind
                 return {"kind": kind, "id": phases[0],
-                        "instruction": "Account for this phase's remaining coverage. Reuse existing issue IDs for the same mechanism."}
+                        "instruction": "Audit this phase's routes, cross-phase handoffs, and modified/error branches. Register each distinct defect mechanism under its own issue ID; reuse an existing ID only for the exact same root cause."}
         return {"kind": "coverage_review", "instruction": "Recheck all phases for overlooked handoffs, modified branches, and independent defect mechanisms; register any new concrete issues, or submit finish with coverage_review and without calls once all items are decided."}
 
 
@@ -200,7 +194,7 @@ def decode_action(reply):
 
 def citations(sources, value, *, required=False):
     return [{"read_id": ref["read_id"], **sources.cite(canonical_reference(sources, ref))}
-            for ref in items(value, "evidence", minimum=int(required), maximum=8)]
+            for ref in items(value, "evidence", minimum=int(required), maximum=16)]
 
 
 def blocker(value):
@@ -240,6 +234,39 @@ def check_countercheck(row):
                                    "Resolve the countercheck or keep this issue open or blocked.")
 
 
+def _lift_or_inherit_evidence(raw, previous):
+    """Recover top-level evidence from nested citations or prior verified citations when omitted on an update."""
+    if raw.get("evidence") not in (None, "", []):
+        return
+    collected = []
+
+    def _add(entry):
+        if isinstance(entry, str) and entry.strip():
+            if entry.strip() not in collected:
+                collected.append(entry.strip())
+        elif isinstance(entry, dict):
+            if {"read_id", "start", "end"} <= entry.keys():
+                clean = {k: entry[k] for k in ("read_id", "start", "end")}
+                if clean not in collected:
+                    collected.append(clean)
+
+    cc = raw.get("countercheck")
+    if isinstance(cc, dict):
+        cc_ev = cc.get("evidence")
+        for item in (cc_ev if isinstance(cc_ev, list) else [cc_ev]):
+            _add(item)
+    chain = raw.get("call_chain")
+    if isinstance(chain, dict) and isinstance(chain.get("edges"), dict):
+        for edge in chain["edges"].values():
+            if isinstance(edge, dict) and "gap" not in edge:
+                _add(edge.get("evidence") if "evidence" in edge else edge)
+    if not collected and isinstance(previous, dict) and isinstance(previous.get("evidence"), list):
+        for item in previous["evidence"]:
+            _add(item)
+    if collected:
+        raw["evidence"] = collected[:16]
+
+
 def prepare_issue(raw, focus, issues, active_phases):
     """Expand only a discovery or fields already bound to a known issue."""
     raw = dict(raw)
@@ -264,11 +291,13 @@ def prepare_issue(raw, focus, issues, active_phases):
     else:
         for alias, target in (("title", "question"), ("trigger", "configuration"), ("impact", "observation"),
                               ("conclusion", "decision"), ("summary", "decision"),
+                              ("reason", "decision"), ("effect", "decision"), ("explanation", "decision"),
                               ("next_step", "next_read"), ("todo", "next_read")):
             if raw.get(target) in (None, "") and isinstance(raw.get(alias), str) and raw[alias].strip():
                 raw[target] = raw.pop(alias)
             elif alias in raw and raw.get(target) not in (None, ""):
                 raw.pop(alias, None)
+        _lift_or_inherit_evidence(raw, previous)
         if not previous:
             if raw.get("phase") in (None, "") and phase:
                 raw["phase"] = phase
@@ -281,6 +310,7 @@ def prepare_issue(raw, focus, issues, active_phases):
                     raw["resource"] = raw["question"][:120]
                     unbound = raw.get("status") == "open"
     if previous:
+        _lift_or_inherit_evidence(raw, previous)
         if raw.get("observation") in (None, ""):
             fallback_obs = raw.get("decision") if isinstance(raw.get("decision"), str) and raw["decision"].strip() else previous.get("observation")
             if fallback_obs:
@@ -299,6 +329,12 @@ def prepare_issue(raw, focus, issues, active_phases):
         for name in ("phase", "question", "resource", "configuration"):
             if raw.get(name) in (None, ""):
                 raw[name] = previous.get("initial_" + name, previous[name])
+    if raw.get("status") in ("supported", "refuted") and raw.get("decision") in (None, ""):
+        cc_reason = (raw.get("countercheck") or {}).get("reason") if isinstance(raw.get("countercheck"), dict) else None
+        for cand in (cc_reason, raw.get("observation"), previous.get("decision")):
+            if isinstance(cand, str) and cand.strip():
+                raw["decision"] = cand.strip()
+                break
     if isinstance(raw.get("call_chain"), dict):
         chain = dict(raw["call_chain"])
         for name in ("resource", "configuration"):
@@ -694,11 +730,31 @@ def focus_evidence(sources, focus, selected, work_history, shared):
             "evidence_updates": distinct}
 
 
-def correction_record(sources, raw, error):
+def _coerce_evidence_list(raw_ev):
+    if isinstance(raw_ev, (dict, str)):
+        items_list = [raw_ev]
+    elif isinstance(raw_ev, list):
+        items_list = list(raw_ev)
+    else:
+        return []
+    out = []
+    for entry in items_list:
+        if isinstance(entry, str):
+            match = re.fullmatch(r"([\w.-]+:R[0-9]+):([0-9]+)(?:-([0-9]+))?", entry.strip())
+            if match:
+                rid, start, end = match.groups()
+                out.append({"read_id": rid, "start": int(start), "end": int(end or start)})
+        elif isinstance(entry, dict):
+            out.append(entry)
+    return out
+
+
+def correction_record(sources, raw, error, *, effective_raw=None):
     """Keep the rejected record, exact valid anchors, and expected schema fragment for self-repair."""
     result = {"record": raw, "error": str(error)}
     error_text = str(error)
-    if isinstance(raw, dict) and raw.get("status") == "supported" and "call_chain" in error_text:
+    inspected = effective_raw if isinstance(effective_raw, dict) else raw
+    if isinstance(inspected, dict) and inspected.get("status") == "supported" and "call_chain" in error_text:
         result["expected_edge_shape"] = {
             "evidence": {"read_id": "target:R1", "start": 10, "end": 20},
             "anchor": "<exact whole executable behavior line inside that evidence window>",
@@ -714,34 +770,51 @@ def correction_record(sources, raw, error):
                 "evidence": [{"read_id": "target:R1", "start": 10, "end": 20}],
             },
         }
+    elif "countercheck" in error_text and isinstance(inspected, dict):
+        expected_outcome = (
+            "refutes" if inspected.get("status") == "refuted"
+            else "does_not_refute" if inspected.get("status") == "supported"
+            else "unresolved"
+        )
+        result["expected_countercheck_shape"] = {
+            "outcome": expected_outcome,
+            "reason": "<concrete source explanation>",
+            "evidence": [{"read_id": "target:R1", "start": 10, "end": 20}],
+        }
     elif "evidence" in error_text:
         result["expected_evidence_shape"] = [{"read_id": "target:R1", "start": 10, "end": 20}]
+    ev_refs = _coerce_evidence_list(inspected.get("evidence")) if isinstance(inspected, dict) else []
     candidates = []
-    if isinstance(raw, dict) and raw.get("status") == "refuted":
-        for ref in raw.get("evidence", []) if isinstance(raw.get("evidence"), list) else []:
+    if isinstance(inspected, dict) and inspected.get("status") == "refuted":
+        for ref in ev_refs:
             try:
-                source = sources.cite(canonical_reference(sources, ref))
+                canon = canonical_reference(sources, ref)
+                source = sources.cite(canon)
             except (ValueError, TypeError, KeyError):
                 continue
-            candidates.extend({"evidence": {key: ref[key] for key in ("read_id", "start", "end")},
+            candidates.extend({"evidence": {key: canon[key] for key in ("read_id", "start", "end")},
                                "anchor": line.strip()}
                               for line in source["code"].splitlines()
                               if behavior_line(line.strip()))
     if candidates:
         result["available_behavior_lines"] = candidates
+        if "anchor" in error_text:
+            result["error"] = (
+                f"{error_text} Copy one exact executable line from available_behavior_lines into \"anchor\" "
+                f"(for example: {candidates[0]['anchor']!r}) only if it genuinely refutes the hypothesis; otherwise keep status=\"open\"."
+            )
     windows = []
-    if isinstance(raw, dict):
-        for ref in raw.get("evidence", []) if isinstance(raw.get("evidence"), list) else []:
-            if not isinstance(ref, dict) or not isinstance(ref.get("read_id"), str):
-                continue
-            repo = sources.repositories.get(ref["read_id"].partition(":")[0])
-            if repo is None or ref["read_id"] not in repo.reads:
-                continue
-            path = repo.reads[ref["read_id"]]["path"]
-            for rid, window in repo.reads.items():
-                candidate = {"read_id": rid, "path": path, "start": window["start"], "end": window["end"]}
-                if window["path"] == path and candidate not in windows:
-                    windows.append(candidate)
+    for ref in ev_refs:
+        if not isinstance(ref, dict) or not isinstance(ref.get("read_id"), str):
+            continue
+        repo = sources.repositories.get(ref["read_id"].partition(":")[0])
+        if repo is None or ref["read_id"] not in repo.reads:
+            continue
+        path = repo.reads[ref["read_id"]]["path"]
+        for rid, window in repo.reads.items():
+            candidate = {"read_id": rid, "path": path, "start": window["start"], "end": window["end"]}
+            if window["path"] == path and candidate not in windows:
+                windows.append(candidate)
     if windows:
         result["available_windows"] = windows
     return result
@@ -1254,12 +1327,12 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "no_new_evidence": stalled,
                 "overlapping_issues": related_open_issues(issues, selected),
                 "instruction": (
-                    ("Previous work added no evidence to this issue. Reconcile existing reads before searching. "
+                    ("Previous turn added no new source reads or search observations to this issue. Reconcile existing reads or inspect the missing caller/consumer edge. "
                      if stalled else "") +
-                    "Decide this original trigger and contract first. A new ID or a speculative downstream "
-                    "effect does not resolve it. If a guard refutes it, cite a whole behavior line. "
-                    "If only runtime evidence can decide, submit blocked with attempted checks and a concrete "
-                    "verification next_action. Otherwise inspect the specific missing edge.")}
+                    "Verify both callee behavior AND all reachable callers/unpackers/consumers before deciding (a callee executing without local error does NOT refute a caller unpack mismatch, wrong output semantics, or cache-key collision). "
+                    "If a verified guard truly rules out the mechanism end-to-end, cite a whole behavior line. "
+                    "If only runtime execution can settle it, submit blocked(kind='runtime_evidence'). "
+                    "Register any separate defect mechanism discovered along the way under a new issue ID.")}
         if changed_runtime_paths or changed_hunks:
             unread_changed = _unread_changed_runtime_paths()
             uncovered_hunks = _uncovered_changed_hunks()
@@ -1273,8 +1346,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             }
             if focus["kind"] == "issue":
                 pr_cov["instruction"] = (
-                    "Resolve this issue against the changed contract and baseline. Leave unrelated hunks "
-                    "to their phase owner. Preserve independent defects with concrete triggers.")
+                    "Verify this issue against the changed contract, baseline, and all downstream callers/consumers. "
+                    "If unread changed files or uncovered hunks remain, batch reads for them and register every independent defect mechanism under its own ID.")
             elif (unread_changed or uncovered_hunks) and heavily_audited:
                 pr_cov["breadth_first_warning"] = (
                     f"File(s) {heavily_audited} already have >=3 registered issues while "
@@ -1376,6 +1449,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                     registered_discovery = True
                                     continue
                                 raise ValueError("Use a new discovery ID or update the existing issue by status")
+                        elif field == "coverage" and isinstance(raw, dict):
+                            raw = dict(raw)
+                            _lift_or_inherit_evidence(raw, coverage.get(raw.get("phase"), {}))
                         row = checked_record(
                             sources, raw, issue=field == "issues",
                             allow_unreferenced_na=allow_unreferenced_na,
@@ -1494,7 +1570,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         feedback["update_errors"] = [entry for entry in feedback["update_errors"]
                             if not (entry.get("kind") == field and entry.get("id") == previous_id)]
                         feedback["update_errors"].append({"id": previous_id, "kind": field,
-                            **correction_record(sources, original, error)})
+                            **correction_record(sources, original, error, effective_raw=raw)})
             focus_state = issues if focus["kind"] == "issue" else coverage
             if (focus.get("assessment") and focus["kind"] in ("issue", "phase")
                     and not (registered_discovery and focus["kind"] == "phase")
@@ -1598,8 +1674,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         has_validation_error = (errors > previous_errors or
                                 (focus.get("mode") == "repair" and bool(feedback.get("update_errors"))))
         if focus["kind"] == "issue" and not has_validation_error:
-            work_entry["issue_advanced"] = issue_advanced or fresh_reads
-            if issue_advanced or fresh_reads:
+            advanced_now = issue_advanced or fresh_reads or bool(work_entry.get("new_observations"))
+            work_entry["issue_advanced"] = advanced_now
+            if advanced_now:
                 stalled_issues.discard(focus["id"])
             elif issues[focus["id"]]["status"] == "open":
                 stalled_issues.add(focus["id"])

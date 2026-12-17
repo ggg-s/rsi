@@ -180,5 +180,18 @@ class ModelContextTests(unittest.TestCase):
         request = json.loads(send.call_args.args[0].data)
         self.assertEqual(request["model"], "deepseek-flash")
         self.assertEqual(request["reasoning_effort"], "high")
+        self.assertEqual(client.timeout, 300)
+
+    def test_chat_model_bounded_timeout_and_transient_gateway_retry(self):
+        from rsi_analysis.cli.main import resolve_model_timeout
+        client = ChatModel("http://newapi.internal/v1/chat/completions", "deepseek-flash", "k", timeout=None)
+        self.assertEqual(client.timeout, 300)
+        self.assertIsNone(resolve_model_timeout(0))
+        ok_body = io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"calls":[]}'}}]}).encode())
+        with patch("rsi_analysis.cli.main.time.sleep"), \
+                patch.object(client.opener, "open", side_effect=[TimeoutError("gateway stalled"), ok_body]) as send:
+            self.assertEqual(client.respond([{"role": "user", "content": "{}"}]), '{"calls":[]}')
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.kwargs["timeout"], 300)
 
 

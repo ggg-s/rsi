@@ -79,17 +79,23 @@ def behavior_line(line):
                  or re.search(r"[\w\]\)]\s*(?:[+|&-]?=|\()", line)))
 
 
+def _parse_compact_citation(ref):
+    if isinstance(ref, str):
+        match = re.fullmatch(r"([\w.-]+:R[0-9]+):([0-9]+)(?:-([0-9]+))?", ref.strip())
+        if match:
+            rid, start, end = match.groups()
+            return {"read_id": rid, "start": int(start), "end": int(end or start)}
+    return None
+
+
 def _expand_compact_citations(entries, repairs, *, kind="compact_citation"):
     if not isinstance(entries, list):
         return
     for index, ref in enumerate(entries):
-        if isinstance(ref, str):
-            match = re.fullmatch(r"([\w.-]+:R[0-9]+):([0-9]+)(?:-([0-9]+))?", ref.strip())
-            if match:
-                rid, start, end = match.groups()
-                expanded = {"read_id": rid, "start": int(start), "end": int(end or start)}
-                entries[index] = expanded
-                repairs.append({"kind": kind, "evidence": expanded})
+        expanded = _parse_compact_citation(ref)
+        if expanded is not None:
+            entries[index] = expanded
+            repairs.append({"kind": kind, "evidence": expanded})
 
 
 def normalize_record(sources, value):
@@ -111,20 +117,34 @@ def normalize_record(sources, value):
             raw["countercheck"]["evidence"] = [cc_ev]
             repairs.append({"kind": "wrapped_singleton_countercheck_evidence"})
         _expand_compact_citations(raw["countercheck"].get("evidence"), repairs)
+    if isinstance(raw.get("next_evidence"), (dict, str)):
+        raw["next_evidence"] = [raw["next_evidence"]]
+        repairs.append({"kind": "wrapped_singleton_next_evidence"})
+    if isinstance(raw.get("next_evidence"), list):
+        _expand_compact_citations(raw["next_evidence"], repairs, kind="compact_next_evidence")
     evidence = raw.get("evidence", [])
     if isinstance(evidence, list):
         _expand_compact_citations(evidence, repairs)
+        deduped = []
         for index, ref in enumerate(evidence):
             canonical = canonical_reference(sources, ref, field_path=f"evidence[{index}]")
             if canonical != ref:
                 repairs.append({"kind": "citation_display_fields", "evidence": canonical})
-            evidence[index] = canonical
+            if canonical not in deduped:
+                deduped.append(canonical)
+        if len(deduped) != len(evidence):
+            repairs.append({"kind": "deduped_evidence"})
+        evidence[:] = deduped
     chain = raw.get("call_chain")
     if isinstance(chain, dict) and isinstance(chain.get("edges"), dict):
         for edge_name, edge in chain["edges"].items():
             if not isinstance(edge, dict) or "gap" in edge:
                 continue
             if "evidence" in edge:
+                compact_edge = _parse_compact_citation(edge["evidence"])
+                if compact_edge is not None:
+                    edge["evidence"] = compact_edge
+                    repairs.append({"kind": "compact_edge_citation", "edge": edge_name, "evidence": compact_edge})
                 edge["evidence"] = canonical_reference(
                     sources, edge["evidence"], field_path=f"call_chain.edges.{edge_name}.evidence"
                 )
@@ -140,20 +160,34 @@ def normalize_record(sources, value):
                     "edge": edge_name,
                     "evidence": edge["evidence"],
                 })
-    if raw.get("status") == "refuted" and not raw.get("anchor") and isinstance(raw.get("decision"), str):
-        candidates = []
-        for ref in evidence if isinstance(evidence, list) else []:
-            source = sources.cite(ref)
-            for number, code in enumerate(source["code"].splitlines(), source["start"]):
-                line = code.strip()
-                if not behavior_line(line):
-                    continue
-                match = re.search(r"(?<![A-Za-z0-9_.])" + re.escape(line) + r"(?![A-Za-z0-9_.])", raw["decision"])
-                if match:
-                    candidates.append((match.start(), -len(line), line,
-                                       {"read_id": ref["read_id"], "start": number, "end": number}))
-        if candidates:
-            _, _, anchor, ref = sorted(candidates, key=lambda item: item[:2])[0]
-            raw["anchor"] = anchor
-            repairs.append({"kind": "anchor_literal_from_decision", "anchor": anchor, "evidence": ref})
+    if raw.get("status") == "refuted" and not raw.get("anchor"):
+        cc_reason = (raw.get("countercheck") or {}).get("reason") if isinstance(raw.get("countercheck"), dict) else None
+        prose_sources = [
+            ("anchor_literal_from_decision", raw.get("decision")),
+            ("anchor_literal_from_countercheck", cc_reason),
+            ("anchor_literal_from_observation", raw.get("observation")),
+        ]
+        for repair_kind, prose in prose_sources:
+            if not isinstance(prose, str) or not prose.strip():
+                continue
+            candidates = []
+            for ref in evidence if isinstance(evidence, list) else []:
+                source = sources.cite(ref)
+                for number, code in enumerate(source["code"].splitlines(), source["start"]):
+                    line = code.strip()
+                    if not behavior_line(line):
+                        continue
+                    match = re.search(r"(?<![A-Za-z0-9_.])" + re.escape(line) + r"(?![A-Za-z0-9_.])", prose)
+                    if not match:
+                        core = _strip_inline_comment(line)
+                        if core != line and behavior_line(core):
+                            match = re.search(r"(?<![A-Za-z0-9_.])" + re.escape(core) + r"(?![A-Za-z0-9_.])", prose)
+                    if match:
+                        candidates.append((match.start(), -len(line), line,
+                                           {"read_id": ref["read_id"], "start": number, "end": number}))
+            if candidates:
+                _, _, anchor, ref = sorted(candidates, key=lambda item: item[:2])[0]
+                raw["anchor"] = anchor
+                repairs.append({"kind": repair_kind, "anchor": anchor, "evidence": ref})
+                break
     return raw, repairs

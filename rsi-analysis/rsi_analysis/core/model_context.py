@@ -10,7 +10,7 @@ CITATION_SCHEMA = {"type": "object", "properties": {
     "end": {"type": "integer", "minimum": 1}},
     "required": ["read_id", "start", "end"], "additionalProperties": False}
 CITATION_ITEM_SCHEMA = {"anyOf": [CITATION_SCHEMA, {"type": "string"}]}
-EVIDENCE_SCHEMA = {"type": "array", "items": CITATION_ITEM_SCHEMA, "maxItems": 8}
+EVIDENCE_SCHEMA = {"type": "array", "items": CITATION_ITEM_SCHEMA, "maxItems": 16}
 COUNTERCHECK_SCHEMA = {"type": "object", "properties": {
     "outcome": {"type": "string", "enum": ["refutes", "does_not_refute", "unresolved"]},
     "reason": {"type": "string"}, "evidence": {"anyOf": [{**EVIDENCE_SCHEMA, "minItems": 1}, CITATION_SCHEMA, {"type": "string"}]}},
@@ -53,8 +53,8 @@ ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
     "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]}},
     "required": ["id", "status", "evidence"],
     "allOf": [
-        {"if": {"properties": {"status": {"const": "supported"}}}, "then": {"required": ["decision"]}},
-        {"if": {"properties": {"status": {"const": "refuted"}}}, "then": {"required": ["decision"]}},
+        {"if": {"properties": {"status": {"const": "supported"}}}, "then": {"required": ["decision", "call_chain"]}},
+        {"if": {"properties": {"status": {"const": "refuted"}}}, "then": {"required": ["decision", "anchor"]}},
         {"if": {"properties": {"status": {"const": "blocked"}}}, "then": {"required": ["blocker"]}},
     ], "additionalProperties": False}
 COVERAGE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,

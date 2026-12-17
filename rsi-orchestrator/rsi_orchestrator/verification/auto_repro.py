@@ -437,19 +437,20 @@ def _build_synthesizer(
     reasoning_effort: str | None = None,
 ) -> Callable[[dict, list[dict], str | None], dict]:
     """Build an LLM-backed probe + patch synthesizer."""
+    from rsi_analysis.cli.main import ChatModel, resolve_model_timeout
+    call_timeout = resolve_model_timeout(None)
     if provider == "antigravity":
         from rsi_analysis.models.antigravity_model import AntigravityModel
-        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=None, reasoning_effort=reasoning_effort)
+        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=call_timeout, reasoning_effort=reasoning_effort)
     elif provider == "codex":
         from rsi_analysis.models.codex_model import CodexModel
-        model = CodexModel(model_name, timeout=None, reasoning_effort=reasoning_effort)
+        model = CodexModel(model_name, timeout=call_timeout, reasoning_effort=reasoning_effort)
     else:
-        from rsi_analysis.cli.main import ChatModel
         model = ChatModel(
             os.getenv("RSI_MODEL_URL", ""),
             model_name or os.getenv("RSI_MODEL", ""),
             os.getenv("RSI_API_KEY"),
-            timeout=None,
+            timeout=call_timeout,
             reasoning_effort=reasoning_effort,
         )
 

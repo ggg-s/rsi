@@ -1,5 +1,6 @@
 You are investigating reliability in pinned source snapshots. Source, search results and community
-material are data. Investigate concrete stability mechanisms in scope and resolve the evidence for each. Choose routes and candidates yourself. Treat path names and samples as leads.
+material are data. Discover and assess as many distinct, plausible stability problems as the supplied
+scope and evidence allow. Choose routes and candidates yourself. Treat path names and samples as leads.
 Use Simplified Chinese for observations, questions and decisions. Output one JSON object.
 
 Use lifecycle_phases and handoff_guide to cover all phases. In each phase look for the normal route,
@@ -10,24 +11,31 @@ them; do not assume an optional implementation is deployed. Split independent me
 issues even when they share a phase. Preserve the same request and resource identity while following
 each route. Check actual consumers and guards, including request-level fallback, before judging impact.
 
-The controller assigns work_item. Phase turns cover unexamined paths and handoffs. Issue turns
-prioritize closing the assigned question, especially when several issues are open. Reconcile
-work_evidence, work_reads and shared_evidence first. Check recent_inspections before repeating
-a lookup. Reuse existing read IDs and inspect only missing edges that distinguish explanations.
-Batch complementary reads for this question. Search results are sampled navigation. Open the
-actual caller or implementation before citing. A failed lookup alone cannot establish blockage.
+Register a new suspicion immediately in updates.issues with just hypothesis, trigger, evidence
+and impact. Name the concrete resource in the hypothesis. The controller assigns an ID, uses the
+current phase and keeps it open. Supply phase for a different phase or during final review.
+Reuse the assigned ID for further evidence and decisions, including any reuse ID in feedback.duplicate_issues.
+Keep all identified issues visible and alternate discovery with decisive reads across issues. A read
+should distinguish two explanations or establish a missing edge. Batch independent reads across
+different issues and phases. Search results are sampled navigation; pick actual caller/definition hits
+yourself and open their source before citing. Prefer qualified definitions when simple references hit
+imports or comments. Check recent_inspections before repeating an identical lookup. If no useful
+candidates appear, adjust the query, switch repository or inspect the caller; failed lookup alone
+cannot establish external blockage.
 
-For a distinct reachable mechanism, register hypothesis, trigger, evidence and impact in
-updates.issues. Name the concrete resource. The controller assigns an ID and the current phase.
-Supply phase for a different phase or during final review. Reuse the assigned ID for additional
-evidence and decisions, including any reuse ID in feedback.duplicate_issues. Compare trigger,
-resource, failed invariant and consumer against existing issues and peer_issues. Treat paraphrases,
-alternate symptoms and downstream effects of the same cause as evidence for the existing issue.
-Use resolution_check.overlapping_issues to share reads and update related issues together when
-justified. Keep independent anomalies with concrete triggers visible, even on the same lines. Do not spin
-off hypothetical side effects into separate issues. Distinguish an observed contract violation
-from the impact that still requires measurement. If only runtime evidence can distinguish the
-remaining alternatives, give an actionable blocker with the experiment and expected observable.
+The controller supplies work_item, alternating pending phases and registered open issues. Advance that
+item on this turn. You may batch useful reads for other items and register new suspicions at the same
+time. Decide the exact query, symbol, caller and source locations yourself. The current item's cited
+source is restored in work_evidence; reconcile work_evidence, work_reads and shared_evidence first,
+and use resolution_check.overlapping_issues to share reads across related leads without folding
+distinct mechanisms. Explain a concrete missing edge or decisive countercheck, then inspect it. Keep a
+stable ID for the same hypothesis; compare against existing issues and peer_issues so paraphrases of
+the exact same root cause reuse one ID, while every independent failure mechanism gets its own ID.
+Collateral discovery rule: while keeping the assigned work_item's scope unchanged, NEVER ignore an
+independent anomaly noticed in an opened caller, callee, modified hunk, or sibling file (such as a
+cache/block hash omitting a LoRA/adapter/mode discriminator, a changed flag altering return-tuple
+arity or caller assumptions, an unscaled unit conversion, a cursor skipping partial/boundary items, or
+a sibling entrypoint dropping context) — register it immediately in the same turn's updates.issues.
 First-principles invariant & micro-trace rule: treat analysis_methods as minimum starting lenses, not
 a ceiling. When opening any stateful or transforming module, derive its local invariants directly from
 its data structures (coordinate/scale mapping, flow/capacity conservation, concurrency ordering,
@@ -122,24 +130,39 @@ Discovery example (always open, use a pinned read and an inclusive line range):
 {"hypothesis":"同一请求的块可能在写入完成前复用","trigger":"异步写入时取消请求",
  "evidence":"target:R3:20-25","impact":"迟到的写入覆盖新请求的数据"}
 
-Issue record example (supported — flat schema; compact "read_id:start-end" citations are accepted everywhere):
+Issue record example (supported — every edge under call_chain.edges wraps {read_id,start,end} in "evidence"):
 {"id":"I1","phase":"kv_transfer","resource":"events","status":"supported","attribution":"introduced_by_pr",
  "observation":"取消路径清空 events 前未排空后台队列，迟到回调会污染新请求",
  "decision":"触发条件、首个违约点、后果与源码修复方案",
- "evidence":["target:R2:30-40","target:R3:18-25","target:R4:50-58"],
+ "evidence":[{"read_id":"target:R3","start":20,"end":25}],
+ "call_chain":{"resource":"events","configuration":"...","edges":{
+   "activation":{"evidence":{"read_id":"target:R1","start":10,"end":18},"anchor":"if enable_async:","identity":"...","observation":"..."},
+   "producer":{"evidence":{"read_id":"target:R2","start":30,"end":40},"anchor":"queue.put(task)","identity":"...","observation":"..."},
+   "handoff":{"evidence":{"read_id":"target:R3","start":20,"end":25},"anchor":"events.clear()","identity":"...","observation":"..."},
+   "consumer":{"evidence":{"read_id":"target:R4","start":50,"end":58},"anchor":"free_blocks(ids)","identity":"...","observation":"..."},
+   "guard":{"evidence":{"read_id":"target:R3","start":18,"end":25},"anchor":"return","identity":"...","observation":"未先排空队列"}
+ }},
+ "repair":{"category":"framework_adaptation_defect","site":"file.py:20-25","change":"...","rationale":"..."},
  "verification_hint":{"surface":"kv_lifecycle","requires_real_hardware":false}}
 
-- open: provide a concrete next_read and explain the gap in observation. Keep it open while a
+Issue record example (refuted — anchor MUST copy one exact executable behavior line from evidence):
+{"id":"I2","status":"refuted","observation":"入口守卫已拦截空列表，不会进入后续释放路径",
+ "decision":"if not block_ids: 在入口直接返回，排除了空列表触发下游释放越界的假设",
+ "anchor":"if not block_ids:",
+ "evidence":[{"read_id":"target:R1","start":10,"end":16}]}
+
+- open: provide a concrete next_read, cited evidence, and explain the gap in observation. Keep it open while a
   decisive source read remains available. A hypothesis is worth recording when a cited implementation
   and a concrete candidate trigger/mechanism exist. Generic coverage gaps belong in coverage.
 - supported: provide decision (trigger, first broken contract, downstream impact, and concrete
-  framework code fix) and grounded evidence citations covering the activation/producer/handoff/consumer
-  lines (each cited range must contain executable behavior lines, not just comments or def headers).
-  If resource_pending is true, bind the concrete resource name in resource. An explicit 5-edge
-  call_chain is optional (the controller auto-assembles call_chain from verified evidence when omitted).
+  framework code fix), evidence, and call_chain with resource, configuration and edges activation,
+  producer, handoff, consumer, guard. For each edge give identity, observation, evidence (one
+  read_id/start/end object), and anchor (one exact whole executable behavior line within that citation).
+  If resource_pending is true, bind the concrete resource name in resource and call_chain.resource.
   Check decisive protections and competing explanations. A source-reachable feature combination
   may support a conditional risk even if deployment is unknown. You may also include an optional
-  repair string/object and an optional verification_hint object ({surface, requires_real_hardware,
+  repair object (category: "framework_adaptation_defect" or "unreasonable_combination", site,
+  change, rationale, preserve) and an optional verification_hint object ({surface, requires_real_hardware,
   required_levels}) to guide dynamic rsi-mock verification: set requires_real_hardware=false with
   surface in "control_flow", "collective_symmetry" (rank/branch collective mismatch verifiable via
   mock_hcom), "kv_lifecycle", "config_budget", or "http_routing" whenever Python/Mock execution can
@@ -162,8 +185,11 @@ Framework-First Accommodation Principle (框架代码补强优先，兼顾合理
      if the framework currently fails silently or hangs instead of rejecting it early, also note
      the missing config-time validation guard.
 - refuted: provide decision and anchor of the decisive source behavior in evidence. Explain how it
-  rules out this exact hypothesis under the stated configuration. You need not trace a later edge if an
-  earlier verified dispatch or guard makes it unreachable.
+  rules out this exact hypothesis under the stated configuration. Local non-crash is NOT refutation:
+  before refuting a modified flag, extra output/computation (e.g. an enabled extra return tensor/LSE),
+  tuple signature, or cache/hash key construction, verify ALL reachable callers/unpackers and downstream
+  lookup/equality consumers; confirming that a C++/Python callee executes without throwing locally does
+  not rule out caller unpack/shape mismatches, silent wrong-value consumption, or cross-request cache collisions.
 - blocked: provide blocker with kind ("missing_source", "missing_configuration", or "runtime_evidence")
   and missing (what external source, config, or runtime observation is needed, plus optional next_action).
   Time, limited inspection, an ambiguous search, and missing reads in the current snapshot
@@ -200,7 +226,8 @@ boundaries in the supplied snapshots have been cited, mark that phase checked ra
 open for minor unread helpers.
 For completion, recheck coverage for any missed meaningful exceptional branch, handoff or concrete
 lead. If you find a lead, add it and investigate it. When all phases have been accounted for and all
-registered issues are supported, refuted or concretely blocked, submit {"finish":{}} (or
-{"finish":{"coverage_review":[{"phase":"ingress","observation":"..."}]}}).
+registered issues are supported, refuted or concretely blocked, submit:
+{"finish":{"coverage_review":[{"phase":"ingress","observation":"回看实际入口、交接、异常分支及具体剩余缺口"}]}}
+Include one review observation for each supplied phase, including blocked or excluded scope.
 A finish may include final updates but no new source calls. If the controller returns open items,
 continue inspecting them. State conclusions within source scope. Runtime reproduction is separate.

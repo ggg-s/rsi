@@ -143,18 +143,19 @@ def _read_diff(repo: Path, base_ref: str, head_ref: str, files: list[str] | None
 
 
 def _make_model(provider: str, model_name: str, reasoning_effort: str | None = None):
+    from rsi_analysis.cli.main import ChatModel, resolve_model_timeout
+    call_timeout = resolve_model_timeout(None)
     if provider == "antigravity":
         from rsi_analysis.models.antigravity_model import AntigravityModel
-        return AntigravityModel(model_name, timeout=None, reasoning_effort=reasoning_effort)
+        return AntigravityModel(model_name, timeout=call_timeout, reasoning_effort=reasoning_effort)
     if provider == "codex":
         from rsi_analysis.models.codex_model import CodexModel
-        return CodexModel(model_name, timeout=None, reasoning_effort=reasoning_effort)
-    from rsi_analysis.cli.main import ChatModel
+        return CodexModel(model_name, timeout=call_timeout, reasoning_effort=reasoning_effort)
     return ChatModel(
         os.getenv("RSI_MODEL_URL", ""),
         model_name or os.getenv("RSI_MODEL", ""),
         os.getenv("RSI_API_KEY"),
-        timeout=None,
+        timeout=call_timeout,
         reasoning_effort=reasoning_effort,
     )
 

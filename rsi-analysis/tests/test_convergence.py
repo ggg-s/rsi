@@ -284,11 +284,11 @@ class ConvergenceTests(unittest.TestCase):
         issues["delegated"] = {"status": "open", "handoff_phase": "prefill"}
         self.assertEqual(rotation.choose(issues, {})["id"], "I0")
         rotation = WorkRotation(rotation.snapshot())
-        for i in range(1, 5):
-            issues[f"fresh{i}"] = {"status": "open"}
-            self.assertEqual(rotation.choose(issues, {})["id"], f"I{i}")
+        issues["fresh1"] = {"status": "open"}
         self.assertEqual(rotation.choose(issues, {})["id"], "scheduling")
-        self.assertEqual(rotation.choose(issues, {})["id"], "I5")
+        self.assertEqual(rotation.choose(issues, {})["id"], "I1")
+        self.assertEqual(rotation.choose(issues, {})["id"], "ingress")
+        self.assertEqual(rotation.choose(issues, {})["id"], "I2")
 
     def test_closing_siblings_early_returns_to_phase_without_repeating_the_survivor(self):
         rotation = WorkRotation(phases=["ingress"])
@@ -299,8 +299,9 @@ class ConvergenceTests(unittest.TestCase):
         issues["C"]["status"] = "blocked"
         issues["D"] = {"status": "open"}
         self.assertEqual(rotation.choose(issues, {})["kind"], "phase")
-        self.assertEqual(rotation.choose(issues, {})["id"], "A")
-        self.assertEqual(rotation.choose(issues, {})["id"], "D")
+        coverage = {"ingress": {"status": "checked"}}
+        self.assertEqual(rotation.choose(issues, coverage)["id"], "A")
+        self.assertEqual(rotation.choose(issues, coverage)["id"], "D")
 
     def test_resume_reuses_only_regenerated_pinned_reads(self):
         checkpoint = self.root / "reuse.json"
@@ -1066,3 +1067,81 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(s1["call_chain"]["edges"]["activation"]["anchor"], "if request.cancelled:")
         self.assertEqual(s1["call_chain"]["edges"]["guard"]["anchor"], "submit(request.key)")
         self.assertEqual(len(report["final_coverage_review"]), len(LIFECYCLE_PHASES))
+
+    def test_fresh_search_observation_on_issue_turn_does_not_falsely_mark_issue_stalled(self):
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        replies = [
+            self.read,
+            {"issues": [dict(self.discovery, id="I1")], "coverage": checked},
+            {"calls": [{"tool": "search_code", "args": {"query": "submit"}}]},
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+        ]
+        _, prompts = self.run_agent(iter(replies), len(replies))
+        # Turn 4 schedules I1 again after a productive search_code: must NOT falsely claim no_new_evidence=True
+        self.assertFalse(prompts[-1]["resolution_check"]["no_new_evidence"])
+
+    def test_existing_issue_update_inherits_evidence_derives_decision_and_recovers_anchor(self):
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        replies = [
+            self.read,
+            {
+                "updates": {
+                    "issues": [dict(self.discovery, id="I1"), dict(self.discovery, id="I2", trigger="active")],
+                    "coverage": checked,
+                }
+            },
+            {
+                "updates": {
+                    "issues": [
+                        {
+                            "id": "I1",
+                            "status": "refuted",
+                            "observation": "取消分支直接执行 return reject(request.key)，不会继续提交",
+                        },
+                        {
+                            "id": "I2",
+                            "resource": "request.key",
+                            "status": "supported",
+                            "observation": "正常分支直接调用 submit(request.key)，未清理前置状态",
+                        },
+                    ]
+                },
+                "finish": {"coverage_review": [{"phase": ph, "observation": "ok"} for ph in LIFECYCLE_PHASES]},
+            },
+        ]
+        report, _ = self.run_agent(iter(replies))
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertEqual(report["analysis_stats"]["controller_errors"], 0)
+        by_id = {row["id"]: row for row in report["issues"]}
+        self.assertEqual(by_id["I1"]["status"], "refuted")
+        self.assertEqual(by_id["I1"]["anchor"], "return reject(request.key)")
+        self.assertTrue(by_id["I1"]["decision"])
+        self.assertEqual(by_id["I2"]["status"], "supported")
+        self.assertTrue(by_id["I2"]["decision"])
+
+    def test_rejected_refutation_without_quoted_line_populates_behavior_lines_from_inherited_evidence(self):
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        replies = [
+            self.read,
+            {"updates": {"issues": [dict(self.discovery, id="I1")], "coverage": checked}},
+            {"updates": {"issues": [{"id": "I1", "status": "refuted", "observation": "入口已有守卫拦截"}]}},
+            {
+                "updates": {
+                    "issues": [
+                        {
+                            "id": "I1",
+                            "status": "refuted",
+                            "observation": "入口已有守卫拦截",
+                            "anchor": "return reject(request.key)",
+                        }
+                    ]
+                },
+                "finish": {"coverage_review": [{"phase": ph, "observation": "ok"} for ph in LIFECYCLE_PHASES]},
+            },
+        ]
+        report, prompts = self.run_agent(iter(replies))
+        err_entry = prompts[3]["feedback"]["update_errors"][0]
+        self.assertIn("available_behavior_lines", err_entry)
+        self.assertIn("return reject(request.key)", [c["anchor"] for c in err_entry["available_behavior_lines"]])
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertEqual(report["issue_summary"]["refuted"], 1)
