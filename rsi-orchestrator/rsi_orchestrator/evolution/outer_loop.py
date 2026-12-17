@@ -154,6 +154,7 @@ def run_goal_driven_outer_loop(
     full_cache_root: Path = pr_diff_eval.DEFAULT_FULL_CACHE,
     no_extra_audit: bool = False,
     case_ids: str = "",
+    baseline_scorecard: Path | None = None,
     max_turns: int = 0,
     # Injectable hooks for deterministic unit testing
     suite_runner: Callable[[Path, Path, Path | None], dict] | None = None,
@@ -229,6 +230,7 @@ def run_goal_driven_outer_loop(
                     upstream_vllm=upstream,
                     no_extra_audit=no_extra_audit,
                     case_ids=case_ids,
+                    baseline_scorecard=baseline_scorecard,
                     verify_mock=verify_mock,
                     executor=executor,
                     remote_mock=remote_mock,
@@ -273,6 +275,8 @@ def run_goal_driven_outer_loop(
         eval_out = work_dir / "eval_runs"
         current_eval = _eval(eval_store, eval_out, None)
         final_sc = current_eval["scorecard"]
+        complete = not is_pr_diff_suite or final_sc.get("complete_selection") is True
+        full_run = not is_pr_diff_suite or final_sc.get("complete_full_run") is True
         summary = {
             "suite": str(suite_path),
             "eval_only": True,
@@ -280,8 +284,10 @@ def run_goal_driven_outer_loop(
             "target_recall": target_recall,
             "final_recall": float(final_sc.get("recall") or 0.0),
             "final_false_positives": int(final_sc.get("false_positives") or 0),
-            "goal_achieved": float(final_sc.get("recall") or 0.0) >= target_recall and not int(final_sc.get("false_positives") or 0),
-            "stop_reason": "eval_only_completed",
+            **({"core_metrics": final_sc["core_metrics"]} if "core_metrics" in final_sc else {}),
+            "goal_achieved": (complete and full_run and float(final_sc.get("recall") or 0.0) >= target_recall
+                              and not int(final_sc.get("false_positives") or 0)),
+            "stop_reason": "eval_only_completed" if complete else "eval_only_incomplete",
             "scorecard_path": str(eval_out / "scorecard.json"),
             "generations_attempted": 0,
             "promoted_generations": [],
@@ -524,6 +530,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-turns", type=int, default=0)
     parser.add_argument("--case-ids", default="")
+    parser.add_argument("--baseline-scorecard", type=Path, help="PR-Diff retention comparison for reporting only")
     parser.add_argument("--no-extra-audit", action="store_true")
     parser.add_argument("--clean-cache-root", type=Path, default=pr_diff_eval.DEFAULT_CLEAN_CACHE)
     parser.add_argument("--full-cache-root", type=Path, default=pr_diff_eval.DEFAULT_FULL_CACHE)
@@ -577,10 +584,11 @@ def main(argv: list[str] | None = None) -> int:
         full_cache_root=args.full_cache_root,
         no_extra_audit=args.no_extra_audit,
         case_ids=args.case_ids,
+        baseline_scorecard=args.baseline_scorecard,
         max_turns=args.max_turns,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0 if (summary["goal_achieved"] or summary.get("eval_only")) else 1
+    return 0 if (summary["goal_achieved"] or summary["stop_reason"] == "eval_only_completed") else 1
 
 
 if __name__ == "__main__":

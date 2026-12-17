@@ -30,6 +30,16 @@ RECORD_FIELDS = {
     "boundaries": {"type": "array", "items": {"type": "string"}},
     "countercheck": COUNTERCHECK_SCHEMA, "blocker": {"type": "object"}, "call_chain": {"type": "object"},
 }
+DISCOVERY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **{key: {"type": "string"} for key in ("hypothesis", "trigger", "impact", "id", "resource")},
+        "phase": RECORD_FIELDS["phase"],
+        "evidence": {"anyOf": [{**EVIDENCE_SCHEMA, "minItems": 1}, CITATION_SCHEMA, {"type": "string"}]},
+    },
+    "required": ["hypothesis", "trigger", "evidence", "impact"],
+    "additionalProperties": False,
+}
 ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
     "handoff_phase": {"type": "string", "enum": list(ALL_PHASES)},
     "attribution": {"type": "string", "enum": ["introduced_by_pr", "amplified_by_pr", "pre_existing"]},
@@ -37,7 +47,7 @@ ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
     "repair": {"type": ["object", "string"]},
     "verification_hint": VERIFICATION_HINT_SCHEMA,
     "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]}},
-    "required": ["id", "phase", "status", "question", "resource", "configuration", "observation", "evidence"],
+    "required": ["id", "status", "observation", "evidence"],
     "allOf": [
         {"if": {"properties": {"status": {"const": "open"}}}, "then": {"required": ["next_read"]}},
         {"if": {"properties": {"status": {"const": "refuted"}}}, "then": {"required": ["decision", "anchor"]}},
@@ -59,12 +69,12 @@ INVESTIGATION_TOOL = {
     "type": "function",
     "function": {
         "name": "investigation_step",
-        "description": "Submit the next investigation action: complete records, source requests, or final review.",
+        "description": "Register discoveries, update known issues, inspect source or submit a final review.",
         "parameters": {
             "type": "object",
             "properties": {
                 "updates": {"type": "object", "properties": {
-                    "issues": {"type": "array", "items": ISSUE_SCHEMA},
+                    "issues": {"type": "array", "items": {"anyOf": [DISCOVERY_SCHEMA, ISSUE_SCHEMA]}},
                     "coverage": {"type": "array", "items": COVERAGE_SCHEMA},
                 }, "additionalProperties": False},
                 "calls": {"type": "array", "maxItems": 6, "items": {

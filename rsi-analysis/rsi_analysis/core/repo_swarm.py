@@ -401,9 +401,12 @@ def merge_blind_swarm_reports(
     usage_totals: Counter[str] = Counter()
     shard_summaries: list[dict[str, Any]] = []
 
+    corrections, recovery_log = [], []
     for item in shard_results:
         card = item["card"]
         rep = item["report"]
+        for field, target in (("pending_corrections", corrections), ("recovery_log", recovery_log)):
+            target.extend({**entry, "shard_id": card["shard_id"]} for entry in rep.get(field, []))
         subsys = card["subsystem"]
         total_rounds += int(rep.get("model_rounds") or 0)
         stats = rep.get("analysis_stats") or {}
@@ -491,7 +494,7 @@ def merge_blind_swarm_reports(
         })
 
     counts = Counter(str(i.get("status") or "") for i in merged_issues)
-    all_converged = bool(shard_summaries) and all(s.get("investigation_status") == "converged" for s in shard_summaries)
+    all_converged = not corrections and bool(shard_summaries) and all(s.get("investigation_status") == "converged" for s in shard_summaries)
     required = [*LIFECYCLE_PHASES, *(ph for ph in CROSS_CUTTING_PHASES if ph in owners)]
     coverage_rows = [
         merged_coverage.get(ph, {"phase": ph, "owner": owners.get(ph), "status": "unexamined"})
@@ -526,6 +529,8 @@ def merge_blind_swarm_reports(
         "investigation_mode": "full_repo_swarm",
         "investigation_status": "converged" if all_converged and not counts["open"] else "partial",
         "review_status": "complete" if complete else "partial",
+        "pending_corrections": corrections,
+        "recovery_log": recovery_log,
         "full_repo_swarm": {
             "enabled": True,
             "shard_count": sum(s["kind"] == "initial" for s in shard_summaries),

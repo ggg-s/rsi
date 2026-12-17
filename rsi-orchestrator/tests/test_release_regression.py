@@ -117,16 +117,61 @@ class ReleaseRegressionTests(unittest.TestCase):
             code, card = main("all")
             self.assertEqual(code, 0)
             self.assertTrue(card["complete_full_run"])
+            self.assertEqual(card["core_metrics"], dict(strict_recall=1.0, false_positives=1,
+                                                        retention_rate=None, completion_rate=1.0))
+            _, second = main("second", "--baseline-scorecard", str(self.root / "all" / "scorecard.json"))
+            self.assertEqual(second["core_metrics"]["retention_rate"], 1.0)
             self.assertEqual(card["negative"]["fp"], 1)
             self.assertEqual(card["extra_issues"]["false_positives"], 0)
             with self.assertRaisesRegex(ValueError, "fresh"):
                 main("all")
             _, subset = main("part", "--case-ids", "case-1")
             self.assertFalse(subset["complete_full_run"])
+            self.assertIsNone(subset["core_metrics"]["false_positives"])
+            self.assertIsNone(exam._retention_rate(subset, card))
+        def partial(case, **options):
+            return dict(run(case), review_status="partial" if case["label"] == "positive" else "complete")
+        with patch.object(exam, "_run_one_case", side_effect=partial):
+            code, incomplete = main("partial")
+            self.assertNotEqual(code, 0)
+            self.assertFalse(incomplete["complete_full_run"])
+            self.assertEqual(incomplete["core_metrics"]["completion_rate"], 0.5)
+            self.assertIsNone(exam._retention_rate(incomplete, card))
         with patch.object(exam, "_run_one_case", side_effect=ValueError("offline")):
             code, card = main("bad")
             self.assertNotEqual(code, 0)
             self.assertFalse(card["complete_full_run"])
+
+    def test_outer_eval_does_not_claim_a_partial_pr_diff_run_met_the_goal(self):
+        from contextlib import nullcontext
+        from rsi_orchestrator.evolution import outer_loop
+        suite = self.root / "suite.json"
+        suite.write_text(json.dumps({"cases": [{"id": "A", "intro_sha": "1" * 40}]}))
+        for selected in (True, False):
+            card = dict(complete_selection=selected, complete_full_run=False, recall=1, false_positives=0,
+                        core_metrics={"completion_rate": float(selected)})
+            with patch.object(guard, "analysis_copy", return_value=nullcontext(self.root)), \
+                 patch.object(exam, "run_pr_diff_suite", return_value=card) as run:
+                summary = outer_loop.run_goal_driven_outer_loop(
+                    suite_path=suite, work_dir=self.root / str(selected), eval_only=True,
+                    baseline_scorecard=self.root / "before.json")
+                self.assertEqual(run.call_args.kwargs["baseline_scorecard"], self.root / "before.json")
+                self.assertFalse(summary["goal_achieved"])
+                self.assertEqual(summary["core_metrics"], card["core_metrics"])
+                self.assertEqual(summary["stop_reason"], "eval_only_completed" if selected else "eval_only_incomplete")
+
+    def test_retention_uses_strict_identities_and_comparable_runs_only(self):
+        inputs = dict(suite_sha256="suite", grader_sha256="grader", judge="judge", verify_mock=False)
+        def score(hits):
+            return dict(complete_selection=True, inputs=inputs, cases=[
+                dict(id=k, repo="vllm", label="positive", strict_hit=k in hits, semantic_hit=True,
+                     outcome="STRICT_HIT" if k in hits else "SEMANTIC_ONLY") for k in "ABC"])
+        base, candidate = score("AB"), score("BC")
+        self.assertEqual(exam._retention_rate(candidate, base), 0.5)
+        self.assertIsNone(exam._retention_rate(candidate, score("")))
+        self.assertIsNone(exam._retention_rate(candidate, dict(base, inputs=dict(inputs, judge="other"))))
+        candidate["cases"][0]["critic_status"] = "partial"
+        self.assertIsNone(exam._retention_rate(candidate, base))
 
     def test_untrusted_static_flag_and_mixed_evidence_do_not_excuse_false_positive(self):
         case = dict(id="neg", expected_decision="APPROVE")

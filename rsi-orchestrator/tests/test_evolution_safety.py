@@ -58,6 +58,16 @@ class EvolutionSafetyTests(unittest.TestCase):
                 safeguards.check_retention(before, after, require_gain=True)
         safeguards.check_retention(score(row("a", "1")), score(row("a", "1", "2")), require_gain=True)
 
+    def test_summary_metrics_cannot_override_per_defect_release_checks(self):
+        baseline = score(row("a", "1"))
+        for item in (row("a", "2", "3"), dict(row("a", "1", "2"), review_status="partial"),
+                     dict(row("a", "1", "2"), critic_incomplete=True),
+                     dict(row("a", "1", "2"), false_positive=True)):
+            candidate = score(item)
+            candidate["core_metrics"] = dict(strict_recall=1, retention_rate=1, completion_rate=1, false_positives=0)
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                safeguards.check_retention(baseline, candidate, require_gain=True)
+
     def test_renumbering_ambiguity_and_unrelated_reuse(self):
         issue = dict(id="I1", question="cleanup race", phase="decode", evidence=[dict(path="a", start=4)])
         other = dict(issue, question="different cause")

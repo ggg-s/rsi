@@ -42,6 +42,15 @@ class CoordinationTest(unittest.TestCase):
         self.assertIsNone(claims.publish("new", issue(configuration="sync")))
         self.assertIsNone(IssueClaims().publish("next_run", issue()))
 
+    def test_unrecovered_issues_survive_merging_and_prevent_approval(self):
+        checked = [{"phase": ph, "status": "checked"} for ph in ALL_PHASES]
+        rejected = {"id": "D1", "kind": "issues", "record": "truncated"}
+        report = merge({"coverage": checked}, {"pending_corrections": [rejected], "recovery_log": [rejected]})
+        self.assertEqual(report["pending_corrections"], [{**rejected, "shard_id": "1"}])
+        self.assertEqual(report["recovery_log"], report["pending_corrections"])
+        self.assertEqual(report["review_status"], "partial")
+        self.assertNotEqual(report["pr_verdict"]["decision"], "APPROVE")
+
     def test_incomplete_branches_and_missing_dimensions_survive(self):
         checked = [{"phase": ph, "status": "checked"} for ph in ALL_PHASES]
         for status in ("blocked", "open", "unexamined"):

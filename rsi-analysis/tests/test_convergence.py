@@ -40,7 +40,8 @@ class ConvergenceTests(unittest.TestCase):
         class Replay:
             def respond(self, messages):
                 prompts.append(json.loads(messages[-1]["content"]))
-                return json.dumps(next(replies))
+                reply = next(replies)
+                return reply if isinstance(reply, str) else json.dumps(reply)
 
         with open_repository(self.source, kind="directory") as repo:
             report = analyze(repo, Replay(), limit, community=self.community, **kwargs)
@@ -60,6 +61,100 @@ class ConvergenceTests(unittest.TestCase):
     def coverage(self, phase):
         return {"phase": phase, "status": "checked", "boundaries": ["fixture route"],
                 "observation": "Read normal and cancelled fixture paths", "evidence": [self.citation]}
+
+    read = {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]}
+    discovery = {"hypothesis": "Can request.key be submitted after cancellation?",
+                 "trigger": "request.cancelled", "evidence": "target:R1:2-4", "impact": "stale submission"}
+
+    def test_compact_discovery_preserves_scope_across_resume(self):
+        checkpoint = self.root / "discovery.json"
+        first, _ = self.run_agent(iter([self.read, self.discovery]), 2, checkpoint=checkpoint)
+        row, = first["issues"]
+        self.assertEqual((row["phase"], row["status"]), ("ingress", "open"))
+        self.assertEqual(first["analysis_stats"]["controller_errors"], 0)
+        self.assertEqual(first["findings"], [])
+        self.assertTrue(row["resource_pending"])
+        self.assertEqual(row["evidence"][0]["start"], 2)
+        verdict = {"id": row["id"], "status": "refuted", "observation": "Cancelled branch returns",
+                   "decision": "Returns before submit", "anchor": "return reject(request.key)",
+                   "resource": "request.key", "evidence": self.citation}
+        result, _ = self.run_agent(iter([{"issues": verdict}]), 1, checkpoint=checkpoint, resume=True)
+        decided, = result["issues"]
+        self.assertEqual(decided["status"], "refuted")
+        self.assertEqual(decided["initial_question"], self.discovery["hypothesis"])
+        self.assertEqual(decided["initial_configuration"], self.discovery["trigger"])
+        self.assertEqual(decided["initial_resource"], "request.key")
+
+    def test_discovery_requires_a_closed_chain_and_preserves_the_trigger(self):
+        discovery = dict(self.discovery, id="D1")
+        edge = {"identity": "request.key", "observation": "Tracked submit",
+                "evidence": self.citation, "anchor": "submit(request.key)"}
+        verdict = {"id": "D1", "status": "supported", "observation": "Tracked submit",
+                   "decision": "The submit consumes this key", "evidence": self.citation,
+                   "call_chain": {"resource": "request.key", "edges": {
+                       name: edge for name in ("activation", "producer", "handoff", "consumer", "guard")}}}
+        missing = {**verdict, "call_chain": {"resource": "request.key", "edges": {}}}
+        drift = {**verdict, "configuration": "different trigger"}
+        report, _ = self.run_agent(iter([self.read, discovery, {"issues": missing},
+                                         {"issues": drift}, {"issues": verdict}]), 5)
+        self.assertEqual(len(report["recovery_log"]), 2)
+        self.assertIn("original scope", report["recovery_log"][1]["error"])
+        finding, = report["findings"]
+        self.assertEqual(finding["call_chain"]["configuration"], discovery["trigger"])
+        self.assertEqual(finding["initial_resource"], "request.key")
+        self.assertFalse(report["pending_corrections"])
+
+    def test_bad_calls_preserve_issues_without_running_tools_or_finishing(self):
+        result, _ = self.run_agent(iter([self.read, {"issues": self.discovery,
+                                   "calls": "read the source", "finish": {}}, self.discovery]), 3)
+        self.assertEqual(len(result["issues"]), 1)
+        self.assertEqual(result["issues"][0]["status"], "open")
+        self.assertFalse(result["pending_corrections"])
+        self.assertEqual(result["analysis_stats"]["controller_errors"], 1)
+        self.assertEqual(result["work_history"][1]["calls"], [])
+        self.assertNotIn("final_coverage_review", result)
+
+    def test_bad_siblings_do_not_erase_a_discovery_or_gain_support(self):
+        bad = {**self.discovery, "evidence": "target:R1:1-5"}
+        fake = {**self.discovery, "status": "supported", "decision": "trust me"}
+        report, _ = self.run_agent(iter([self.read, {"issues": [bad, self.discovery, fake]}]), 2)
+        self.assertEqual([r["status"] for r in report["issues"]], ["open"])
+        self.assertEqual(report["findings"], [])
+        self.assertEqual([e["record"] for e in report["recovery_log"]], [bad, fake])
+        self.assertEqual(len({e["id"] for e in report["pending_corrections"]}), 2)
+
+    def test_broken_envelope_survives_retry_and_blocks_finish_until_recovered(self):
+        checkpoint = self.root / "broken.json"
+        broken = '{"issues":[{"hypothesis":"cancellation drops pending work","trigger":"cancel"'
+        checked = [self.coverage(phase) for phase in LIFECYCLE_PHASES]
+        finish = {"coverage_review": [{"phase": ph, "observation": "Reviewed"} for ph in LIFECYCLE_PHASES]}
+        first, _ = self.run_agent(iter([self.read, broken, {"coverage": checked}]), 3, checkpoint=checkpoint)
+        correction, = first["pending_corrections"]
+        self.assertEqual(correction["record"], broken)
+        other = self.issue("other", "ingress", "refuted")
+        second, _ = self.run_agent(iter([{"issues": other, "finish": finish}]), 1,
+                                   checkpoint=checkpoint, resume=True)
+        self.assertEqual(second["review_status"], "partial")
+        self.assertEqual(second["pending_corrections"][0]["record"], broken)
+        fixed = dict(other, id=correction["id"], question="cancellation drops pending work", configuration="cancel")
+        last, _ = self.run_agent(iter([{"issues": fixed, "finish": finish}]), 1,
+                                 checkpoint=checkpoint, resume=True)
+        self.assertFalse(last["pending_corrections"])
+        self.assertEqual(last["review_status"], "complete")
+        self.assertEqual(last["recovery_log"][0]["record"], broken)
+
+    def test_unresolved_countercheck_cannot_be_inherited_or_used_to_decide(self):
+        check = {"outcome": "unresolved", "reason": "Need a guard", "evidence": self.citation}
+        opened = dict(self.issue("I1", "ingress", "open"), countercheck=check)
+        for status, explicit in (("refuted", False), ("refuted", True), ("supported", True)):
+            with self.subTest(status=status, explicit=explicit):
+                decision = self.issue("I1", "ingress", status)
+                if explicit:
+                    decision["countercheck"] = check
+                result, _ = self.run_agent(iter([self.read, {"issues": opened}, {"issues": decision}]), 3)
+                self.assertEqual(result["issues"][0]["status"], "open")
+                self.assertIn("countercheck unresolved", result["pending_corrections"][0]["error"])
+                self.assertEqual(result["issue_summary"]["decided"], 0)
 
     def test_finish_waits_for_each_issue_and_the_coverage_review(self):
         open_issue = self.issue("I2", "response_cleanup", "open")

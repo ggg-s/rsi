@@ -89,6 +89,19 @@ class RepoSwarmTests(unittest.TestCase):
         self.assertEqual(card["upstream_entries"]["scheduling"], "src/sched/scheduler.py")
         self.assertEqual(len(card["focus_files"]), 1)
 
+    def test_unresolved_corrections_keep_their_worker_identity(self):
+        repo = SimpleNamespace(files=["engine/api_server.py", "gpu/model_runner.py"])
+        cards = scout_repo_subsystems(repo, max_shards=2)
+        pending = {"kind": "issues", "id": "D1", "record": "broken"}
+        workers = [{"card": c, "report": {"investigation_status": "converged",
+                    "pending_corrections": [pending], "recovery_log": [pending],
+                    "coverage": [{"phase": ph, "status": "checked", "evidence": [{"path": "a.py"}]}
+                                 for ph in c["required_phases"]]}} for c in cards]
+        report = merge_blind_swarm_reports(workers, repo=repo)
+        self.assertEqual(report["review_status"], "partial")
+        self.assertEqual({p["shard_id"] for p in report["pending_corrections"]}, {c["shard_id"] for c in cards})
+        self.assertEqual(report["pending_corrections"], report["recovery_log"])
+
     def test_owner_gap_survives_other_workers_success(self):
         repo = SimpleNamespace(files=["engine/api_server.py", "gpu/model_runner.py"])
         cards = scout_repo_subsystems(repo, max_shards=2)

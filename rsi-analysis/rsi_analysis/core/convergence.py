@@ -147,7 +147,9 @@ def decode_action(reply):
             if part.keys() & _PROTOCOL_KEYS:
                 part = {key: value for key, value in part.items() if key not in _COMMENTARY_KEYS}
             # Accept the other public tool/record envelopes without guessing contents.
-            if set(part) == {"tool", "args"}:
+            if "hypothesis" in part:
+                part = {"updates": {"issues": [part]}}
+            elif set(part) == {"tool", "args"}:
                 part = {"calls": [part]}
             elif part and set(part) <= {"issues", "coverage", "calls", "finish"}:
                 part = {**{key: part[key] for key in ("calls", "finish") if key in part},
@@ -164,7 +166,14 @@ def decode_action(reply):
         raw_calls = part.get("calls", [])
         if isinstance(raw_calls, dict) and "tool" in raw_calls:
             raw_calls = [raw_calls]
-        result["calls"].extend(items(raw_calls, "calls", maximum=6))
+        if raw_calls is not None:
+            try:
+                result["calls"].extend(items(raw_calls, "calls", maximum=6))
+            except ValueError as error:
+                if not result["updates"].get("issues"):
+                    raise
+                # Keep independently valid issues. Never run tools or finish this turn.
+                result["call_error"] = str(error)
         if "finish" in part:
             if "finish" in result:
                 raise ValueError("Submit only one final coverage review")
@@ -183,6 +192,68 @@ def blocker(value):
         raise ValueError("blocker.kind must be missing_source, missing_configuration or runtime_evidence")
     return {key: text_field(value.get(key), f"blocker.{key}")
             for key in ("kind", "missing", "why_unavailable", "attempted", "next_action")}
+
+
+class ScopeConflict(ValueError):
+    """A decision abandoned its original scope."""
+
+
+class CountercheckConflict(ValueError):
+    """A decision conflicts with its own (possibly inherited) counterevidence."""
+
+
+def check_countercheck(row):
+    outcome = (row.get("countercheck") or {}).get("outcome")
+    status = row["status"]
+    if outcome == "refutes" and status != "refuted":
+        raise CountercheckConflict("A countercheck that refutes this hypothesis must be recorded as refuted")
+    if outcome and ((status == "refuted" and outcome != "refutes") or
+                    (status == "supported" and outcome != "does_not_refute")):
+        raise CountercheckConflict(f"{status} conflicts with countercheck {outcome}. "
+                                   "Resolve the countercheck or keep this issue open or blocked.")
+
+
+def prepare_issue(raw, focus, issues, active_phases):
+    """Expand only a discovery or fields already bound to a known issue."""
+    raw = dict(raw)
+    previous = issues.get(raw.get("id"), {})
+    unbound = bool(previous.get("resource_pending"))
+    phase = (focus["id"] if focus["kind"] == "phase" else
+             issues.get(focus.get("id"), {}).get("phase"))
+    if not phase and len(active_phases) == 1:
+        phase = active_phases[0]
+    if "hypothesis" in raw:
+        if raw.keys() - {"hypothesis", "trigger", "impact", "evidence", "id", "phase", "resource"}:
+            raise ValueError("Use a discovery alone. Submit decisions separately with their issue ID.")
+        unbound = not raw.get("resource")
+        hypothesis = text_field(raw["hypothesis"], "hypothesis")
+        trigger = text_field(raw.get("trigger"), "trigger")
+        impact = text_field(raw.get("impact"), "impact")
+        # The original hypothesis identifies the subject until the model binds a resource.
+        raw = {"id": raw["id"], "phase": raw.get("phase", previous.get("phase", phase)), "status": "open",
+               "question": hypothesis, "configuration": trigger, "observation": impact,
+               "resource": raw.get("resource", hypothesis), "evidence": raw.get("evidence"),
+               "next_read": "Trace the trigger to the impact and check the strongest counterexample."}
+    if previous:
+        if unbound:
+            chain = raw.get("call_chain")
+            resource = raw.get("resource") or (chain.get("resource") if isinstance(chain, dict) else None)
+            if resource:
+                raw["resource"] = resource
+                previous = {**previous, "initial_resource": resource}
+                unbound = False
+            elif raw.get("status") == "supported":
+                raise ValueError("Bind the concrete resource in call_chain or resource before support")
+        for name in ("phase", "question", "resource", "configuration"):
+            if raw.get(name) in (None, ""):
+                raw[name] = previous.get("initial_" + name, previous[name])
+    if isinstance(raw.get("call_chain"), dict):
+        chain = dict(raw["call_chain"])
+        for name in ("resource", "configuration"):
+            if chain.get(name) in (None, "") and raw.get(name) not in (None, ""):
+                chain[name] = previous.get("initial_" + name, raw[name])
+        raw["call_chain"] = chain
+    return raw, previous, unbound
 
 
 def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
@@ -215,8 +286,7 @@ def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
             row["countercheck"] = {"outcome": check["outcome"],
                 "reason": text_field(check.get("reason"), "countercheck.reason"),
                 "evidence": citations(sources, check.get("evidence"), required=True)}
-            if check["outcome"] == "refutes" and status != "refuted":
-                raise ValueError("A countercheck that refutes this hypothesis must be recorded as refuted")
+            check_countercheck(row)
         if raw.get("attribution") not in (None, ""):
             attr = raw["attribution"]
             if attr not in ("introduced_by_pr", "amplified_by_pr", "pre_existing"):
@@ -348,7 +418,7 @@ def require_original_scope(row):
             " ".join(row.get("initial_configuration", row["configuration"]).split()):
         changed.append("call_chain.configuration")
     if changed:
-        raise ValueError("Terminal issue changed original scope: " + ", ".join(changed) +
+        raise ScopeConflict("Terminal issue changed original scope: " + ", ".join(changed) +
                          ". Copy initial_question/resource/configuration verbatim (also into call_chain.configuration); "
                          "resolve that original hypothesis first. Put elaboration in observation and register "
                          "a different configuration or mechanism under a separate issue ID.")
@@ -395,7 +465,7 @@ def collect_observed_modes(coverage):
 def state_summary(issues, coverage, phases=LIFECYCLE_PHASES):
     def summary(row):
         result = {key: row[key] for key in ("status", "observation", "id", "phase", "question",
-                                           "configuration", "resource", "next_read", "blocker", "boundaries",
+                                           "configuration", "resource", "resource_pending", "next_read", "blocker", "boundaries",
                                            "observed_modes", "attribution", "decision", "initial_question", "initial_resource",
                                            "initial_configuration", "next_evidence", "reopen_reason", "handoff_phase") if key in row}
         if "countercheck" in row:
@@ -656,6 +726,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     rotation = WorkRotation(phases=active_phases)
     work_history = []
     evidence_history, observations, item_feedback = {}, {}, {}
+    recovery_log = []
+    resource_pending = set()
     repair_focus, repair_streak = None, 0
     item_repair_counts = Counter()
     assessment_focus = None
@@ -738,27 +810,27 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         raise ValueError("Checkpoint read IDs no longer match the source")
                 elif (repo.reads[read_id]["path"], repo.reads[read_id]["start"], repo.reads[read_id]["end"]) != (path, start, end):
                     raise ValueError("Checkpoint initial source window no longer matches")
+        recovery_log = prior.get("recovery_log", [])
+        resource_pending = set(prior.get("resource_pending", []))
         for field, state in (("issues", issues), ("coverage", coverage)):
             for identifier, raw in prior[field].items():
-                row = checked_record(
-                    sources, raw, issue=field == "issues",
-                    allow_unreferenced_na=allow_unreferenced_na,
-                )
-                if field == "issues":
-                    try:
+                try:
+                    row = checked_record(sources, raw, issue=field == "issues",
+                                         allow_unreferenced_na=allow_unreferenced_na)
+                    if field == "issues":
                         require_original_scope(row)
-                    except ValueError as error:
-                        # Preserve the model's old verdict as a rejected record.
-                        # Reopening for review is not an automatic refutation.
-                        scope_reviews.append((identifier, raw, error))
-                        raw = {**raw, "status": "open", "next_read":
-                            "Reassess the original registered scope using the saved evidence; "
-                            "read more only if that original hypothesis has a missing edge."}
-                        for name in ("question", "resource", "configuration"):
-                            raw[name] = row["initial_" + name]
-                        for name in ("decision", "anchor", "call_chain", "countercheck", "blocker"):
-                            raw.pop(name, None)
-                        row = checked_record(sources, raw, issue=True)
+                except (CountercheckConflict, ScopeConflict) as error:
+                    # Legacy contradictory decisions must be reassessed under their original scope.
+                    scope_reviews.append((identifier, raw, error))
+                    raw = {**raw, "status": "open", "next_read":
+                           "Reassess the original registered scope and resolve its counterevidence."}
+                    for name in ("question", "resource", "configuration"):
+                        raw[name] = raw.get("initial_" + name, raw.get(name))
+                    for name in ("decision", "anchor", "call_chain", "countercheck", "blocker"):
+                        raw.pop(name, None)
+                    row = checked_record(sources, raw, issue=True)
+                if field == "issues" and identifier in resource_pending:
+                    row["resource_pending"] = True
                 state[identifier] = row
                 saved[field][identifier] = raw
         total_calls = prior["model_calls"]
@@ -796,7 +868,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     def persist():
         if checkpoint is not None:
             write_checkpoint(checkpoint, {"version": 1, "snapshots": fingerprints, "scope": scope, **saved,
-                "model_calls": total_calls,
+                "model_calls": total_calls, "recovery_log": recovery_log,
+                "resource_pending": sorted(resource_pending),
                 "rotation": rotation.snapshot(), "work_history": work_history,
                 "evidence_history": evidence_history, "observations": observations,
                 "item_feedback": item_feedback, "repair_focus": repair_focus, "repair_streak": repair_streak,
@@ -846,6 +919,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "findings": [{**row, "title": row["question"], "status": "runtime_unverified"}
                          for row in issues.values() if row["status"] == "supported"],
             "open_questions": [row["question"] for row in issues.values() if row["status"] in ("open", "blocked")],
+            "recovery_log": recovery_log,
             "pending_corrections": [{"work_item": owner, **entry}
                 for owner, pending in item_feedback.items() for entry in pending.get("update_errors", [])],
             **({"final_coverage_review": review} if review is not None else {}),
@@ -864,7 +938,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             return True
         return False
 
+    def pending_issues():
+        return [entry for pending in item_feedback.values() for entry in pending.get("update_errors", [])
+                if entry.get("kind") == "issues"]
+
     def complete(arguments):
+        if pending_issues():
+            raise ValueError("Resubmit pending issues using their correction IDs before finishing")
         pending = [row["id"] for row in issues.values() if row["status"] == "open" and not row.get("handoff_phase")]
         unexamined = [phase for phase in active_phases
                       if phase not in coverage or coverage[phase]["status"] == "open"]
@@ -958,6 +1038,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                               for name, repo in repositories.items() if name != "baseline"
                               for rid, window in repo.reads.items()],
             "work_observations": observations.get(memory_key, [])}
+        if focus["kind"] == "coverage_review" and pending_issues():
+            payload["pending_corrections"] = pending_issues()
         if participant and issue_claims is not None:
             payload["peer_issues"] = issue_claims.peers(participant["shard_id"])
         selected = coverage.get(focus.get("id"), {}) if focus["kind"] == "phase" else issues.get(focus.get("id"), {})
@@ -1052,7 +1134,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 persist()
                 return {**result("interrupted", reason="model_service_error"),
                         "model_error": {"http_status": error.status, "message": str(error)}}
-            item_feedback[memory_key] = {"error": str(error),
+            item_feedback[memory_key] = {**item_feedback.get(memory_key, {}), "error": str(error),
                 "instruction": "Continue from the saved evidence and investigation state."}
             repeated_rounds += 1
             persist()
@@ -1072,31 +1154,34 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         state_changed = False
         known_reads = {rid for repo in repositories.values() for rid in repo.reads}
         reads_before = sum(len(repo.reads) for repo in repositories.values())
+        action = None
+        registered_discovery = False
         try:
             action = decode_action(reply)
             updates = action.get("updates", {})
             if not isinstance(updates, dict) or updates.keys() - saved.keys():
                 raise ValueError("updates may contain only issues and coverage")
             for field, state in (("issues", issues), ("coverage", coverage)):
-                for raw in items(updates.get(field, []), field, maximum=16):
+                for index, original in enumerate(items(updates.get(field, []), field, maximum=16)):
+                    raw = original
+                    discovery = field == "issues" and isinstance(raw, dict) and "hypothesis" in raw
+                    fallback_id = f"D{total_calls}_{index + 1}"
                     try:
                         if field == "issues" and isinstance(raw, dict):
-                            prev_existing = state.get(raw.get("id")) or {}
-                            if prev_existing:
-                                raw = dict(raw)
-                                for s_key in ("question", "resource", "configuration"):
-                                    if raw.get(s_key) in (None, ""):
-                                        raw[s_key] = prev_existing.get("initial_" + s_key, prev_existing.get(s_key))
-                            if isinstance(raw.get("call_chain"), dict):
-                                cc_copy = dict(raw["call_chain"])
-                                for s_key in ("resource", "configuration"):
-                                    if cc_copy.get(s_key) in (None, "") and raw.get(s_key) not in (None, ""):
-                                        cc_copy[s_key] = (
-                                            prev_existing.get("initial_" + s_key, raw[s_key])
-                                            if prev_existing
-                                            else raw[s_key]
-                                        )
-                                raw = {**raw, "call_chain": cc_copy}
+                            if discovery and not raw.get("id"):
+                                # Stable across retries, independent of ordering or worker rotation.
+                                digest = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+                                raw = {**raw, "id": "D" + digest[:12]}
+                            raw, scope_owner, unbound = prepare_issue(raw, focus, issues, active_phases)
+                            if discovery and scope_owner:
+                                normalized, _ = normalize_record(sources, raw)
+                                prior = saved[field].get(raw["id"], {})
+                                if all(prior.get(k) == v for k, v in normalized.items()):
+                                    # Retrying a failed tool batch can repeat its accepted discovery.
+                                    # Acknowledge it without advancing coverage or resetting stagnation.
+                                    registered_discovery = True
+                                    continue
+                                raise ValueError("Use a new discovery ID or update the existing issue by status")
                         row = checked_record(
                             sources, raw, issue=field == "issues",
                             allow_unreferenced_na=allow_unreferenced_na,
@@ -1128,11 +1213,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             if previous.get("status") in ("supported", "refuted") and row["status"] == "open":
                                 if not row.get("reopen_reason") or not raw.get("countercheck"):
                                     raise ValueError("Reopening a decided hypothesis needs reopen_reason and an explicit countercheck under the original scope")
-                            bind_issue_scope(row, previous)
+                            bind_issue_scope(row, scope_owner)
                             if previous.get("countercheck") and "countercheck" not in row:
                                 row["countercheck"] = previous["countercheck"]
-                                if row["countercheck"]["outcome"] == "refutes" and row["status"] != "refuted":
-                                    raise ValueError("Reconcile the recorded decisive countercheck before reopening this hypothesis")
+                                check_countercheck(row)
                             if (focus["kind"] == "issue" and focus.get("assessment") and key == focus.get("id")
                                     and row["status"] == "open" and "countercheck" not in row):
                                 raise ValueError("An open issue assessment needs countercheck with source evidence, outcome and reason; explain the remaining edge in next_read")
@@ -1151,8 +1235,15 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                 continue
                         changed |= record_delta
                         state_changed |= record_delta
-                        state[key] = row
                         normalized, _ = normalize_record(sources, raw)
+                        if field == "issues":
+                            registered_discovery |= discovery
+                            if unbound:
+                                resource_pending.add(key)
+                                row["resource_pending"] = True
+                            else:
+                                resource_pending.discard(key)
+                        state[key] = row
                         if field == "issues":
                             normalized.update({"initial_" + name: row["initial_" + name]
                                                for name in ("question", "resource", "configuration")})
@@ -1180,19 +1271,27 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                     if not (entry.get("kind") == field and entry.get("id") == key)]
                     except (ValueError, TypeError, KeyError) as error:
                         errors += 1
-                        previous_id = (raw.get("id") or raw.get("phase")) if isinstance(raw, dict) else None
+                        previous_id = raw.get("id" if field == "issues" else "phase") if isinstance(raw, dict) else None
+                        if field == "issues":
+                            if not isinstance(previous_id, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", previous_id):
+                                previous_id = fallback_id
+                            recovery_log.append({"round": total_calls, "id": previous_id,
+                                                 "record": original, "error": str(error)})
                         feedback["update_errors"] = [entry for entry in feedback["update_errors"]
                             if not (entry.get("kind") == field and entry.get("id") == previous_id)]
                         feedback["update_errors"].append({"id": previous_id, "kind": field,
-                            **correction_record(sources, raw, error)})
+                            **correction_record(sources, original, error)})
             focus_state = issues if focus["kind"] == "issue" else coverage
             if (focus.get("assessment") and focus["kind"] in ("issue", "phase")
+                    and not (registered_discovery and focus["kind"] == "phase")
                     and focus_state.get(focus.get("id"), {}).get("status", "open") == "open"
                     and not any(
                         row["kind"] == ("issues" if focus["kind"] == "issue" else "coverage")
                         and row["id"] == focus["id"] for row in work_entry["updated"])):
                 raise ValueError("An issue assessment or phase assessment must submit a complete update for " + focus["id"] +
                     " before more source requests. Decide only if justified; otherwise keep open, explain the strongest counterevidence and the remaining discriminating edge.")
+            if action.get("call_error"):
+                raise ValueError(action["call_error"])
             calls_requested = items(action.get("calls", []), "calls", maximum=6)
             if calls_requested:
                 work_entry["calls"] = [call.get("tool") for call in calls_requested if isinstance(call, dict)]
@@ -1248,6 +1347,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             errors += 1
             feedback["error"] = str(error)
             feedback["rejected_reply"] = reply
+            if action is None and isinstance(reply, str):
+                content = _unwrap_json_envelope(reply)
+                # A broken envelope never authorizes actions or a decision.
+                if re.search(r"""\b(?:hypothesis|question|issues?)\b["']?\s*:\s*(?!\s*\[\s*\])""", content, re.I):
+                    identifier = f"D{total_calls}_reply"
+                    entry = {"id": identifier, "kind": "issues", "record": content,
+                             "error": f"{error}. Resubmit the affected issue with id {identifier}."}
+                    feedback["update_errors"].append(entry)
+                    recovery_log.append({"round": total_calls, **entry})
+                elif content:
+                    recovery_log.append({"round": total_calls, "record": content, "error": str(error)})
         work_entry["new_windows"] = sum(len(repo.reads) for repo in repositories.values()) - reads_before
         work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
         has_validation_error = bool(feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"))

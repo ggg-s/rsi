@@ -23,7 +23,6 @@ from rsi_analysis.inputs.community_followup import investigate_community
 from rsi_analysis.core.convergence import (
     ModelServiceError,
     _is_runtime_changed_path,
-    decode_action,
     evidence_excerpt,
     investigate,
 )
@@ -192,10 +191,13 @@ class ChatModel:
                 if call.get("type") != "function" or function.get("name") != "investigation_step":
                     raise ValueError("Use investigation_step for native tool calls")
                 arguments = function.get("arguments")
+                # The convergence controller owns decoding, recovery and final validation.
+                # Preserve truncated arguments for the same repair path as textual replies.
+                if isinstance(arguments, dict):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
                 if not isinstance(arguments, str):
-                    raise ValueError("Native function arguments must be a JSON string")
-                action = decode_action(arguments)
-                actions.append(json.dumps(action, ensure_ascii=False))
+                    raise ValueError("Native function arguments must be a JSON object or string")
+                actions.append(arguments)
             return "\n".join(actions)
         # JSON-mode providers can return blank content after successful transport.
         # Let the controller handle it with the same bounded retry as malformed JSON.

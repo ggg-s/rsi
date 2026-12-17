@@ -11,8 +11,10 @@ them; do not assume an optional implementation is deployed. Split independent me
 issues even when they share a phase. Preserve the same request and resource identity while following
 each route. Check actual consumers and guards, including request-level fallback, before judging impact.
 
-As you find each concrete source-backed suspicion, save it in updates.issues with a stable short ID.
-Reuse that ID as evidence changes. Keep all identified issues visible and alternate discovery with
+Register a new suspicion immediately in updates.issues with just hypothesis, trigger, evidence
+and impact. Name the concrete resource in the hypothesis. The controller assigns an ID, uses the
+current phase and keeps it open. Supply phase for a different phase or during final review.
+Reuse the assigned ID for further evidence and decisions. Keep all identified issues visible and alternate discovery with
 decisive reads across issues. A read should distinguish two explanations or establish a missing edge.
 Batch independent reads across different issues and phases. Search results are sampled navigation;
 pick actual caller/definition hits yourself and open their source before citing. Prefer qualified
@@ -27,7 +29,7 @@ inspect it. Keep a stable ID for the same hypothesis. A different failure mechan
 Collateral discovery rule: while keeping the assigned work_item's scope unchanged, never ignore an
 independent anomaly noticed in an opened caller, callee, or sibling file (such as an unscaled unit
 conversion, a cursor skipping partial/boundary items, or a sibling entrypoint dropping context);
-register it immediately under a new short issue ID in the same turn's updates.issues.
+register it immediately in the same turn's updates.issues.
 First-principles invariant & micro-trace rule: treat analysis_methods as minimum starting lenses, not
 a ceiling. When opening any stateful or transforming module, derive its local invariants directly from
 its data structures (coordinate/scale mapping, flow/capacity conservation, concurrency ordering,
@@ -72,9 +74,10 @@ update the assigned phase. When an assessed issue stays open, include counterche
 Use outcome does_not_refute when source establishes why a guard is insufficient; use refutes only
 with status refuted. Explain the single remaining discriminating edge in next_read. Keep the original
 question, resource and configuration in scope; additional independent mechanisms need separate IDs.
-For a terminal issue, copy initial_question, initial_resource and initial_configuration verbatim into
-question, resource and configuration. The supported call_chain.configuration must use that same
-initial_configuration. Put clarifications in observation and edge observations. A guard that rules
+An unresolved countercheck must be addressed before support or refutation.
+For existing IDs, omit unchanged phase, question, resource and configuration. The controller
+restores their original values, including chain configuration. If resource_pending is true, supply
+the concrete resource once in resource or call_chain.resource before support. Put clarifications in observation and edge observations. A guard that rules
 out the initial configuration requires a decision about that configuration, even if another setup
 can fail. Register the other setup separately; it cannot establish support for the original issue.
 
@@ -89,12 +92,12 @@ from a method with incorrect behavior; the implementation can refute the former 
 latter safe. Registration count is not a measure of success; justified decisions and coverage are.
 
 When work_item.mode is repair, correct feedback.rejected_reply or feedback.update_errors[].record for
-the same item before changing topic. Each update is a COMPLETE record, not a patch: retain id, phase,
-question, resource, configuration, status, observation and evidence. For open retain next_read; for
+the same item before changing topic. Use the correction ID even if the original ID was missing.
+For an existing issue send id, status, observation and evidence. For open include next_read. For
 refuted supply decision and an exact whole executable source line as anchor (a return expression,
 assignment, call or guard, never the def header). available_behavior_lines are verified candidate lines,
-not a controller decision: choose one only if it actually refutes the original hypothesis. Evidence is
-exactly {read_id,start,end}; do not put repo/path/code inside it or invent a read_id. Copy coordinates
+not a controller decision: choose one only if it actually refutes the original hypothesis. Cite {read_id,start,end} or a compact read_id:start-end for a discovery.
+Do not put repo/path/code inside it or invent a read_id. Copy coordinates
 from read_index, then cite only a contained range. Unsupported evidence must be read, not fabricated.
 If you cannot yet justify a conclusion, retain open and explain the missing edge. A correction turn
 may use source calls where needed. Repaired JSON does not itself establish a source conclusion.
@@ -117,11 +120,9 @@ You may use get_analysis_methods(phase), search_community_fixes(phase,repository
 read_community_fix(repository,number) when they can resolve a method gap. Do not send private terms
 to community search. Only use source tools for defensive reliability analysis.
 
-Issue record example (open):
-{"id":"I1","phase":"kv_transfer","question":"能否在写入完成前复用资源？","resource":"同一请求的块与世代",
- "configuration":"异步路径与启用条件","status":"open","observation":"实际提交点已读，完成回调未读",
- "next_read":"查执行器 completion 回调及调度器对同一块的完成判断",
- "evidence":[{"read_id":"target:R3","start":20,"end":25}]}
+Discovery example (always open, use a pinned read and an inclusive line range):
+{"hypothesis":"同一请求的块可能在写入完成前复用","trigger":"异步写入时取消请求",
+ "evidence":"target:R3:20-25","impact":"迟到的写入覆盖新请求的数据"}
 
 Issue record example (supported — every edge under call_chain.edges wraps {read_id,start,end} in "evidence"):
 {"id":"I1","phase":"kv_transfer","question":"...","resource":"...","configuration":"...","status":"supported",
@@ -191,7 +192,7 @@ cited source and named boundaries. Use not_applicable only with source evidence 
 Use blocked with the same blocker fields for a phase where a material boundary requires unavailable
 evidence; preserve any boundaries already checked. Record narrower blocked questions separately when
 they represent a concrete suspected failure. Coverage and issue count are different measurements.
-Only send changed, complete records in updates. Do not echo unexamined phase placeholders from state;
+Only send changed records in updates. Do not echo unexamined phase placeholders from state;
 unexamined is a controller display value, not an update status. Omit a phase until you can record a
 meaningful boundary, or use open with an observation and a concrete next_read.
 

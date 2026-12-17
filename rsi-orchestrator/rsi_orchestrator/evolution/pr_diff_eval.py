@@ -511,6 +511,7 @@ def _run_one_case(
     if (report.get("commit", case["intro_sha"]) != case["intro_sha"]
             or (report.get("snapshots") or {}).get("target", case["intro_sha"]) != case["intro_sha"]
             or report.get("investigation_status") != "converged"
+            or report.get("pending_corrections")
             or report.get("review_status") not in ("complete", "partial")
             or comparison.get("target_commit") != case["intro_sha"]
             or comparison.get("requested_ref") != case["base_sha"]
@@ -783,6 +784,38 @@ def _run_one_case(
     }
 
 
+def _case_complete(row):
+    return (row.get("outcome") != "ERROR"
+            and row.get("investigation_status", "converged") == "converged"
+            and row.get("review_status", "complete") == "complete"
+            and row.get("critic_status", "complete") == "complete"
+            and row.get("mock_verify_status") not in ("error", "env_down"))
+
+
+def _retention_rate(card, baseline):
+    """Compare identities, never aggregate gains. Display only, never a release credential."""
+    if not baseline or not all(c.get("complete_selection") for c in (baseline, card)):
+        return None
+    for name in ("suite_sha256", "grader_sha256", "judge", "verify_mock"):
+        value = card["inputs"].get(name)
+        if value is None or value != baseline.get("inputs", {}).get(name):
+            return None
+    identities = []
+    hits = []
+    for run in (baseline, card):
+        rows = run.get("cases", [])
+        if not all(_case_complete(r) for r in rows):
+            return None
+        identities.append({r["id"]: (r["repo"], r["label"]) for r in rows})
+        if len(identities[-1]) != len(rows):
+            return None
+        hits.append({r["id"] for r in rows if r["label"] == "positive"
+                     and r.get("strict_hit") is True and r.get("outcome") == "STRICT_HIT"})
+    if identities[0] != identities[1] or not hits[0]:
+        return None
+    return round(len(hits[0] & hits[1]) / len(hits[0]), 4)
+
+
 def run_pr_diff_suite(
     *,
     suite_path: Path,
@@ -804,7 +837,9 @@ def run_pr_diff_suite(
     executor: str = "auto",
     remote_mock: str | None = None,
     analysis_main: Path = ANALYSIS_MAIN,
+    baseline_scorecard: Path | None = None,
 ) -> dict[str, Any]:
+    baseline = json.loads(baseline_scorecard.read_text(encoding="utf-8")) if baseline_scorecard else None
     args = argparse.Namespace(
         suite=suite_path,
         out_dir=out_dir,
@@ -937,12 +972,9 @@ def run_pr_diff_suite(
                        "failure_mode": case.get("failure_mode", "NONE"), "duration_s": 0,
                        "outcome": "ERROR", "detail": str(exc)[:200]}
             results.append(res)
-            ex_real = sum(1 for x in (res.get("extra_audits") or []) if x["audit"]["verdict"] == "REAL_EXTRA_BUG")
-            ex_edge = sum(1 for x in (res.get("extra_audits") or []) if x["audit"]["verdict"] == "PLAUSIBLE_EDGE_CASE")
-            ex_fp = sum(1 for x in (res.get("extra_audits") or []) if x["audit"]["verdict"] == "FALSE_POSITIVE")
             print(
                 f"[{len(results):02d}/{len(cases):02d}] {res['id']} ({res['repo']}/{res['label']}/{res['failure_mode']}) "
-                f"-> {res['outcome']} | extra(real={ex_real},edge={ex_edge},fp={ex_fp}) | {res['duration_s']}s",
+                f"-> {res['outcome']} | {res['duration_s']}s",
                 flush=True,
             )
 
@@ -995,7 +1027,10 @@ def run_pr_diff_suite(
     ]
     mock_ok = (not verify_mock) or (len(mock_errors) == 0)
     critic_incomplete_cases = sum(1 for r in results if r.get("critic_status") == "partial")
-    complete = unchanged and mock_ok and critic_incomplete_cases == 0 and not (pos_err or neg_err) and len(results) == len(cases)
+    completed = sum(_case_complete(row) for row in results)
+    complete = (unchanged and mock_ok and critic_incomplete_cases == 0 and not (pos_err or neg_err)
+                and completed == len(results) == len(cases)
+                and {row["id"] for row in results} == {case["id"] for case in cases})
     strict_recall = round(strict_hits / len(pos), 4) if pos else 0.0
     semantic_recall = round(semantic_hits / len(pos), 4) if pos else 0.0
     scorecard = {
@@ -1047,6 +1082,14 @@ def run_pr_diff_suite(
         "by_repo": by_repo,
         "cases": results,
     }
+    # Keep legacy scorecard detail available to diagnostics and independent gates.
+    retention = _retention_rate(scorecard, baseline)
+    scorecard["core_metrics"] = {
+        "strict_recall": strict_recall if pos else None,
+        "false_positives": neg_fp if neg else None,
+        "retention_rate": retention,
+        "completion_rate": round(completed / len(cases), 4) if cases else None,
+    }
     sc_path = args.out_dir / "scorecard.json"
     sc_path.write_text(json.dumps(scorecard, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -1075,26 +1118,11 @@ def run_pr_diff_suite(
     eb_path = args.out_dir / "extra_bugs.md"
     eb_path.write_text("\n".join(eb_lines) + "\n", encoding="utf-8")
 
-    print("\n=== PR-DIFF EVAL SUMMARY ===", flush=True)
-    print(
-        f"Strict Recall: {strict_hits}/{len(pos)} ({strict_recall*100:.1f}%) | "
-        f"Semantic Recall: {semantic_hits}/{len(pos)} ({semantic_recall*100:.1f}%) | "
-        f"Neg FP: {neg_fp}/{len(neg)} ({scorecard['negative']['fp_rate']*100:.1f}%)",
-        flush=True,
-    )
-    print(
-        f"Extra Issues: REAL_EXTRA_BUG={extra_counts.get('REAL_EXTRA_BUG', 0)}, "
-        f"PLAUSIBLE_EDGE_CASE={extra_counts.get('PLAUSIBLE_EDGE_CASE', 0)}, "
-        f"FALSE_POSITIVE={extra_counts.get('FALSE_POSITIVE', 0)}",
-        flush=True,
-    )
-    if verify_mock:
-        mv = scorecard["mock_verification"]
-        print(
-            f"Mock Verification: verified={mv['verified_cases']}, skipped={mv['skipped_cases']}, "
-            f"errors={mv['error_cases']}, env_down={mv['env_down_cases']}",
-            flush=True,
-        )
+    recall_text = f"{strict_hits}/{len(pos)} ({strict_recall:.1%})" if pos else "n/a"
+    fp_text = f"{neg_fp}/{len(neg)}" if neg else "n/a"
+    retention_text = f"{retention:.1%}" if retention is not None else "n/a"
+    print(f"Strict Recall {recall_text} | Neg FP {fp_text} | Retention {retention_text} | "
+          f"Completion {completed}/{len(cases)}", flush=True)
     print(f"WROTE: {sc_path} and {eb_path}", flush=True)
     return scorecard
 
@@ -1103,6 +1131,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate RSI on verified Original Introducing PR-Diff suite")
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--baseline-scorecard", type=Path,
+                        help="Optional comparable PR-Diff scorecard for reporting retention only")
     parser.add_argument("--provider", default="antigravity")
     parser.add_argument("--model", default="gemini-4-neon-high")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
@@ -1122,6 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     scorecard = run_pr_diff_suite(
         suite_path=args.suite,
+        baseline_scorecard=args.baseline_scorecard,
         out_dir=args.out_dir,
         provider=args.provider,
         model=args.model,

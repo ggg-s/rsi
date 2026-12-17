@@ -303,9 +303,12 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
     usage_totals: Counter[str] = Counter()
     shard_summaries: list[dict] = []
 
+    corrections, recovery_log = [], []
     for shard in shard_reports:
         shard_id = shard.get("shard_id", "shard")
         rep = shard["report"]
+        for field, target in (("pending_corrections", corrections), ("recovery_log", recovery_log)):
+            target.extend({**entry, "shard_id": shard_id} for entry in rep.get(field, []))
         total_rounds += int(rep.get("model_rounds") or 0)
         stats = rep.get("analysis_stats") or {}
         total_errors += int(stats.get("controller_errors") or 0)
@@ -372,7 +375,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
     counts = Counter(row.get("status") for row in merged_issues)
     first_rep = next((s["report"] for s in shard_reports if s["report"].get("commit")),
                      shard_reports[0]["report"] if shard_reports else {})
-    all_converged = bool(shard_summaries) and all(
+    all_converged = not corrections and bool(shard_summaries) and all(
         s["investigation_status"] == "converged" for s in shard_summaries)
     coverage_rows = [
         merged_coverage.get(phase, {"phase": phase, "owner": owners.get(phase), "status": "unexamined"})
@@ -420,6 +423,8 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         },
         "investigation_status": "converged" if all_converged else "partial",
         "review_status": "complete" if complete else "partial",
+        "pending_corrections": corrections,
+        "recovery_log": recovery_log,
         "investigation_mode": "pr_diff",
         "analysis_mode": comparison.mode,
         "comparison": comparison.description,

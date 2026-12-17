@@ -42,6 +42,19 @@ python3 rsi-orchestrator/outer_loop.py \
 
 分析器内置的知识快照保持只读。闭环默认使用 `rsi_orchestrator/resources/learned_methods.json`，初始内容来自迁移时的分析器快照。该目录还保存探针和迭代日志。单独分析时可通过 `--methods-store` 选用已发布的版本。建议在隔离环境中运行探针和评测，临时源码副本只能隔离对目标文件的修改。
 
+## PR-Diff 评测摘要
+
+`outer_loop.py --eval-only` 在 `outer_loop_summary.json` 和 `eval_runs/scorecard.json` 的 `core_metrics` 中展示四项结果。
+
+| 指标 | 口径 |
+| --- | --- |
+| `strict_recall` | 严格命中的正例占所选全部正例的比例 |
+| `false_positives` | 负例中误报的案例数 |
+| `retention_rate` | 基线严格命中的正例中，本轮仍严格命中同一案例的比例 |
+| `completion_rate` | 所选案例中完成分析和审查、启用的验证未报错的比例 |
+
+使用 `--baseline-scorecard 上次运行目录/eval_runs/scorecard.json` 比较保留率。两次运行须完整，使用相同试卷、所选案例、评分代码、裁判和 Mock 开关。没有可比基线或基线没有严格命中时，保留率为 `null`。缺少正例或负例时，相应指标也为 `null`。部分选题只说明所选范围的表现。语义命中、额外发现和验证错误可从评分明细追查。摘要只用于展示，发布仍要通过独立的逐案例、逐缺陷回归检查和封存集评测。
+
 ## 离线回放
 
 可用 `offline_review.py` 对带 `report.json`、`checkpoint.json`、`responses.jsonl` 及源码窗口档案的结果目录做固定回复回放。续跑目录可额外提供 `pre-transport-checkpoint.json`。源码档案包含 `snapshots` 与按仓库分组的 `windows`，每个窗口使用原始 `read_id/path/start/end/lines`。脚本只用本地 Git 中的基线校验器、归档源码和既有回复，不构造模型客户端，不请求模型服务。

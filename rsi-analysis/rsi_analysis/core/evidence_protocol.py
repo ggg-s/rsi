@@ -80,10 +80,12 @@ def behavior_line(line):
 
 
 def normalize_record(sources, value):
-    """Only copy an anchor the model already wrote verbatim in its own decision."""
+    """Normalize presentation only. All citations still resolve against pinned reads."""
     if not isinstance(value, dict):
         return value, []
     raw, repairs = copy.deepcopy(value), []
+    if isinstance(raw.get("evidence"), str):
+        raw["evidence"] = [raw["evidence"]]
     if isinstance(raw.get("evidence"), dict):
         raw["evidence"] = [raw["evidence"]]
         repairs.append({"kind": "wrapped_singleton_evidence"})
@@ -96,6 +98,12 @@ def normalize_record(sources, value):
     evidence = raw.get("evidence", [])
     if isinstance(evidence, list):
         for index, ref in enumerate(evidence):
+            if isinstance(ref, str):
+                match = re.fullmatch(r"([\w.-]+:R[0-9]+):([0-9]+)(?:-([0-9]+))?", ref.strip())
+                if match:
+                    rid, start, end = match.groups()
+                    ref = {"read_id": rid, "start": int(start), "end": int(end or start)}
+                    repairs.append({"kind": "compact_citation", "evidence": ref})
             canonical = canonical_reference(sources, ref, field_path=f"evidence[{index}]")
             if canonical != ref:
                 repairs.append({"kind": "citation_display_fields", "evidence": canonical})

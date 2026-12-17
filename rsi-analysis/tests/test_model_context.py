@@ -153,6 +153,14 @@ class ModelContextTests(unittest.TestCase):
         self.assertNotIn("response_format", request)
         self.assertNotIn("thinking", request)
 
+    def test_native_transport_preserves_truncated_discovery_for_controller_recovery(self):
+        client = ChatModel("https://api.deepseek.com/chat/completions", "fixture", None)
+        broken = '{"updates":{"issues":[{"hypothesis":"late write"'
+        body = {"choices": [{"message": {"tool_calls": [{
+            "type": "function", "function": {"name": "investigation_step", "arguments": broken}}]}}]}
+        with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(body).encode())):
+            self.assertEqual(client.respond(self.messages({"work_item": {"id": "I1"}})), broken)
+
     def test_native_transport_rejects_unknown_function_instead_of_guessing_action(self):
         client = ChatModel("https://api.deepseek.com/chat/completions", "fixture", None)
         body = {"choices": [{"message": {"content": None, "tool_calls": [{
