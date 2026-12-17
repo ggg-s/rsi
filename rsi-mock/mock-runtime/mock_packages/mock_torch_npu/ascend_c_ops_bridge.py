@@ -179,6 +179,14 @@ def install(*_args: Any, **_kwargs: Any) -> bool:
     except Exception as exc:  # noqa: BLE001 - 补 schema 失败不阻断主流程
         _atb_error = str(exc)
 
+    if os.environ.get("MOCK_VLLM_030_COMPAT") == "1":
+        try:
+            from . import aten_shim as _aten_shim
+
+            _aten_shim._register_v030_c_ascend_ops(torch)
+        except Exception:
+            pass
+
     # 观测：数一下真注册进来的 op（用于自检）
     try:
         ns = torch.ops._C_ascend

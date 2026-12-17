@@ -25,6 +25,7 @@ from rsi_analysis.core.convergence import (
     _is_runtime_changed_path,
     evidence_excerpt,
     investigate,
+    write_checkpoint,
 )
 from rsi_analysis.core.lifecycle import (
     ALL_PHASES,
@@ -485,7 +486,6 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             investigation_mode == "pr_diff"
             and multi_agent != "off"
             and _shard_scope is None
-            and not resume
             and len(active_prod_paths) >= 5
             and model_factory is not None
         ):
@@ -498,6 +498,20 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             if len(clusters) >= 2:
                 assign_pr_phases(clusters)
                 claims = IssueClaims()
+                # Persist the actual dispatch before starting any shard. A restart
+                # may see only a subset of the per-shard checkpoint files.
+                if checkpoint is not None:
+                    manifest = {
+                        "version": 1, "plan": clusters,
+                        "snapshots": {name: src.commit for name, src in sources.repositories.items()},
+                        "comparison": comparison.description,
+                    }
+                    if resume:
+                        prior = json.loads(Path(checkpoint).read_text(encoding="utf-8"))
+                        if prior != json.loads(json.dumps(manifest)):
+                            raise ValueError("Checkpoint must match the same PR and shard plan")
+                    else:
+                        write_checkpoint(Path(checkpoint), manifest)
                 per_shard_turns = max(20, (max_turns // len(clusters)) + 10) if max_turns else None
 
                 def _run_shard(cluster):
@@ -538,7 +552,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                             max_seconds=per_shard_seconds,
                             max_stagnant_rounds=max_stagnant_rounds,
                             checkpoint=shard_ckpt,
-                            resume=False,
+                            resume=bool(resume and shard_ckpt and shard_ckpt.is_file()),
                             pr_metadata=pr_metadata,
                             _shard_scope=cluster,
                             _claims=claims,
@@ -1183,7 +1197,7 @@ def main():
     parser.add_argument("--codex-base-url", help="Explicit Codex Responses API endpoint; uses existing CLI authentication")
     parser.add_argument("--json-mode", choices=("auto", "on", "off"), default="auto",
                         help="Request JSON object output from the chat provider (auto enables it for the official DeepSeek endpoint)")
-    parser.add_argument("--model-timeout", type=int, help="Seconds per model call (chat default: 90; CLI default: 180)")
+    parser.add_argument("--model-timeout", type=int, help="Optional seconds per model call (default: unlimited)")
     parser.add_argument("--max-turns", type=int, help="Optional interruption limit on model calls; does not determine completion")
     parser.add_argument("--max-seconds", type=int, default=0, help="Optional total runtime limit between calls (default: 0, disabled)")
     parser.add_argument("--max-stagnant-rounds", type=int, default=0,
@@ -1281,15 +1295,15 @@ def main():
 def run_analysis(args, repo, upstream, pr_metadata=None):
     def make_model():
         if args.provider == "codex":
-            return CodexModel(args.model, timeout=args.model_timeout or 180,
+            return CodexModel(args.model, timeout=args.model_timeout,
                               reasoning_effort=args.reasoning_effort, base_url=args.codex_base_url)
         if args.provider == "antigravity":
-            return AntigravityModel(args.model, timeout=args.model_timeout or 180,
+            return AntigravityModel(args.model, timeout=args.model_timeout,
                                     reasoning_effort=args.reasoning_effort)
         model_url = args.model_url or os.getenv("RSI_MODEL_URL", "")
         model_name = args.model or os.getenv("RSI_MODEL", "")
         return ChatModel(model_url, model_name, os.getenv("RSI_API_KEY"),
-                         timeout=args.model_timeout or 90, json_mode=args.json_mode,
+                         timeout=args.model_timeout, json_mode=args.json_mode,
                          reasoning_effort=args.reasoning_effort)
 
     model = make_model()
@@ -1354,7 +1368,7 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
             max_turns_per_shard=args.max_turns,
             max_stagnant_rounds=args.max_stagnant_rounds or None,
             max_followup_rounds=getattr(args, "swarm_followup_rounds", 1),
-            max_seconds_per_shard=(args.max_seconds or 600),
+            max_seconds_per_shard=args.max_seconds or None,
             enable_critic=enable_critic,
             upstream=upstream,
             community=community,

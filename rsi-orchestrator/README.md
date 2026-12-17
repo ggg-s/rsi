@@ -157,6 +157,10 @@ python3 rsi-orchestrator/eval_pr_diff_suite.py \
   --out-dir reports/pr_diff_run_001 --provider antigravity
 ```
 
+默认等待分析自然收敛，没有固定的分析时长、单次模型调用时长或总轮次上限。`--max-turns` 仅在显式传入正数时限制分析调用。连续重复、无进展和模型服务错误仍可能中断分析。Git 操作和 Mock 测试脚本保留各自的执行保护。
+
+每个案例在 `cases/<ID>/analysis.checkpoint.json` 保存状态或分片计划。中断后使用原命令和相同的输出目录，加上 `--resume`。恢复会核对分析器、模型配置、评分器、题目选择、方法库和上游提交。已完成的静态分析会重新校验证据，下游验证或评分仍可能重新执行。续跑数据不应代替独立的发布评测。
+
 `run_inputs.json` 记录套件、分析器、裁判脚本、方法库摘要与模型设置。`scorecard.json` 的 `complete_full_run` 只表示这份输入套件的正负例全量完成且输入未漂移。子集重测、报错和部分审查不能替代全量结果。严格命中要求同一条受支持的问题具备准确的目标文件证据和 PR 归因，且 PR 决策为 REQUEST_CHANGES。负例误报看 `negative.fp`。额外发现的 `extra_issues` 只代表模型审计，需另行验证。这份报告不授予发布权限。
 
 #### 策略代码的自动进化

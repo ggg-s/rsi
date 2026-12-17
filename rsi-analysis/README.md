@@ -138,9 +138,9 @@ python3 rsi-analysis/main.py /path/to/vllm-ascend \
 - `coverage` 对接入、调度、Prefill、KV 传输、Decode、响应与清理逐阶段记录已检查边界、可继续的读点或外部缺口。覆盖阶段数与具体疑点数分别统计。
 - `issue_summary` 分别统计发现、支持、排除、受阻和仍需继续的数量。所有登记疑点都有结论或明确阻塞、六阶段均有交代且完成最终覆盖回看后，报告标记为 \`investigation_status=converged\`。存在外部缺口时仍为 \`review_status=partial\`。源码支持的风险需要另行验证运行效果。
 
-默认不限定模型调用次数。\`--max-seconds\` 默认关闭总时长上限，只有显式传入正数时才在两次调用之间检查时间上限。\`--max-turns\` 可选，用作调用上限。触发上限、操作员中断或连续重复动作时，报告标记为 \`interrupted\`，保留各项已接受的证据和未决读点。\`--model-timeout\` 控制每次模型调用超时。
+默认等待自然收敛，不限制模型调用次数、单次模型调用时长或总时长。需要限制时可显式设置 `--max-turns`、`--model-timeout` 或 `--max-seconds`。触发显式上限、操作员中断或连续重复动作时，报告标记为 `interrupted`，保留已接受的证据和未决读点。
 
-使用 \`--checkpoint /path/to/state.json\` 保存可续跑状态。中断后用同一源码和范围加 \`--resume --checkpoint /path/to/state.json\`。恢复时校验提交并重新打开已记录的源码窗口。建议将状态文件保存在源码目录之外。
+使用 `--checkpoint /path/to/state.json` 保存状态。中断后用同一源码和范围加 `--resume --checkpoint /path/to/state.json`。恢复时校验提交并重新打开已记录的源码窗口。PR 分片分析会在同一目录写入分片计划和各分片的独立断点。保持相同的分片策略和并发配置。已经完成且通过校验的分片会复用结论，缺失断点的分片会重新分析。建议将状态文件保存在源码目录之外。
 
 ## 按环节学习社区经验
 

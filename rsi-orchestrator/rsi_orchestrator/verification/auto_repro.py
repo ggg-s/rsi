@@ -439,17 +439,17 @@ def _build_synthesizer(
     """Build an LLM-backed probe + patch synthesizer."""
     if provider == "antigravity":
         from rsi_analysis.models.antigravity_model import AntigravityModel
-        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180, reasoning_effort=reasoning_effort)
+        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=None, reasoning_effort=reasoning_effort)
     elif provider == "codex":
         from rsi_analysis.models.codex_model import CodexModel
-        model = CodexModel(model_name, timeout=180, reasoning_effort=reasoning_effort)
+        model = CodexModel(model_name, timeout=None, reasoning_effort=reasoning_effort)
     else:
         from rsi_analysis.cli.main import ChatModel
         model = ChatModel(
             os.getenv("RSI_MODEL_URL", ""),
             model_name or os.getenv("RSI_MODEL", ""),
             os.getenv("RSI_API_KEY"),
-            timeout=120,
+            timeout=None,
             reasoning_effort=reasoning_effort,
         )
 
@@ -481,6 +481,15 @@ def _build_synthesizer(
         "Fix the specific defect in `previous_case_script` (e.g. missing fixture, wrong argument, or "
         "`target_not_reached` meaning the target entry symbol was never actually invoked) while still executing "
         "the real target code.\n"
+        "5e. When `verification_plan.execution_mode == 'rsimock_http'` or `l1_service_escalation` is present, "
+        "verify at the REAL HTTP service level (`L1`) using `from rsi_mock.http_traffic_harness import "
+        "ensure_tiny_qwen2_model, post_http_completion, serve_and_drive_traffic`. Boot a real `vllm serve` "
+        "process via `res = serve_and_drive_traffic(serve_argv, model_name='tiny-qwen2', site_hook_code=..., "
+        "traffic_fn=...)` (use `ensure_tiny_qwen2_model()` as `serve_argv[0]` with `--block-size 128 --max-model-len 1024 "
+        "--max-num-seqs 4 --enforce-eager` for fast ~60ms HTTP requests unless testing a specific checkpoint under "
+        "`/workspace/fake_weights`). Always include `'http_status': res['http_status']` in the returned dict. "
+        "If the outer live `vllm serve` engine loop self-heals or prevents the symptom, honestly return "
+        "`status='NOT_TRIGGERED'`.\n"
         "6. When `stage2_context` is present, you are in Stage-2 closed-loop repair: a real defect was already "
         "CONFIRMED on `before_fix`. You MUST provide a surgical fix via `fix_edits` (preferred: list of "
         '{"path": "<repo-relative path>", "target": "<exact verbatim substring without line numbers>", "replacement": "<fixed substring>"}'
@@ -509,6 +518,8 @@ def _build_synthesizer(
             payload["repair_context"] = issue["_repair_context"]
         if issue.get("_stage2_context"):
             payload["stage2_context"] = issue["_stage2_context"]
+        if issue.get("_l1_service_escalation"):
+            payload["l1_service_escalation"] = issue["_l1_service_escalation"]
         if previous_error:
             payload["previous_harness_error"] = previous_error[-2500:]
         raw = model.respond([
@@ -695,7 +706,7 @@ def _execute_remote_rsimock(
     fix_patch: Path | None,
     remote_workspace_host: str = "/root/gq_workspace",
     remote_workspace_container: str = "/workspace",
-    timeout: int = 360,
+    timeout: int = 600,
     target_entry: str | None = None,
 ) -> dict:
     """Execute pr_mock_e2e.py inside a remote SSH host/Docker rsi-mock container and store the returned execution evidence."""
@@ -951,6 +962,90 @@ def _verification_snapshot(report, target_repo, out_dir, head_sha):
         return snap, repo.commit
 
 
+_FILE_TRACE_RE = re.compile(r'File \\?["\']([^"\'\\]+\.py)\\?["\']')
+_DIRECT_PY_PATH_RE = re.compile(r'((?:vllm_ascend|vllm)/[A-Za-z0-9_./-]+\.py)')
+
+
+def _extract_repo_paths_from_text(target_repo: Path, text: str) -> list[str]:
+    """Extract repo-relative `.py` file paths appearing in a server crash log or traceback."""
+    found: list[str] = []
+    candidates = list(_FILE_TRACE_RE.findall(text or "")) + list(_DIRECT_PY_PATH_RE.findall(text or ""))
+    for raw in candidates:
+        norm = raw.replace("\\", "/")
+        for marker in ("/repo/", "/vllm_ascend/", "vllm_ascend/"):
+            if marker in norm:
+                rel = norm.split("/repo/", 1)[1] if "/repo/" in norm else "vllm_ascend/" + norm.split("vllm_ascend/", 1)[1]
+                if (target_repo / rel).is_file() and rel not in found:
+                    found.append(rel)
+                break
+    return found
+
+
+def _build_service_smoke_probe_script(scenario_text: str) -> str:
+    """Generate a deterministic L1 service-level HTTP traffic & SIGTERM teardown probe for a launch command."""
+    return (
+        "from rsi_mock.http_traffic_harness import adapt_launch_command_for_mock, serve_and_drive_traffic\n\n"
+        f"_SCENARIO = {scenario_text!r}\n\n"
+        "def run_e2e(phase: str) -> dict:\n"
+        "    adapted = adapt_launch_command_for_mock(_SCENARIO)\n"
+        "    if not adapted.get('found'):\n"
+        "        return {\n"
+        "            'status': 'NOT_TRIGGERED',\n"
+        "            'http_status': 200,\n"
+        "            'detail': 'no vllm serve command in scenario',\n"
+        "            'entry': 'http:/v1/completions',\n"
+        "            'observed': adapted,\n"
+        "            'expected': {'http_status': 200},\n"
+        "        }\n"
+        "    res = serve_and_drive_traffic(\n"
+        "        adapted['argv'],\n"
+        "        model_name=adapted['model_name'],\n"
+        "        extra_env=adapted.get('env') or {},\n"
+        "        enable_shutdown_audit=True,\n"
+        "    )\n"
+        "    sd = res.get('shutdown_audit') or {}\n"
+        "    errs = res.get('error_signatures') or []\n"
+        "    root_sig = res.get('root_error_signature') or (errs[-1] if errs else '')\n"
+        "    if not res.get('http_server_ready'):\n"
+        "        sig = root_sig or f\"exit_code={res.get('exit_code')}\"\n"
+        "        return {\n"
+        "            'status': 'CONFIRMED',\n"
+        "            'http_status': res['http_status'],\n"
+        "            'detail': f'vllm serve failed to start before /health=200: {sig}',\n"
+        "            'entry': 'http:/v1/completions',\n"
+        "            'observed': {'http_server_ready': False, 'root_error_signature': root_sig, 'traceback_files': res.get('traceback_files'), 'error_signatures': errs, 'log_tail': res.get('log_tail', '')[-1500:]},\n"
+        "            'expected': {'http_server_ready': True, 'http_status': 200},\n"
+        "        }\n"
+        "    if res.get('http_status') != 200:\n"
+        "        sig = root_sig or f\"statuses={res.get('http_statuses')}\"\n"
+        "        return {\n"
+        "            'status': 'CONFIRMED',\n"
+        "            'http_status': res['http_status'],\n"
+        "            'detail': f'vllm serve returned non-200 under live HTTP traffic: {sig}',\n"
+        "            'entry': 'http:/v1/completions',\n"
+        "            'observed': {'http_statuses': res.get('http_statuses'), 'root_error_signature': root_sig, 'traceback_files': res.get('traceback_files'), 'error_signatures': errs, 'log_tail': res.get('log_tail', '')[-1500:]},\n"
+        "            'expected': {'http_status': 200},\n"
+        "        }\n"
+        "    if sd.get('missing_dma_backend_shutdown'):\n"
+        "        return {\n"
+        "            'status': 'CONFIRMED',\n"
+        "            'http_status': res['http_status'],\n"
+        "            'detail': 'Graceful SIGTERM ran NPUWorker.shutdown() without invoking NPUDmaCopyBackend.shutdown()',\n"
+        "            'entry': 'http:/v1/completions',\n"
+        "            'observed': {**sd, 'http_statuses': res.get('http_statuses'), 'event_counts': res.get('event_counts'), 'offload_connector_path': 'vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/simple/simple_cpu_offload_connector.py'},\n"
+        "            'expected': {'npu_dma_backend_shutdown_calls': 1},\n"
+        "        }\n"
+        "    return {\n"
+        "        'status': 'NOT_TRIGGERED',\n"
+        "        'http_status': 200,\n"
+        "        'detail': f\"vllm serve passed HTTP traffic ({len(res.get('http_statuses') or [])} requests 200 OK) and SIGTERM audit\",\n"
+        "        'entry': 'http:/v1/completions',\n"
+        "        'observed': {'http_statuses': res.get('http_statuses'), 'event_counts': res.get('event_counts'), 'shutdown_audit': sd},\n"
+        "        'expected': {'http_status': 200},\n"
+        "    }\n"
+    )
+
+
 def verify_report(
     *,
     report_path: Path,
@@ -975,6 +1070,9 @@ def verify_report(
     mock_runtime_pkgs: Path | None = None,
     mock_hardening_root: Path | None = None,
     vllm_src: Path | None = None,
+    scenario: str | None = None,
+    service_http_smoke: bool = True,
+    escalate_service_http: bool | None = None,
 ) -> dict:
     """Verify actionable issues in `report_path` against `target_repo` and emit manifest + verified report."""
     report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -1049,6 +1147,192 @@ def verify_report(
     }
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     fingerprint = _default_fingerprint({**report, "commit": verified_commit})
+    effective_scenario = (scenario if scenario is not None else str(report.get("scenario") or "")).strip()
+    is_mock_exec = resolved_executor in ("rsimock", "remote_rsimock")
+    do_l1_escalate = (
+        bool(escalate_service_http)
+        if escalate_service_http is not None
+        else (
+            is_mock_exec
+            and synthesizer is None
+            and os.getenv("RSI_MOCK_HTTP_ESCALATE", "1") != "0"
+        )
+    )
+
+    def _dispatch_mock_or_local(
+        c_id: str,
+        s_path: Path,
+        p_path: Path | None,
+        track_sym: str | None = None,
+    ) -> dict:
+        nonlocal remote_repo_synced
+        if resolved_executor == "remote_rsimock":
+            if not remote_mock:
+                raise RuntimeError("remote_rsimock executor requires --remote-mock")
+            if not remote_repo_synced:
+                ssh_host, _ = parse_remote_mock(remote_mock)
+                _sync_repo_to_remote(
+                    ssh_host=ssh_host,
+                    target_repo=exec_repo,
+                    remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{remote_label}/repo",
+                )
+                remote_repo_synced = True
+            return _execute_remote_rsimock(
+                remote_mock=remote_mock,
+                target_label=remote_label,
+                case_id=c_id,
+                case_script=s_path,
+                fix_patch=p_path,
+                remote_workspace_host=remote_workspace_host,
+                remote_workspace_container=remote_workspace_container,
+                target_entry=track_sym,
+            )
+        if resolved_executor == "rsimock":
+            default_pkgs = (
+                Path("/workspace/rsi-mock/mock-runtime/mock_packages")
+                if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
+                else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
+            )
+            default_hard = (
+                Path("/workspace/rsi-mock/mock-hardening")
+                if Path("/workspace/rsi-mock/mock-hardening").is_dir()
+                else HERE.parent / "rsi-mock/mock-hardening"
+            )
+            return run_experiment(
+                pr_id=c_id,
+                pr_repo=exec_repo,
+                case_script=s_path,
+                fix_patch=p_path,
+                mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
+                mock_hardening_root=mock_hardening_root or default_hard,
+                vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
+                target_entry=track_sym,
+            )
+        return run_experiment(
+            executor="local",
+            pr_id=c_id,
+            pr_repo=exec_repo,
+            case_script=s_path,
+            fix_patch=p_path,
+            target_entry=track_sym,
+        )
+
+    # Stage 0 (L1 Service-Level HTTP Smoke & Teardown Gate): when a `vllm serve` launch command
+    # is supplied and mock runtime is active, boot the actual server once, drive HTTP traffic, and audit SIGTERM.
+    service_smoke_summary: dict | None = None
+    if (
+        service_http_smoke
+        and is_mock_exec
+        and os.getenv("RSI_MOCK_HTTP_SERVE", "1") != "0"
+        and "vllm" in effective_scenario
+        and "serve" in effective_scenario
+    ):
+        smoke_id = "S1"
+        smoke_case_id = f"{target_label}-s1-http-smoke"
+        smoke_dir = cases_dir / smoke_case_id
+        smoke_dir.mkdir(parents=True, exist_ok=True)
+        smoke_plan = {
+            "required_levels": ["L1"],
+            "required_evidence": ["http_status"],
+            "route": "mock-e2e",
+            "level": "L1",
+            "entry": "http:/v1/completions",
+            "observe": "http;log;shutdown_audit",
+            "control": "user_launch_command_http_smoke_and_sigterm_gate",
+            "notes": "L1 service-level vllm serve HTTP traffic & SIGTERM teardown smoke gate",
+            "execution_mode": "rsimock_http",
+            "reason": "http_serving_or_router_lifecycle",
+        }
+        (smoke_dir / "plan.json").write_text(
+            json.dumps(
+                {"schema": "rsi.verification-plan/v1", "issue_id": smoke_id, "case_id": smoke_case_id, "executor": resolved_executor, **smoke_plan},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        smoke_script = smoke_dir / "case_script.py"
+        smoke_script.write_bytes(_build_service_smoke_probe_script(effective_scenario).encode("utf-8"))
+        try:
+            smoke_exec = _dispatch_mock_or_local(smoke_case_id, smoke_script, None, None)
+            (smoke_dir / "execution.json").write_text(
+                json.dumps(smoke_exec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            s_verdict, s_detail = _classify_verdict(smoke_exec, require_closed_loop=False, plan=smoke_plan)
+            s_before = smoke_exec.get("before_fix") or {}
+            service_smoke_summary = {
+                "case_id": smoke_case_id,
+                "level": "L1",
+                "verdict": s_verdict,
+                "http_status": s_before.get("http_status"),
+                "detail": s_before.get("detail") or s_detail,
+                "evidence_path": str(smoke_dir / "execution.json"),
+            }
+            if s_verdict == "CONFIRMED":
+                obs_blob = json.dumps(s_before.get("observed") or {}, ensure_ascii=False)
+                smoke_files = _extract_repo_paths_from_text(exec_repo, obs_blob)
+                if not smoke_files:
+                    smoke_files = [str(p) for p in (report.get("inspected_paths") or []) if str(p).endswith(".py")][:2]
+                s_note = _sanitize_tsv(s_detail, max_len=180)
+                manifest_rows.append({
+                    "case_id": smoke_case_id,
+                    "target": target_label,
+                    "finding": smoke_id,
+                    "level": "L1",
+                    "entry": "http:/v1/completions",
+                    "trigger_conditions": "user_launch_command_http_smoke",
+                    "expected_symptom": _sanitize_tsv(str(s_before.get("detail") or "L1 service failure"), max_len=140),
+                    "control": smoke_plan["control"],
+                    "observe": smoke_plan["observe"],
+                    "verdict": "CONFIRMED",
+                    "fingerprint": fingerprint,
+                    "rerun": f"python3 {HERE / 'auto_repro.py'} --report {report_path} --target-repo {target_repo} --out-dir {out_dir}",
+                    "last_run": today,
+                    "notes": s_note,
+                })
+                results.append({
+                    "issue_id": smoke_id,
+                    "case_id": smoke_case_id,
+                    "route": "mock-e2e",
+                    "level": "L1",
+                    "execution_mode": "rsimock_http",
+                    "probe_source": "service_http_smoke",
+                    "level_reason": smoke_plan["reason"],
+                    "plan_path": str(smoke_dir / "plan.json"),
+                    "verdict": "CONFIRMED",
+                    "note": s_note,
+                    "before_fix": s_before,
+                    "after_fix": None,
+                    "gate_path": None,
+                    "evidence_path": str(smoke_dir / "execution.json"),
+                })
+                verified_report = inject_confirmed_probes_into_report(
+                    verified_report,
+                    [
+                        {
+                            "issue_id": smoke_id,
+                            "category": "l1_service_http_smoke",
+                            "files": smoke_files,
+                            "status": "CONFIRMED",
+                            "detail": str(s_before.get("detail") or s_detail),
+                            "entry": smoke_files[0] if smoke_files else "http:/v1/completions",
+                            "phase": "ingress",
+                        }
+                    ],
+                )
+                verified_by_id = {
+                    str(row.get("id") or "").strip(): row
+                    for row in (verified_report.get("issues") or [])
+                    if row.get("id")
+                }
+        except Exception as exc:  # noqa: BLE001
+            service_smoke_summary = {
+                "case_id": smoke_case_id,
+                "level": "L1",
+                "verdict": "ERROR",
+                "detail": str(exc)[-500:],
+            }
 
     for idx, issue in enumerate(issues, start=1):
         status = str(issue.get("status") or "").strip().lower()
@@ -1062,7 +1346,9 @@ def verify_report(
             continue
 
         issue_id = str(issue.get("id") or f"I{idx}").strip()
-        http_serve_available = bool(os.getenv("RSI_MOCK_SERVE_URL"))
+        http_serve_available = bool(os.getenv("RSI_MOCK_SERVE_URL")) or (
+            is_mock_exec and os.getenv("RSI_MOCK_HTTP_SERVE", "1") != "0"
+        )
         level_plan = select_verification_level(
             issue, triage_issue(issue), resolved_executor, http_serve_available=http_serve_available
         )
@@ -1108,55 +1394,17 @@ def verify_report(
             probe_source = "synthesized"
 
             def _run_probe_once(use_patch: bool, target_entry_arg: str | None = None) -> dict:
-                nonlocal remote_repo_synced
-                track_entry = target_entry_arg if parse_trackable_entry(target_entry_arg) else None
-                if resolved_executor == "remote_rsimock":
-                    if not remote_mock:
-                        raise RuntimeError("remote_rsimock executor requires --remote-mock")
-                    if not remote_repo_synced:
-                        ssh_host, _ = parse_remote_mock(remote_mock)
-                        _sync_repo_to_remote(
-                            ssh_host=ssh_host,
-                            target_repo=exec_repo,
-                            remote_host_repo_dir=f"{remote_workspace_host.rstrip('/')}/remote_repro/{remote_label}/repo",
-                        )
-                        remote_repo_synced = True
-                    return _execute_remote_rsimock(
-                        remote_mock=remote_mock,
-                        target_label=remote_label,
-                        case_id=case_id,
-                        case_script=script_path,
-                        fix_patch=patch_path if use_patch else None,
-                        remote_workspace_host=remote_workspace_host,
-                        remote_workspace_container=remote_workspace_container,
-                        target_entry=track_entry,
-                    )
-                if resolved_executor == "rsimock":
-                    default_pkgs = (
-                        Path("/workspace/rsi-mock/mock-runtime/mock_packages")
-                        if Path("/workspace/rsi-mock/mock-runtime/mock_packages").is_dir()
-                        else HERE.parent / "rsi-mock/mock-runtime/mock_packages"
-                    )
-                    default_hard = (
-                        Path("/workspace/rsi-mock/mock-hardening")
-                        if Path("/workspace/rsi-mock/mock-hardening").is_dir()
-                        else HERE.parent / "rsi-mock/mock-hardening"
-                    )
-                    return run_experiment(
-                        pr_id=case_id,
-                        pr_repo=exec_repo,
-                        case_script=script_path,
-                        fix_patch=patch_path if use_patch else None,
-                        mock_runtime_pkgs=mock_runtime_pkgs or default_pkgs,
-                        mock_hardening_root=mock_hardening_root or default_hard,
-                        vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
-                        target_entry=track_entry,
-                    )
-                return run_experiment(
-                    executor="local", pr_id=case_id, pr_repo=exec_repo,
-                    case_script=script_path,
-                    fix_patch=patch_path if use_patch else None,
-                    target_entry=track_entry,
+                is_http_mode = level_plan.get("execution_mode") == "rsimock_http"
+                track_entry = (
+                    None
+                    if is_http_mode
+                    else (target_entry_arg if parse_trackable_entry(target_entry_arg) else None)
+                )
+                return _dispatch_mock_or_local(
+                    case_id,
+                    script_path,
+                    patch_path if use_patch else None,
+                    track_entry,
                 )
 
             # Tier 1: Probe-Library-First — reuse a verified probe before asking LLM to synthesize
@@ -1303,15 +1551,102 @@ def verify_report(
                     except Exception:
                         pass
 
+        # Optional Stage-3 (L2 -> L1 Service-Level HTTP Traffic Escalation & Self-Healing Audit):
+        # When an L2 component probe CONFIRMS a defect in a runtime serving/scheduling/offload path,
+        # escalate once to a real `vllm serve` HTTP traffic probe to distinguish true service-level
+        # crashes/leaks (`L1_HTTP_CONFIRMED`) from local quirks self-healed by the outer engine loop
+        # (`MITIGATED_AT_SERVICE_LEVEL`).
+        service_http_check: dict | None = None
+        if (
+            do_l1_escalate
+            and verdict == "CONFIRMED"
+            and (after_res is None or str((after_res or {}).get("status") or "").upper() == "NOT_TRIGGERED")
+            and level_plan.get("level") == "L2"
+            and level_plan.get("surface") != "config_budget"
+            and str(issue.get("phase") or "").strip().lower()
+            in ("ingress", "prefill", "decode", "kv_transfer", "cleanup", "cross_replica_sync", "async_step_handoff", "execution_mode_parity")
+        ):
+            if synth_fn is None:
+                synth_fn = _build_synthesizer(provider, model_name, reasoning_effort=reasoning_effort)
+            l1_case_id = f"{case_id}-l1-http"
+            l1_dir = cases_dir / l1_case_id
+            l1_dir.mkdir(parents=True, exist_ok=True)
+            l1_plan = {
+                **level_plan,
+                "level": "L1",
+                "required_levels": ["L1"],
+                "required_evidence": ["http_status"],
+                "entry": "http:/v1/completions",
+                "execution_mode": "rsimock_http",
+                "reason": "l2_confirmed_service_http_escalation",
+            }
+            l1_issue = {
+                **issue,
+                "_verification_plan": l1_plan,
+                "_l1_service_escalation": {
+                    "l2_confirmed_detail": str((before_res or {}).get("detail") or note)[:1000],
+                    "l2_case_script": script_path.read_text(encoding="utf-8")[-4000:] if script_path.is_file() else "",
+                    "instruction": (
+                        "Verify whether this L2-confirmed defect actually manifests at the live `vllm serve` "
+                        "HTTP `/v1/completions` service level (or graceful SIGTERM shutdown) using "
+                        "`rsi_mock.http_traffic_harness.serve_and_drive_traffic`. Return `status='NOT_TRIGGERED'` "
+                        "if the outer live `vllm serve` engine loop self-heals or prevents the symptom."
+                    ),
+                },
+            }
+            try:
+                l1_art = synth_fn(l1_issue, _extract_issue_snippets(exec_repo, issue), None)
+                l1_script = l1_dir / "case_script.py"
+                l1_script.write_bytes(str(l1_art["case_script"]).replace("\r\n", "\n").encode("utf-8"))
+                use_existing_patch = patch_path if (patch_path.is_file() and patch_path.stat().st_size > 0) else None
+                l1_exec = _dispatch_mock_or_local(l1_case_id, l1_script, use_existing_patch, None)
+                (l1_dir / "execution.json").write_text(
+                    json.dumps(l1_exec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                l1_b = l1_exec.get("before_fix") or {}
+                l1_b_st = str(l1_b.get("status") or "").upper()
+                if l1_b_st == "CONFIRMED" and l1_b.get("http_status") is not None:
+                    service_http_check = {
+                        "case_id": l1_case_id,
+                        "service_level_verdict": "L1_HTTP_CONFIRMED",
+                        "http_status": l1_b.get("http_status"),
+                        "detail": l1_b.get("detail"),
+                    }
+                elif l1_b_st == "NOT_TRIGGERED" and l1_b.get("http_status") is not None:
+                    service_http_check = {
+                        "case_id": l1_case_id,
+                        "service_level_verdict": "MITIGATED_AT_SERVICE_LEVEL",
+                        "http_status": l1_b.get("http_status"),
+                        "detail": l1_b.get("detail"),
+                    }
+            except Exception as exc:  # noqa: BLE001
+                service_http_check = {
+                    "case_id": l1_case_id,
+                    "service_level_verdict": "L1_HTTP_INCONCLUSIVE",
+                    "detail": str(exc)[-400:],
+                }
+
         # Annotate copy of report so benchmark_suite.py can distinguish EXTRA_REAL_BUG vs FALSE_POSITIVE
         v_issue = verified_by_id.get(issue_id)
         if v_issue is not None:
             v_issue.pop("verified_real_bug", None)
+            v_issue.pop("service_level_verdict", None)
+            v_issue.pop("service_mitigated", None)
             v_issue["runtime_verdict"] = verdict
             v_issue["runtime_note"] = note
+            if service_http_check is not None:
+                sv = service_http_check.get("service_level_verdict")
+                v_issue["service_level_verdict"] = sv
+                if sv == "MITIGATED_AT_SERVICE_LEVEL":
+                    v_issue["service_mitigated"] = True
+                    v_issue["runtime_note"] = _sanitize_tsv(
+                        f"{note} [L1 HTTP service check: mitigated/self-healed under live vllm serve traffic]",
+                        max_len=240,
+                    )
             if verdict == "CONFIRMED" and (after_res or {}).get("status") == "NOT_TRIGGERED":
                 v_issue["verified_real_bug"] = True
                 is_pr_report = bool(verified_report.get("pr_metadata") or "pr_verdict" in verified_report)
+                is_mitigated = bool(v_issue.get("service_mitigated"))
                 if is_pr_report:
                     attr = v_issue.get("attribution")
                     if attr in ("introduced_by_pr", "amplified_by_pr"):
@@ -1321,11 +1656,18 @@ def verify_report(
                         if not isinstance(verdict_obj, dict):
                             verdict_obj = {}
                             verified_report["pr_verdict"] = verdict_obj
-                        verdict_obj["decision"] = "REQUEST_CHANGES"
                         blocking = list(verdict_obj.get("blocking_issue_ids") or [])
-                        if issue_id not in blocking:
-                            blocking.append(issue_id)
-                        verdict_obj["blocking_issue_ids"] = blocking
+                        if is_mitigated:
+                            if issue_id in blocking:
+                                blocking.remove(issue_id)
+                            verdict_obj["blocking_issue_ids"] = blocking
+                            if not blocking:
+                                verdict_obj["decision"] = "APPROVE"
+                        else:
+                            verdict_obj["decision"] = "REQUEST_CHANGES"
+                            if issue_id not in blocking:
+                                blocking.append(issue_id)
+                            verdict_obj["blocking_issue_ids"] = blocking
                     elif attr == "pre_existing":
                         if str(v_issue.get("status") or "").lower() != "supported":
                             v_issue["status"] = "supported"
@@ -1368,6 +1710,7 @@ def verify_report(
             "after_fix": after_res,
             "gate_path": gate_path,
             "evidence_path": str(case_dir / "execution.json") if before_res is not None else None,
+            **({"service_http_check": service_http_check} if service_http_check is not None else {}),
         })
 
     # Mock-First active probing: when enabled and passive triage yielded 0 CONFIRMED issues
@@ -1793,6 +2136,7 @@ def verify_report(
         "unreachable_ids": unreachable_ids,
         "inconclusive_ids": inconclusive_ids,
         "results": results,
+        **({"service_smoke": service_smoke_summary} if service_smoke_summary is not None else {}),
     }
     summary_path = out_dir / "repro_summary.json"
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1821,6 +2165,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mock-runtime-pkgs", type=Path)
     parser.add_argument("--mock-hardening-root", type=Path)
     parser.add_argument("--vllm-src", type=Path)
+    parser.add_argument("--scenario", help="Optional deployment/launch command text (e.g. `vllm serve ...`) for L1 service smoke verification")
     args = parser.parse_args(argv)
 
     summary = verify_report(
@@ -1844,6 +2189,7 @@ def main(argv: list[str] | None = None) -> int:
         mock_runtime_pkgs=args.mock_runtime_pkgs,
         mock_hardening_root=args.mock_hardening_root,
         vllm_src=args.vllm_src,
+        scenario=args.scenario,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

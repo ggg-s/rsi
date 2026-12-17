@@ -279,6 +279,7 @@ def run_inner_loop(
             mock_runtime_pkgs=mock_runtime_pkgs,
             mock_hardening_root=mock_hardening_root,
             vllm_src=vllm_src,
+            scenario=scenario,
         )
         if repro.get("env_down"):
             rounds.append({"iteration": iteration, "baseline_report": str(baseline_report),

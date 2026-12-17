@@ -550,7 +550,154 @@ class AutoReproTests(unittest.TestCase):
                     auto_repro._build_synthesizer("chat", "deepseek-flash", reasoning_effort="high")
                     self.assertEqual(mock_chat.call_args.kwargs.get("reasoning_effort"), "high")
 
+    def test_l1_service_http_smoke_and_l2_escalation_mitigation(self) -> None:
+        from unittest.mock import patch
 
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "vllm_ascend_repo"
+            (repo / "vllm_ascend" / "models" / "deepseek_v4").mkdir(parents=True)
+            (repo / "vllm_ascend" / "models" / "deepseek_v4" / "indexer.py").write_text(
+                "def get_spec(bs):\n    return {32: 32}[bs]\n", encoding="utf-8"
+            )
+            (repo / "vllm_ascend" / "core").mkdir(parents=True)
+            (repo / "vllm_ascend" / "core" / "sched.py").write_text(
+                "def step(x):\n    return x\n", encoding="utf-8"
+            )
+
+            report_path = root / "report.json"
+            report_path.write_text(
+                json.dumps(
+                    {
+                        "commit": None,
+                        "pr_verdict": {"decision": "REQUEST_CHANGES", "blocking_issue_ids": ["I1", "I2"]},
+                        "issues": [
+                            {
+                                "id": "I1",
+                                "phase": "kv_transfer",
+                                "status": "supported",
+                                "attribution": "introduced_by_pr",
+                                "question": "kv offload shutdown skips NPUDmaCopyBackend.shutdown",
+                                "evidence": [{"repo": "target", "path": "vllm_ascend/core/sched.py"}],
+                            },
+                            {
+                                "id": "I2",
+                                "phase": "decode",
+                                "status": "supported",
+                                "attribution": "introduced_by_pr",
+                                "question": "empty speculative output omits finished_requests",
+                                "evidence": [{"repo": "target", "path": "vllm_ascend/core/sched.py"}],
+                            },
+                            {
+                                "id": "I3",
+                                "phase": "ingress",
+                                "status": "supported",
+                                "attribution": "introduced_by_pr",
+                                "question": "router X-data-parallel-rank header causes 500 on /v1/completions",
+                                "verification_hint": {"surface": "http_routing", "required_levels": ["L1"]},
+                                "evidence": [{"repo": "target", "path": "vllm_ascend/core/sched.py"}],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def fake_synth(issue: dict, _snippets: list[dict], _prev_err: str | None) -> dict:
+                return {
+                    "case_script": "def run_e2e(phase):\n    return {'status': 'NOT_TRIGGERED', 'http_status': 200}\n",
+                    "fix_edits": [
+                        {"path": "vllm_ascend/core/sched.py", "target": "return x", "replacement": "return x + 0"}
+                    ],
+                    "entry": "vllm_ascend.core.sched.step",
+                }
+
+            def fake_remote_exec(*, case_id: str, target_entry: str | None = None, **_kw) -> dict:
+                # Child-process L1 HTTP probes MUST NOT pass parent-process sys.setprofile target_entry
+                if "s1-http-smoke" in case_id or "l1-http" in case_id or case_id.endswith("-i3"):
+                    self.assertIsNone(target_entry)
+                if "s1-http-smoke" in case_id:
+                    return {
+                        "schema": "rsi.execution/v1",
+                        "pr_id": case_id,
+                        "before_fix": {
+                            "status": "CONFIRMED",
+                            "http_status": 503,
+                            "detail": "vllm serve failed to start before /health=200: KeyError: 2",
+                            "observed": {
+                                "log_tail": 'File "/workspace/repo/vllm_ascend/models/deepseek_v4/indexer.py", line 2\nKeyError: 2'
+                            },
+                        },
+                        "after_fix": None,
+                    }
+                if case_id.endswith("-i1-l1-http"):
+                    return {
+                        "schema": "rsi.execution/v1",
+                        "pr_id": case_id,
+                        "before_fix": {"status": "CONFIRMED", "http_status": 500, "detail": "EngineDeadError HTTP 500"},
+                        "after_fix": {"status": "NOT_TRIGGERED", "http_status": 200, "detail": "all 200"},
+                    }
+                if case_id.endswith("-i2-l1-http"):
+                    # Outer DP wave loop self-healed I2 under live HTTP traffic!
+                    return {
+                        "schema": "rsi.execution/v1",
+                        "pr_id": case_id,
+                        "before_fix": {"status": "NOT_TRIGGERED", "http_status": 200, "detail": "3:3 balanced in DP wave"},
+                        "after_fix": {"status": "NOT_TRIGGERED", "http_status": 200, "detail": "3:3 balanced"},
+                    }
+                return {
+                    "schema": "rsi.execution/v1",
+                    "pr_id": case_id,
+                    "before_fix": {
+                        "status": "CONFIRMED",
+                        "http_status": 500,
+                        "detail": "reproduced",
+                        **({"target_entry_checked": target_entry, "target_entry_hits": 1} if target_entry else {}),
+                    },
+                    "after_fix": {
+                        "status": "NOT_TRIGGERED",
+                        "http_status": 200,
+                        "detail": "cleared",
+                        **({"target_entry_checked": target_entry, "target_entry_hits": 1} if target_entry else {}),
+                    },
+                }
+
+            with patch.object(auto_repro, "_check_remote_container_health", return_value={"healthy": True}), \
+                    patch.object(auto_repro, "_sync_repo_to_remote"), \
+                    patch.object(auto_repro, "_execute_remote_rsimock", side_effect=fake_remote_exec):
+                summary = auto_repro.verify_report(
+                    report_path=report_path,
+                    target_repo=repo,
+                    out_dir=root / "out",
+                    target_name="pr3",
+                    executor="remote_rsimock",
+                    remote_mock="server182:gq-vllm-backup",
+                    synthesizer=fake_synth,
+                    scenario="export VLLM_USE_SIMPLE_KV_OFFLOAD=1\nvllm serve /mnt/dsv4 --block-size 32 --kv-offloading-backend native",
+                    service_http_smoke=True,
+                    escalate_service_http=True,
+                    probe_lib_dir=root / "empty_probes",
+                    register_probes=False,
+                )
+
+            # 1. Stage-0 S1 L1 HTTP smoke gate ran and confirmed startup crash
+            self.assertEqual(summary["service_smoke"]["verdict"], "CONFIRMED")
+            self.assertIn("S1", summary["confirmed_ids"])
+            # 2. Direct L1 issue I3 ran via self-managed rsimock_http WITHOUT RSI_MOCK_SERVE_URL env var!
+            self.assertIn("I3", summary["confirmed_ids"])
+            # 3. Verify L2->L1 escalation verdicts in report_verified.json
+            verified = json.loads(Path(summary["verified_report"]).read_text(encoding="utf-8"))
+            by_id = {row["id"]: row for row in verified["issues"]}
+            self.assertEqual(by_id["I1"]["service_level_verdict"], "L1_HTTP_CONFIRMED")
+            self.assertEqual(by_id["I2"]["service_level_verdict"], "MITIGATED_AT_SERVICE_LEVEL")
+            self.assertTrue(by_id["I2"]["service_mitigated"])
+            # I2 was mitigated at service level -> removed from blocking_issue_ids, while I1, I3, S1 remain blocking!
+            blocking = verified["pr_verdict"]["blocking_issue_ids"]
+            self.assertNotIn("I2", blocking)
+            self.assertIn("I1", blocking)
+            self.assertIn("I3", blocking)
+            self.assertIn("S1", blocking)
+            self.assertEqual(by_id["S1"]["evidence"][0]["path"], "vllm_ascend/models/deepseek_v4/indexer.py")
 
 
 if __name__ == "__main__":

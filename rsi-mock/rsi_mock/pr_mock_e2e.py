@@ -259,6 +259,20 @@ with open({str(result_file)!r}, "w", encoding="utf-8") as _f:
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
     env.setdefault("MOCK_TRITON_CONTRACT_GUARD", "1")
     env.setdefault("MOCK_KERNEL_HOSTCHECK", "1")
+    opp_dir = mock_runtime_pkgs / "fake_cann_toolkit"
+    if opp_dir.is_dir():
+        env.setdefault("ASCEND_OPP_PATH", str(opp_dir))
+    py_entries = [str(mock_runtime_pkgs), str(mock_hardening_root), str(pr_repo)]
+    if vllm_src is not None:
+        py_entries.append(str(vllm_src))
+    py_entries.append(str(MOCK_ROOT))
+    existing_py = env.get("PYTHONPATH", "")
+    full_py = os.pathsep.join(py_entries + ([existing_py] if existing_py else []))
+    env["PYTHONPATH"] = full_py
+    env["RSI_E2E_PYTHONPATH"] = full_py
+    env["RSI_E2E_PR_REPO"] = str(pr_repo)
+    if vllm_src is not None:
+        env["RSI_E2E_VLLM_SRC"] = str(vllm_src)
     # Expose fake_libtorch_npu / fake_libacl_rt / fake_libhccl / vllm_ascend_C_meta to the dynamic linker
     so_dirs = [
         str(p)

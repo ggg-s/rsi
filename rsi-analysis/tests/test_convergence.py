@@ -123,6 +123,35 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual([e["record"] for e in report["recovery_log"]], [bad, fake])
         self.assertEqual(len({e["id"] for e in report["pending_corrections"]}), 2)
 
+    def test_natural_convergence_restores_finished_checkpoint_without_new_calls(self):
+        checkpoint = self.root / "finished.json"
+        finish = {"coverage_review": [{"phase": ph, "observation": "Reviewed"} for ph in LIFECYCLE_PHASES]}
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        initial, _ = self.run_agent(iter([self.read, {"coverage": checked, "finish": finish}]),
+                                    checkpoint=checkpoint)
+        self.assertEqual(initial["run_limits"]["seconds"], None)
+        self.assertEqual(initial["run_limits"]["model_calls"], None)
+        result, prompts = self.run_agent(iter([]), checkpoint=checkpoint, resume=True)
+        self.assertEqual(result["investigation_status"], "converged")
+        self.assertEqual(result["model_rounds"], initial["model_rounds"])
+        self.assertEqual(prompts, [])
+
+    def test_alternating_old_citations_is_not_progress(self):
+        rows = []
+        for index in range(30):
+            evidence = dict(self.citation, start=2 + index % 2)
+            rows.append({"coverage": [dict(self.coverage("ingress"), evidence=[evidence])]})
+        result, prompts = self.run_agent(iter([self.read, *rows]))
+        self.assertEqual(result["interruption_reason"], "no_new_state_or_tool_requests")
+        self.assertLess(len(prompts), len(rows))
+        self.assertEqual(result["analysis_stats"]["controller_errors"], 0)
+
+    def test_repeated_empty_search_stops_even_without_a_turn_limit(self):
+        replies = iter([{"calls": [{"tool": "search_code", "args": {"query": "missing_symbol"}}]}] * 40)
+        result, prompts = self.run_agent(replies)
+        self.assertEqual(result["interruption_reason"], "no_new_state_or_tool_requests")
+        self.assertLess(len(prompts), 40)
+
     def test_noise_cannot_hold_a_complete_ledger_in_a_repair_loop(self):
         checked = [self.coverage(phase) for phase in LIFECYCLE_PHASES]
         finish = {"coverage_review": [{"phase": ph, "observation": "Reviewed"} for ph in LIFECYCLE_PHASES]}

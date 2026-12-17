@@ -750,6 +750,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     item_repair_counts = Counter()
     assessment_focus = None
     seen_observations = {}
+    seen_decisions = set()
     scope_reviews = []
     allow_unreferenced_na = context.get("investigation_mode") == "pr_diff" or bool(context.get("changed_paths"))
     is_pr_diff = context.get("investigation_mode") == "pr_diff"
@@ -855,10 +856,14 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 if field == "issues" and identifier in resource_pending:
                     row["resource_pending"] = True
                 state[identifier] = row
+                if field == "issues" and participant and issue_claims is not None:
+                    issue_claims.publish(participant["shard_id"], row)
                 saved[field][identifier] = raw
         total_calls = prior["model_calls"]
         recent_inspections.extend(prior.get("recent_inspections", []))
         stalled_issues.update(prior.get("stalled_issues", []))
+        seen_decisions.update(prior.get("seen_decisions", []))
+        item_repair_counts.update(prior.get("item_repair_counts", {}))
         rotation = WorkRotation(prior.get("rotation"))
         work_history = prior.get("work_history", [])
         evidence_history = prior.get("evidence_history", {})
@@ -899,12 +904,14 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             repo = repositories[ref["read_id"].partition(":")[0]]
             cited_sites.add((repo.name, repo.reads[ref["read_id"]]["path"], ref["start"], ref["end"]))
 
-    def persist():
+    def persist(finish=None):
         if checkpoint is not None:
             write_checkpoint(checkpoint, {"version": 1, "snapshots": fingerprints, "scope": scope, **saved,
                 "model_calls": total_calls, "recovery_log": recovery_log,
                 "resource_pending": sorted(resource_pending),
                 "recent_inspections": list(recent_inspections), "stalled_issues": sorted(stalled_issues),
+                "finish": finish, "seen_decisions": sorted(seen_decisions),
+                "item_repair_counts": dict(item_repair_counts),
                 "rotation": rotation.snapshot(), "work_history": work_history,
                 "evidence_history": evidence_history, "observations": observations,
                 "item_feedback": item_feedback, "repair_focus": repair_focus, "repair_streak": repair_streak,
@@ -1032,6 +1039,12 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         return [{"phase": row["phase"], "observation": text_field(row.get("observation"), "final coverage observation")}
                 for row in final]
 
+    if (resume and prior.get("finish") is not None and not scope_reviews
+            and not any(item.get("update_errors") for item in item_feedback.values())):
+        # Revalidate saved decisions and closure against the pinned source.
+        # A completed sibling must not consume more model calls on restart.
+        review = complete(prior["finish"])
+        return result("converged", review=review)
     persist()
     while True:
         if call_limit is not None and calls >= call_limit:
@@ -1055,7 +1068,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 except ValueError:
                     pass
                 else:
-                    persist()
+                    persist({"coverage_review": review})
                     return result("converged", review=review)
             return result("interrupted", reason="no_new_state_or_tool_requests")
         if assessment_focus is not None:
@@ -1308,6 +1321,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                 clear_correction(field, key)
                                 registered_discovery |= discovery
                                 continue
+                        # Cycling through previously seen states or alternating
+                        # the same citations cannot keep an investigation alive.
+                        signature = observation_fingerprint([field, key, row["status"],
+                                                             sorted(new_evidence),
+                                                             (row.get("blocker") or {}).get("kind")])
+                        record_delta = record_delta and signature not in seen_decisions
+                        seen_decisions.add(signature)
                         # Preserve independent leads, but minting IDs on already
                         # cited sites cannot indefinitely reset the no-progress guard.
                         opening = field == "issues" and not previous and row["status"] == "open"
@@ -1435,7 +1455,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     )
                 else:
                     review = complete(action["finish"])
-                    persist()
+                    persist(action["finish"])
                     return result("converged", review=review)
             if not updates and not calls_requested:
                 raise ValueError("Return updates, source calls, or a final coverage review")

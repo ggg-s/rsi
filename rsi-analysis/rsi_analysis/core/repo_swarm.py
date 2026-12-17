@@ -1003,7 +1003,7 @@ def run_full_repo_blind_audit(
     max_files_per_shard: int = 10,
     workers: int = 0,
     max_turns_per_shard: int | None = None,
-    max_seconds_per_shard: int | None = 600,
+    max_seconds_per_shard: int | None = None,
     max_stagnant_rounds: int | None = None,
     max_followup_rounds: int = 1,
     max_handoffs_per_round: int = 3,

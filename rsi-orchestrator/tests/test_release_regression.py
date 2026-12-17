@@ -125,6 +125,11 @@ class ReleaseRegressionTests(unittest.TestCase):
             self.assertEqual(card["extra_issues"]["false_positives"], 0)
             with self.assertRaisesRegex(ValueError, "fresh"):
                 main("all")
+            self.assertEqual(main("all", "--resume")[0], 0)
+            with self.assertRaisesRegex(ValueError, "identical"):
+                main("all", "--resume", "--case-ids", "case-1")
+            with self.assertRaisesRegex(ValueError, "identical"):
+                main("all", "--resume", "--model", "different")
             _, subset = main("part", "--case-ids", "case-1")
             self.assertFalse(subset["complete_full_run"])
             self.assertIsNone(subset["core_metrics"]["false_positives"])
@@ -226,6 +231,24 @@ class ReleaseRegressionTests(unittest.TestCase):
             if verify:
                 mock.assert_called_once()
         return result
+
+    def test_pr_diff_default_has_no_fixed_deadline_and_resumes_checkpoint(self):
+        def run(resume):
+            proc = subprocess.CompletedProcess([], 1, "", "test")
+            with patch.object(exam, "_ensure_clean_intro_commit"), patch.object(
+                    exam.subprocess, "run", return_value=proc) as launch:
+                exam._run_one_case(dict(id="p", repo="vllm", label="positive", intro_sha="a"*40, base_sha="x"),
+                    clean_cache_root=self.root, full_cache_root=self.root, out_dir=self.root,
+                    provider="codex", model_name="fixture", max_turns=0, upstream_vllm=None,
+                    judge_gt=None, audit_extra=None, audit_extras_enabled=False, methods_store=self.root/"m.json",
+                    resume=resume)
+                self.assertIsNone(launch.call_args.kwargs.get("timeout"))
+                return launch.call_args.args[0]
+        cmd = run(False)
+        for flag in ("--max-turns", "--max-seconds", "--resume"):
+            self.assertNotIn(flag, cmd)
+        Path(cmd[cmd.index("--checkpoint") + 1]).touch()
+        self.assertIn("--resume", run(True))
 
     def test_partial_sibling_or_unrelated_format_error_keeps_hit_but_not_completion(self):
         for status in ("converged", "interrupted", "partial"):

@@ -145,16 +145,16 @@ def _read_diff(repo: Path, base_ref: str, head_ref: str, files: list[str] | None
 def _make_model(provider: str, model_name: str, reasoning_effort: str | None = None):
     if provider == "antigravity":
         from rsi_analysis.models.antigravity_model import AntigravityModel
-        return AntigravityModel(model_name, timeout=120, reasoning_effort=reasoning_effort)
+        return AntigravityModel(model_name, timeout=None, reasoning_effort=reasoning_effort)
     if provider == "codex":
         from rsi_analysis.models.codex_model import CodexModel
-        return CodexModel(model_name, timeout=120, reasoning_effort=reasoning_effort)
+        return CodexModel(model_name, timeout=None, reasoning_effort=reasoning_effort)
     from rsi_analysis.cli.main import ChatModel
     return ChatModel(
         os.getenv("RSI_MODEL_URL", ""),
         model_name or os.getenv("RSI_MODEL", ""),
         os.getenv("RSI_API_KEY"),
-        timeout=120,
+        timeout=None,
         reasoning_effort=reasoning_effort,
     )
 
@@ -396,9 +396,10 @@ def _validate_inventory(cases):
 
 
 def _run_inputs(args):
-    root = ANALYSIS_MAIN.parent
+    entrypoint = getattr(args, "analysis_main", ANALYSIS_MAIN)
+    root = entrypoint.parent
     package = root / "rsi_analysis" if (root / "rsi_analysis").exists() else root.parent
-    files = [ANALYSIS_MAIN] + sorted(p for p in package.rglob("*") if p.is_file() and p.suffix in (".py", ".md", ".json")
+    files = [entrypoint] + sorted(p for p in package.rglob("*") if p.is_file() and p.suffix in (".py", ".md", ".json")
                    and not set(p.relative_to(package).parts).intersection({".venv", ".git", "tests", "build", "dist"}))
     code = hashlib.sha256()
     for path in files:
@@ -433,6 +434,7 @@ def _run_one_case(
     executor: str = "auto",
     remote_mock: str | None = None,
     analysis_main: Path = ANALYSIS_MAIN,
+    resume: bool = False,
     reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     cid = case["id"]
@@ -478,23 +480,16 @@ def _run_one_case(
         cmd.extend(["--reasoning-effort", reasoning_effort])
     if max_turns > 0:
         cmd.extend(["--max-turns", str(max_turns)])
-    else:
-        cmd.extend(["--max-seconds", "1100"])
+    checkpoint = case_dir / "analysis.checkpoint.json"
+    cmd.extend(["--checkpoint", str(checkpoint)])
+    if resume and checkpoint.is_file():
+        cmd.append("--resume")
     if repo_name == "vllm-ascend" and upstream_vllm and upstream_vllm.is_dir():
         cmd.extend(["--upstream", str(upstream_vllm)])
 
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1500)
-    except subprocess.TimeoutExpired:
-        return {
-            "id": cid,
-            "repo": repo_name,
-            "label": case["label"],
-            "failure_mode": case.get("failure_mode", "NONE"),
-            "outcome": "ERROR",
-            "detail": "main.py timed out after 1500s",
-            "duration_s": round(time.time() - t0, 1),
-        }
+    # A whole-process deadline would discard the report of a progressing
+    # investigation, including work done by already converged shards.
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     log_path.write_text(proc.stderr or "", encoding="utf-8")
     if proc.returncode != 0 or not (proc.stdout or "").strip():
         return {
@@ -861,6 +856,7 @@ def run_pr_diff_suite(
     remote_mock: str | None = None,
     analysis_main: Path = ANALYSIS_MAIN,
     baseline_scorecard: Path | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     baseline = json.loads(baseline_scorecard.read_text(encoding="utf-8")) if baseline_scorecard else None
     args = argparse.Namespace(
@@ -879,6 +875,7 @@ def run_pr_diff_suite(
         upstream_vllm=upstream_vllm,
         no_extra_audit=no_extra_audit,
         case_ids=case_ids,
+        analysis_main=analysis_main,
     )
     if args.upstream_vllm and not args.upstream_vllm.is_dir():
         raise ValueError("Missing requested upstream checkout")
@@ -942,10 +939,16 @@ def run_pr_diff_suite(
         cases = [c for c in cases if c["id"] in wanted]
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    if any(args.out_dir.iterdir()):
-        raise ValueError("Use a fresh PR-Diff output directory to avoid mixing runs")
-    with (args.out_dir / "run_inputs.json").open("x", encoding="utf-8") as fh:
-        json.dump(inputs, fh, indent=2)
+    manifest = args.out_dir / "run_inputs.json"
+    identity = {**inputs, "selected_ids": sorted(case["id"] for case in cases)}
+    if resume:
+        if not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")) != identity:
+            raise ValueError("Resume requires identical PR-Diff inputs, analyzer and case selection")
+    else:
+        if any(args.out_dir.iterdir()):
+            raise ValueError("Use a fresh PR-Diff output directory to avoid mixing runs")
+        with manifest.open("x", encoding="utf-8") as fh:
+            json.dump(identity, fh, indent=2)
     judge_gt, audit_extra = _build_judges(
         args.judge_provider or args.provider,
         args.judge_model or args.model,
@@ -976,6 +979,8 @@ def run_pr_diff_suite(
     )
     if verify_mock:
         case_kwargs.update(verify_mock=True, executor=executor, remote_mock=remote_mock)
+    if resume:
+        case_kwargs["resume"] = True
     if analysis_main != ANALYSIS_MAIN:
         case_kwargs["analysis_main"] = analysis_main
     if args.reasoning_effort:
@@ -1164,7 +1169,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--judge-provider", default=None)
     parser.add_argument("--judge-model", default=None)
     parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--max-turns", type=int, default=0)
+    parser.add_argument("--max-turns", type=int, default=0,
+                        help="Optional analysis call limit. Zero uses natural convergence without a deadline.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume the same run from validated per-case and per-shard checkpoints")
     parser.add_argument("--clean-cache-root", type=Path, default=DEFAULT_CLEAN_CACHE)
     parser.add_argument("--full-cache-root", type=Path, default=DEFAULT_FULL_CACHE)
     parser.add_argument("--upstream-vllm", type=Path, default=None)
@@ -1191,6 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
         upstream_vllm=args.upstream_vllm,
         no_extra_audit=args.no_extra_audit,
         case_ids=args.case_ids,
+        resume=args.resume,
         verify_mock=args.verify_mock,
         executor=args.executor,
         remote_mock=args.remote_mock,

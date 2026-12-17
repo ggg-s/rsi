@@ -262,6 +262,25 @@ class PRReviewTests(unittest.TestCase):
             self.assertEqual(sorted(b for b,_ in budgets), [920]*4)
             self.assertCountEqual([p for _,paths in budgets for p in paths], [f"pkg/sub{i}/run.py" for i in range(5)])
 
+            class Model:
+                def respond(self, messages):
+                    raise KeyboardInterrupt
+
+            checkpoint = root / "run.json"
+            def run(workers=4, resume=False):
+                with open_repository(root) as repo:
+                    return analyze(repo, Model(), base="HEAD~1", workers=workers, enable_critic=False,
+                                   model_factory=Model, community=Community(enabled=False),
+                                   checkpoint=checkpoint, resume=resume)
+            first = run()
+            self.assertTrue(checkpoint.exists())
+            self.assertEqual(first["model_rounds"], 4)
+            (root / "run_shard_2.json").unlink()
+            resumed = run(resume=True)
+            self.assertEqual(sorted(s["rounds"] for s in resumed["pr_sharding"]["shards"]), [1, 2, 2, 2])
+            with self.assertRaisesRegex(ValueError, "shard plan"):
+                run(workers=3, resume=True)
+
     def test_pr_diff_unread_changed_runtime_file_gate_and_status(self):
         from rsi_analysis.core.convergence import _is_runtime_changed_path, investigate
         from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
