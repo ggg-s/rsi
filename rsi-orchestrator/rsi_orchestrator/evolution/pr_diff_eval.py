@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from rsi_analysis.inputs.pr_input import build_pr_verdict, effective_issue_status, effective_issues
 from rsi_orchestrator.paths_util import ANALYSIS_MAIN, RESOURCES_DIR
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -187,7 +188,7 @@ def _compact_issue(iss: dict[str, Any]) -> dict[str, Any]:
     ][:6]
     return {
         "id": str(iss.get("id") or ""),
-        "status": str(iss.get("status") or ""),
+        "status": effective_issue_status(iss),
         "attribution": str(iss.get("attribution") or ""),
         "question": str(iss.get("question") or "")[:300],
         "observation": str(iss.get("observation") or "")[:500],
@@ -342,6 +343,22 @@ def _build_judges(provider: str, model_name: str, cache_path: Path, reasoning_ef
     return judge_gt, audit_extra
 
 
+def _runtime_only(report):
+    """All static obligations were met. Only runtime evidence is outstanding."""
+    shard = report.get("pr_sharding") or {}
+    coverage = report.get("coverage") or []
+    if (report.get("investigation_status") != "converged" or report.get("pending_corrections")
+            or shard.get("coverage_gaps") or shard.get("unread_changed_paths")
+            or not coverage or any(c.get("status") not in ("checked", "not_applicable") for c in coverage)):
+        return False
+    remaining = [i for i in effective_issues(report) if i["status"] in ("open", "blocked")]
+    return bool(remaining) and all(
+        (i["status"] == "blocked" and (i.get("blocker") or {}).get("kind") == "runtime_evidence")
+        or (i["status"] == "open" and (i.get("critic_review") or {}).get("verdict") == "DOWNGRADE_NEEDS_VERIFY"
+            and not (i.get("critic_review") or {}).get("incomplete"))
+        for i in remaining)
+
+
 def _check_strict_gates(
     case: dict[str, Any],
     report: dict[str, Any],
@@ -350,7 +367,8 @@ def _check_strict_gates(
 ) -> dict[str, Any]:
     """Deterministic hard gates on matched issue(s): file-path anchor + PR attribution."""
     target_file = str(case.get("target_file") or "")
-    matches = [i for i in actionable if i.get("id") in matched_ids and i.get("status") == "supported"]
+    matches = [i for i in actionable if i.get("id") in matched_ids
+               and effective_issue_status(i) == "supported"]
     anchored = [i for i in matches if target_file and any(
         isinstance(ref, dict) and ref.get("path") == target_file and ref.get("repo", "target") == "target"
         for ref in i.get("evidence") or [])]
@@ -385,7 +403,9 @@ def _run_inputs(args):
     code = hashlib.sha256()
     for path in files:
         code.update(str(path.relative_to(package.parent)).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    upstream = _git(args.upstream_vllm, "rev-parse", "HEAD") if args.upstream_vllm else None
     return {"suite_sha256": hashlib.sha256(args.suite.read_bytes()).hexdigest(),
+            "upstream_head": upstream.stdout.strip() if upstream and not upstream.returncode else None,
             "analyzer_sha256": code.hexdigest(), "grader_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "methods_sha256": hashlib.sha256(args.methods_store.read_bytes()).hexdigest(),
             "model": f"{args.provider}:{args.model}",
@@ -487,13 +507,15 @@ def _run_one_case(
             "duration_s": round(time.time() - t0, 1),
         }
     report = json.loads(proc.stdout)
+    report_path.write_text(proc.stdout, encoding="utf-8")
     usage = (report.get("model_usage") or {}).get("current_run") or {}
     stats = report.get("analysis_stats") or {}
     t_errs = int(stats.get("transport_errors") or 0)
     m_rounds = int(report.get("model_rounds") or 0)
-    if (int(usage.get("total_tokens") or 0) == 0 and t_errs > 0) or (
+    transport_failed = (int(usage.get("total_tokens") or 0) == 0 and t_errs > 0) or (
         report.get("investigation_status") == "interrupted" and t_errs >= max(3, m_rounds // 2)
-    ):
+    )
+    if transport_failed and not any(i["status"] in ("supported", "blocked") for i in effective_issues(report)):
         return {
             "id": cid,
             "repo": repo_name,
@@ -503,15 +525,12 @@ def _run_one_case(
             "detail": f"transport_error_interrupted (transport_errors={t_errs}/{m_rounds})",
             "duration_s": round(time.time() - t0, 1),
         }
-    report_path.write_text(proc.stdout, encoding="utf-8")
-
     comparison = report.get("comparison") or {}
     critic = report.get("critic_summary") or {}
     decision = (report.get("pr_verdict") or {}).get("decision")
     if (report.get("commit", case["intro_sha"]) != case["intro_sha"]
             or (report.get("snapshots") or {}).get("target", case["intro_sha"]) != case["intro_sha"]
-            or report.get("investigation_status") != "converged"
-            or report.get("pending_corrections")
+            or report.get("investigation_status") not in ("converged", "partial", "interrupted")
             or report.get("review_status") not in ("complete", "partial")
             or comparison.get("target_commit") != case["intro_sha"]
             or comparison.get("requested_ref") != case["base_sha"]
@@ -519,6 +538,19 @@ def _run_one_case(
         return {"id": cid, "repo": repo_name, "label": case["label"],
                 "failure_mode": case.get("failure_mode", "NONE"), "outcome": "ERROR",
                 "detail": "Incomplete review or mismatched revision", "duration_s": round(time.time() - t0, 1)}
+
+    # A partial review can contain independently decidable findings. It cannot
+    # prove absence, count as complete or be used to release an evolution.
+    if transport_failed:
+        report["investigation_status"] = "interrupted"
+    if report.get("investigation_status") != "converged" or report.get("pending_corrections"):
+        report["review_status"] = "partial"
+        if report.get("investigation_status") != "converged" and not any(
+                i["status"] in ("supported", "blocked") for i in effective_issues(report)):
+            return {"id": cid, "repo": repo_name, "label": case["label"],
+                    "failure_mode": case.get("failure_mode", "NONE"), "outcome": "ERROR",
+                    "detail": "Incomplete review without a decidable finding", "report_path": str(report_path),
+                    "duration_s": round(time.time() - t0, 1)}
 
     # If investigation converged cleanly but Stage-3 Critic had a batch error/unreviewed items,
     # attempt one standalone Critic recovery pass instead of discarding the converged static report.
@@ -544,39 +576,33 @@ def _run_one_case(
             critic = report.get("critic_summary") or {}
             if not critic.get("error") and not critic.get("unreviewed"):
                 sharding = report.get("pr_sharding") or {}
-                if (not sharding.get("coverage_gaps") and not sharding.get("unread_changed_paths")
-                        and not any(i.get("status") in ("blocked", "open") for i in report.get("issues") or [])
+                if (report.get("investigation_status") == "converged" and not report.get("pending_corrections")
+                        and not sharding.get("coverage_gaps") and not sharding.get("unread_changed_paths")
+                        and not any(i["status"] in ("blocked", "open") for i in effective_issues(report))
                         and all(c.get("status") in ("checked", "not_applicable") for c in report.get("coverage") or [])):
                     report["review_status"] = "complete"
-                from rsi_analysis.inputs.pr_input import build_pr_verdict
                 report["pr_verdict"] = build_pr_verdict(report)
                 report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         except Exception as c_exc:
             print(f"[WARN] {cid}: standalone Critic recovery failed: {c_exc}", file=sys.stderr, flush=True)
             critic = report.get("critic_summary") or {}
 
-    critic_incomplete = bool(critic.get("error") or critic.get("unreviewed"))
+    critic_incomplete = bool(critic.get("error") or critic.get("unreviewed") or report.get("critic_status") == "partial")
     critic_meta: dict[str, Any] = {
         "critic_status": "partial" if critic_incomplete else "complete",
         **({"critic_error": str(critic.get("error") or f"unreviewed={critic.get('unreviewed')}")[:240]}
            if critic_incomplete else {}),
     }
 
-    def _keep_after_critic(issue_row: dict[str, Any]) -> bool:
-        crev = issue_row.get("critic_review") or {}
-        verdict = crev.get("verdict")
-        if verdict == "DUPLICATE":
-            return False
-        if verdict == "DOWNGRADE_NEEDS_VERIFY" and not crev.get("incomplete"):
-            return False
-        return True
-
-    issues = [i for i in report.get("issues") or [] if _keep_after_critic(i)]
+    issues = list(effective_issues(report))
+    runtime_only = _runtime_only(report)
+    if runtime_only:
+        report["review_status"] = "partial"
     mock_verify_status = "not_requested"
     mock_verify_error: str | None = None
     mock_repro_summary: dict[str, Any] | None = None
     if verify_mock:
-        if any(str(i.get("status") or "").lower() in ("supported", "blocked") for i in issues):
+        if any(i["status"] in ("supported", "blocked", "open") for i in issues):
             try:
                 from rsi_orchestrator.verification.auto_repro import verify_report
                 repro = verify_report(
@@ -612,7 +638,7 @@ def _run_one_case(
                         missing_attr_ids = [
                             str(row.get("id") or "")
                             for row in (v_rep.get("issues") or [])
-                            if str(row.get("status") or "").lower() == "supported" and not row.get("attribution")
+                            if effective_issue_status(row) == "supported" and not row.get("attribution")
                         ]
                         if missing_attr_ids:
                             print(
@@ -622,26 +648,9 @@ def _run_one_case(
                                 flush=True,
                             )
                             mock_repro_summary["missing_attribution_ids"] = missing_attr_ids
-                        try:
-                            from rsi_analysis.inputs.pr_input import build_pr_verdict
-                            # Only pass properly attributed supported issues as blocking when recomputing PR verdict
-                            strict_issues = [
-                                row
-                                for row in (v_rep.get("issues") or [])
-                                if not (
-                                    str(row.get("status") or "").lower() == "supported"
-                                    and row.get("attribution") not in ("introduced_by_pr", "amplified_by_pr", "pre_existing")
-                                )
-                            ]
-                            v_rep["pr_verdict"] = build_pr_verdict({"issues": strict_issues})
-                        except Exception as verdict_exc:
-                            print(
-                                f"[WARN] {cid}: build_pr_verdict after mock verify failed: {verdict_exc}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                        report = v_rep
-                        issues = [i for i in report.get("issues") or [] if _keep_after_critic(i)]
+                        # Mock can update issues but cannot erase a partial static review.
+                        report = {**report, "issues": v_rep.get("issues", [])}
+                        issues = list(effective_issues(report))
             except Exception as exc:
                 mock_verify_status = "error"
                 mock_verify_error = f"{type(exc).__name__}: {exc}"[:400]
@@ -654,10 +663,17 @@ def _run_one_case(
         mock_meta["mock_verify_error"] = mock_verify_error
     if mock_repro_summary is not None:
         mock_meta["mock_repro_summary"] = mock_repro_summary
-    actionable = [i for i in issues if str(i.get("status") or "").lower() in ("supported", "blocked")]
-    supported = [i for i in issues if str(i.get("status") or "").lower() == "supported"]
-    blocked = [i for i in issues if str(i.get("status") or "").lower() == "blocked"]
-    pr_verdict = report.get("pr_verdict") or {}
+    mock_meta["runtime_only"] = runtime_only
+    mock_meta["pending_corrections_count"] = len(report.get("pending_corrections") or [])
+    actionable = [i for i in issues if i["status"] in ("supported", "blocked", "open")]
+    supported = [i for i in actionable if i["status"] == "supported"]
+    blocked = [i for i in actionable if i["status"] in ("blocked", "open")]
+    # Recompute blocking IDs so a stale pre-Critic REQUEST_CHANGES cannot
+    # transfer support (or a negative FP) to another finding.
+    valid = [i for i in issues if i["status"] != "supported" or
+             i.get("attribution") in ("introduced_by_pr", "amplified_by_pr", "pre_existing")]
+    pr_verdict = build_pr_verdict({**report, "issues": valid})
+    report["pr_verdict"] = pr_verdict
 
     if case["label"] == "positive":
         try:
@@ -787,7 +803,8 @@ def _run_one_case(
 def _case_complete(row):
     return (row.get("outcome") != "ERROR"
             and row.get("investigation_status", "converged") == "converged"
-            and row.get("review_status", "complete") == "complete"
+            and not row.get("pending_corrections_count")
+            and (row.get("review_status", "complete") == "complete" or row.get("runtime_only") is True)
             and row.get("critic_status", "complete") == "complete"
             and row.get("mock_verify_status") not in ("error", "env_down"))
 
@@ -796,15 +813,21 @@ def _retention_rate(card, baseline):
     """Compare identities, never aggregate gains. Display only, never a release credential."""
     if not baseline or not all(c.get("complete_selection") for c in (baseline, card)):
         return None
-    for name in ("suite_sha256", "grader_sha256", "judge", "verify_mock"):
-        value = card["inputs"].get(name)
-        if value is None or value != baseline.get("inputs", {}).get(name):
+    current, prior = card.get("inputs") or {}, baseline.get("inputs") or {}
+    for name in ("suite_sha256", "grader_sha256", "judge", "verify_mock", "model", "reasoning_effort",
+                 "upstream", "max_turns", "audit_extras", "methods_sha256", "upstream_head", "executor",
+                 "remote_mock", "workers"):
+        if name not in current or name not in prior or current[name] != prior[name]:
             return None
+    if not all(current[name] for name in ("suite_sha256", "grader_sha256", "judge", "model", "methods_sha256")):
+        return None
+    if current["upstream"] and not current["upstream_head"]:
+        return None
     identities = []
     hits = []
     for run in (baseline, card):
         rows = run.get("cases", [])
-        if not all(_case_complete(r) for r in rows):
+        if not all(_case_complete(r) and r.get("review_status", "complete") == "complete" for r in rows):
             return None
         identities.append({r["id"]: (r["repo"], r["label"]) for r in rows})
         if len(identities[-1]) != len(rows):
@@ -903,7 +926,7 @@ def run_pr_diff_suite(
                 flush=True,
             )
     inputs = _run_inputs(args)
-    inputs["verify_mock"] = bool(verify_mock)
+    inputs.update(verify_mock=bool(verify_mock), executor=executor, remote_mock=remote_mock, workers=workers)
     suite = json.loads(args.suite.read_text(encoding="utf-8"))
     cases = list(suite["cases"])
     inventory = _validate_inventory(cases)
@@ -1018,7 +1041,7 @@ def run_pr_diff_suite(
         }
 
     check_inputs = _run_inputs(args)
-    check_inputs["verify_mock"] = bool(verify_mock)
+    check_inputs.update(verify_mock=bool(verify_mock), executor=executor, remote_mock=remote_mock, workers=workers)
     unchanged = inputs == check_inputs
     mock_errors = [
         {"case_id": r["id"], "status": r.get("mock_verify_status"), "error": r.get("mock_verify_error")}
@@ -1036,6 +1059,7 @@ def run_pr_diff_suite(
     scorecard = {
         "inputs": inputs, "inputs_unchanged": unchanged, "expected_cases": len(inventory),
         "complete_selection": complete,
+        "reviews_complete": complete and all(r.get("review_status", "complete") == "complete" for r in results),
         "complete_full_run": complete and bool(pos and neg) and {r["id"] for r in results} == inventory,
         "suite": str(args.suite),
         "model": f"{args.provider}:{args.model}",

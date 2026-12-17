@@ -63,7 +63,7 @@ class AnalysisTests(unittest.TestCase):
         found = repo.search_code("token")
         self.assertTrue(found["truncated"])
         self.assertEqual([(hit["path"], hit["line"]) for hit in found["matches"]],
-                         [(path, line) for path in paths[:10] for line in (1, 2, 3)])
+                         [(path, line) for path in sorted(paths)[:10] for line in (1, 2, 3)])
         scoped = repo.find_references("token", prefix=paths[-1])
         self.assertFalse(scoped["truncated"])
         self.assertEqual([hit["line"] for hit in scoped["matches"]], [2, 3, 4])

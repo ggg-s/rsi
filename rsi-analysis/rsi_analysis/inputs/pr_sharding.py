@@ -216,6 +216,7 @@ def cluster_pr_paths(
         target = clusters[-1]
         target["name"] = f"{target['name']}+{smallest['name']}"
         target["paths"] = sorted(target["paths"] + smallest["paths"])
+        clusters.sort(key=lambda item: (-len(item["paths"]), item["name"]))
 
     return [
         {"shard_id": f"shard_{idx}", "subsystem": item["name"], "paths": item["paths"]}
@@ -375,7 +376,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
     counts = Counter(row.get("status") for row in merged_issues)
     first_rep = next((s["report"] for s in shard_reports if s["report"].get("commit")),
                      shard_reports[0]["report"] if shard_reports else {})
-    all_converged = not corrections and bool(shard_summaries) and all(
+    all_converged = bool(shard_summaries) and all(
         s["investigation_status"] == "converged" for s in shard_summaries)
     coverage_rows = [
         merged_coverage.get(phase, {"phase": phase, "owner": owners.get(phase), "status": "unexamined"})
@@ -384,7 +385,7 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
     gaps = [r["phase"] for r in coverage_rows if r.get("status") not in ("checked", "not_applicable")]
     unread = sorted({path for shard in shard_reports for path in shard.get("paths", [])
                      if path not in ((shard["report"].get("inspected_sources") or {}).get("target") or [])})
-    complete = (all_converged and not gaps and not unread and not counts["open"] and not counts["blocked"]
+    complete = (all_converged and not corrections and not gaps and not unread and not counts["open"] and not counts["blocked"]
                 and all(s["report"].get("review_status") != "partial" for s in shard_reports))
     report = {
         "commit": first_rep.get("commit"),

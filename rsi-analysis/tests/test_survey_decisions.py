@@ -44,7 +44,7 @@ class SurveyDecisionTests(unittest.TestCase):
         self.repo = opened.__enter__()
         self.addCleanup(opened.__exit__, None, None, None)
         self.sources = Sources(self.repo)
-        self.methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text())
+        self.methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text(encoding="utf-8"))
         self.snapshots = {"target": {"label": "generic-engine", "lifecycle_hints": {}}}
 
     def mapped(self, *, evidence=None):

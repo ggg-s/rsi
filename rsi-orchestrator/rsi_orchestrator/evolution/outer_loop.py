@@ -285,7 +285,8 @@ def run_goal_driven_outer_loop(
             "final_recall": float(final_sc.get("recall") or 0.0),
             "final_false_positives": int(final_sc.get("false_positives") or 0),
             **({"core_metrics": final_sc["core_metrics"]} if "core_metrics" in final_sc else {}),
-            "goal_achieved": (complete and full_run and float(final_sc.get("recall") or 0.0) >= target_recall
+            "goal_achieved": (complete and full_run and final_sc.get("reviews_complete", True)
+                              and float(final_sc.get("recall") or 0.0) >= target_recall
                               and not int(final_sc.get("false_positives") or 0)),
             "stop_reason": "eval_only_completed" if complete else "eval_only_incomplete",
             "scorecard_path": str(eval_out / "scorecard.json"),

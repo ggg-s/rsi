@@ -132,7 +132,7 @@ class InvestigationTests(unittest.TestCase):
                 + "        request.advance()\n" * 40
                 + "        if request.ready:\n            worker.submit(request.blocks)\n"
             )
-            methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text())
+            methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text(encoding="utf-8"))
             seen = []
             outer = self
 
@@ -193,7 +193,7 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(len(plan["stages"]), 6)
 
     def test_survey_followup_preserves_valid_reviews_but_accepts_explicit_retractions(self):
-        methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text())
+        methods = json.loads((Path(__file__).resolve().parent.parent / "rsi_analysis" / "resources" / "methods.json").read_text(encoding="utf-8"))
         for mode in ("invalid_citation", "retracted", "duplicate", "read_error", "budget"):
             with self.subTest(mode=mode):
                 attempts = []

@@ -249,7 +249,8 @@ def score_run(
     false_positives = [fid for fid in negative_set if fid in supported_ids]
 
     critic = report.get("critic_summary") or {}
-    incomplete = (report.get("critic_status") == "partial" or critic.get("unreviewed") or critic.get("error")
+    incomplete = (report.get("pending_corrections") or report.get("critic_status") == "partial"
+                  or critic.get("unreviewed") or critic.get("error")
                   or any((i.get("critic_review") or {}).get("incomplete") for i in issues))
     usage = (report.get("model_usage") or {}).get("current_run") or {}
     prompt_tokens = int(usage.get("prompt_tokens") or 0)

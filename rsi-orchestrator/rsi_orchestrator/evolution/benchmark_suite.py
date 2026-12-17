@@ -31,6 +31,7 @@ from pathlib import Path
 from rsi_orchestrator.paths_util import ANALYSIS_MAIN
 from rsi_orchestrator.paths_util import PROJECT_DIR, REPO_ROOT, RESOURCES_DIR
 
+from rsi_analysis.inputs.pr_input import effective_issues
 from rsi_analysis.inputs.pr_sharding import is_production_path, split_production_paths
 
 HERE = PROJECT_DIR
@@ -464,11 +465,9 @@ def grade_case_report(report: dict, case: dict, *, mechanism_judge=None) -> dict
     verdict = (report.get("pr_verdict") or {}).get("decision")
     expected = case.get("expected_decision", "REQUEST_CHANGES")
     stats = report.get("analysis_stats") or {}
-    issues = report.get("issues") or []
     pr_issues = [
-        i for i in issues
-        if i.get("status") == "supported" and i.get("attribution") != "pre_existing"
-        and (i.get("critic_review") or {}).get("verdict") not in ("DUPLICATE", "DOWNGRADE_NEEDS_VERIFY")
+        i for i in effective_issues(report)
+        if i["status"] == "supported" and i.get("attribution") != "pre_existing"
     ]
     gt = case.get("ground_truth") or {}
     overlap_files = set(gt.get("overlap_files") or [])
@@ -575,13 +574,15 @@ def grade_case_report(report: dict, case: dict, *, mechanism_judge=None) -> dict
     reviewed_phases = sorted({row["phase"] for row in report.get("coverage") or []
                               if row.get("phase") and row.get("status") in ("checked", "reviewed")
                               and row.get("evidence")})
+    review = "partial" if report.get("pending_corrections") else report.get("review_status", "complete")
     grade_out = {
         "reviewed_phases": reviewed_phases,
         "upstream_commit": snapshots.get("upstream"),
-        "review_status": report.get("review_status", "complete"),
+        "review_status": review,
         "critic_incomplete": bool(critic.get("error") or critic.get("unreviewed")),
         "snapshot_mismatch": mismatch,
-        "pinned_review": bool(heads and requested and not mismatch and report.get("review_status") == "complete"),
+        "pinned_review": bool(heads and requested and not mismatch and review == "complete"
+                              and report.get("review_status") == "complete"),
         "case_id": case["id"],
         "kind": case.get("kind"),
         "expected_decision": expected,

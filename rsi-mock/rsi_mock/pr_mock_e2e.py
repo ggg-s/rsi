@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -14,6 +15,22 @@ from pathlib import Path
 from rsi_mock.sglang_env_adapter import sglang_source_root
 
 MOCK_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _extended_windows_path(path: str) -> str:
+    """Keep the absolute snapshot root usable for descendants beyond MAX_PATH."""
+    path = ntpath.normpath(path)
+    if path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    if not ntpath.splitdrive(path)[0] or not ntpath.isabs(path):
+        raise ValueError("An absolute Windows snapshot path is required")
+    return "\\\\?\\" + path
+
+
+def snapshot_path(root: Path) -> Path:
+    return Path(_extended_windows_path(str(root.absolute()))) if os.name == "nt" else root
 
 
 def _activate_runtime(repo):
@@ -683,9 +700,11 @@ def run_experiment(
             fallback_vllm_src=vllm_src or Path("/vllm-workspace/vllm"),
         )
 
-    with tempfile.TemporaryDirectory(prefix="rsi_experiment_") as tmp:
+    # Windows needs the extended prefix during both copy and recursive cleanup.
+    tmp_parent = snapshot_path(Path(tempfile.gettempdir())) if os.name == "nt" else None
+    with tempfile.TemporaryDirectory(prefix="rsi_experiment_", dir=tmp_parent) as tmp:
         work_repo = Path(tmp) / "repo"
-        shutil.copytree(pr_repo, work_repo, ignore_dangling_symlinks=True,
+        shutil.copytree(snapshot_path(pr_repo), work_repo, ignore_dangling_symlinks=True,
                         ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".venv", "venv"))
 
         effective_vllm_src = Path(env_adapt["resolved_path"]) if env_adapt else None

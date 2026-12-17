@@ -494,7 +494,7 @@ def merge_blind_swarm_reports(
         })
 
     counts = Counter(str(i.get("status") or "") for i in merged_issues)
-    all_converged = not corrections and bool(shard_summaries) and all(s.get("investigation_status") == "converged" for s in shard_summaries)
+    all_converged = bool(shard_summaries) and all(s.get("investigation_status") == "converged" for s in shard_summaries)
     required = [*LIFECYCLE_PHASES, *(ph for ph in CROSS_CUTTING_PHASES if ph in owners)]
     coverage_rows = [
         merged_coverage.get(ph, {"phase": ph, "owner": owners.get(ph), "status": "unexamined"})
@@ -502,7 +502,7 @@ def merge_blind_swarm_reports(
     ]
     gaps = [r["phase"] for r in coverage_rows
             if r["status"] not in ("checked", "not_applicable") or not r.get("evidence")]
-    complete = all_converged and not gaps and not counts["open"] and not counts["blocked"]
+    complete = all_converged and not corrections and not gaps and not counts["open"] and not counts["blocked"]
     sources = {"target": inspected_target}
     if upstream:
         sources["upstream"] = inspected_upstream
@@ -869,6 +869,8 @@ def run_critic_pass(
     # post-review view for counts, pending work, findings, and PR blocking.
     rows = merged_report["issues"]
     for row in rows:
+        # A fresh Critic pass replaces its own prior derived status.
+        row.pop("effective_status", None)
         row["effective_status"] = effective_issue_status(row)
     counts = Counter(row["effective_status"] for row in rows)
     merged_report["issue_summary"] = {

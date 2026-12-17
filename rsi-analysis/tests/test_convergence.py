@@ -123,7 +123,37 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual([e["record"] for e in report["recovery_log"]], [bad, fake])
         self.assertEqual(len({e["id"] for e in report["pending_corrections"]}), 2)
 
-    def test_broken_envelope_survives_retry_and_blocks_finish_until_recovered(self):
+    def test_noise_cannot_hold_a_complete_ledger_in_a_repair_loop(self):
+        checked = [self.coverage(phase) for phase in LIFECYCLE_PHASES]
+        finish = {"coverage_review": [{"phase": ph, "observation": "Reviewed"} for ph in LIFECYCLE_PHASES]}
+        report, _ = self.run_agent(iter([self.read, {
+            "issues": [self.issue("I1", "ingress", "refuted"), {"question": "", "decision": "incomplete"}],
+            "coverage": checked, "finish": finish}]), 2)
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertEqual(report["review_status"], "partial")
+        self.assertEqual(report["issue_summary"]["refuted"], 1)
+        self.assertEqual(report["pending_corrections"][0]["record"]["question"], "")
+
+    def test_pr_shard_can_follow_a_foreign_issue_but_cannot_claim_coverage(self):
+        from rsi_analysis.core.convergence import investigate
+        from rsi_analysis.inputs.repository import Sources
+        phase = "decode"
+        issue = self.issue("I1", phase, "refuted")
+        class Model:
+            def respond(self, messages):
+                return json.dumps({"issues": [issue], "coverage": [self_coverage]})
+        self_coverage = self.coverage(phase)
+        with open_repository(self.source, kind="directory") as repo:
+            repo.read_file("engine.py", 1, 4)
+            report = investigate(Sources(repo), Model(), "", {
+                "scenario": None, "investigation_mode": "pr_diff", "active_phases": ["ingress"],
+                "shard_scope": {"shard_id": "A", "phase_owners": {"ingress": "A", phase: "B"}}},
+                lambda call: {}, call_limit=1)
+        self.assertEqual([i["phase"] for i in report["issues"]], [phase])
+        self.assertEqual(report["coverage"], [{"phase": "ingress", "status": "unexamined"}])
+        self.assertEqual([c["kind"] for c in report["pending_corrections"]], ["coverage"])
+
+    def test_broken_envelope_survives_retry_and_prevents_approval_until_recovered(self):
         checkpoint = self.root / "broken.json"
         broken = '{"issues":[{"hypothesis":"cancellation drops pending work","trigger":"cancel"'
         checked = [self.coverage(phase) for phase in LIFECYCLE_PHASES]

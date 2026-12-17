@@ -489,7 +489,12 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             and len(active_prod_paths) >= 5
             and model_factory is not None
         ):
-            clusters = cluster_pr_paths(active_prod_paths, max_clusters=6, deleted_paths=deleted_set)
+            # One wave per PR. Consolidate small subsystems before assigning ownership
+            # instead of halving every worker's budget for a single queued shard.
+            env_workers = os.environ.get("RSI_MAX_SHARD_WORKERS", "")
+            target_workers = int(workers or 0) or (int(env_workers) if env_workers.isdigit() else 0) or 4
+            clusters = cluster_pr_paths(active_prod_paths, max_clusters=max(1, min(6, target_workers)),
+                                        deleted_paths=deleted_set)
             if len(clusters) >= 2:
                 assign_pr_phases(clusters)
                 claims = IssueClaims()
@@ -540,19 +545,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                         )
                         return {**cluster, "report": s_rep}
 
-                env_workers = os.environ.get("RSI_MAX_SHARD_WORKERS")
-                if workers and int(workers) > 0:
-                    target_workers = int(workers)
-                elif env_workers and env_workers.isdigit() and int(env_workers) > 0:
-                    target_workers = int(env_workers)
-                else:
-                    target_workers = 4
-                max_shard_workers = max(1, min(len(clusters), target_workers))
+                max_shard_workers = len(clusters)
                 per_shard_seconds = max_seconds
-                if max_seconds and max_seconds > 0:
-                    waves = max(1, (len(clusters) + max_shard_workers - 1) // max_shard_workers)
-                    critic_reserve = min(180, max_seconds // 5) if enable_critic else 0
-                    per_shard_seconds = max(120, (max_seconds - critic_reserve) // waves)
+                if max_seconds and max_seconds > 0 and enable_critic:
+                    per_shard_seconds = max_seconds - min(180, max_seconds // 5)
                 with ThreadPoolExecutor(max_workers=max_shard_workers) as pool:
                     futures = [(c, pool.submit(_run_shard, c)) for c in clusters]
                     shard_results = []
@@ -787,8 +783,10 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         )
         if _shard_scope:
             converge_prompt += (
-                "\nPR ownership overrides generic lifecycle instructions. Only submit issues, coverage and "
-                "coverage_review for active_phases. Inspect your changed paths and trace each assigned phase "
+                "\nPR ownership overrides generic lifecycle instructions. Only submit coverage and "
+                "coverage_review for active_phases. Register and resolve concrete issues in their actual phase, "
+                "including those outside your assigned phases. This does not transfer coverage ownership. "
+                "Inspect your changed paths and trace each assigned phase "
                 "across shard_scope.boundary_paths as needed. Check outgoing edges at their producer. "
                 "Other owners handle their local phase. Consult peer_issues before opening an investigation. "
                 "Do not repeat a peer hypothesis. Report independent counterevidence with its source. "

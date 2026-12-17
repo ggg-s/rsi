@@ -161,7 +161,10 @@ class ReleaseRegressionTests(unittest.TestCase):
                 self.assertEqual(summary["stop_reason"], "eval_only_completed" if selected else "eval_only_incomplete")
 
     def test_retention_uses_strict_identities_and_comparable_runs_only(self):
-        inputs = dict(suite_sha256="suite", grader_sha256="grader", judge="judge", verify_mock=False)
+        inputs = dict(suite_sha256="suite", grader_sha256="grader", judge="judge", verify_mock=False,
+                      model="codex:model", reasoning_effort="medium", upstream="up", upstream_head="a"*40,
+                      max_turns=0, audit_extras=True, methods_sha256="methods", workers=2,
+                      executor="auto", remote_mock=None)
         def score(hits):
             return dict(complete_selection=True, inputs=inputs, cases=[
                 dict(id=k, repo="vllm", label="positive", strict_hit=k in hits, semantic_hit=True,
@@ -169,7 +172,11 @@ class ReleaseRegressionTests(unittest.TestCase):
         base, candidate = score("AB"), score("BC")
         self.assertEqual(exam._retention_rate(candidate, base), 0.5)
         self.assertIsNone(exam._retention_rate(candidate, score("")))
-        self.assertIsNone(exam._retention_rate(candidate, dict(base, inputs=dict(inputs, judge="other"))))
+        for key, value in (("judge", "other"), ("model", "other"), ("reasoning_effort", "high"),
+                           ("max_turns", 100), ("upstream", "other"), ("upstream_head", "b"*40),
+                           ("verify_mock", True), ("methods_sha256", "other"), ("workers", 5)):
+            with self.subTest(key=key):
+                self.assertIsNone(exam._retention_rate(candidate, dict(base, inputs={**inputs, key: value})))
         candidate["cases"][0]["critic_status"] = "partial"
         self.assertIsNone(exam._retention_rate(candidate, base))
 
@@ -197,6 +204,105 @@ class ReleaseRegressionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 guard.check_retention(dict(total_cases=1, cases=[row]),
                                       dict(total_cases=1, cases=[dict(improved, **change)]), require_gain=True)
+
+    def _grade_fixture(self, *, label="positive", changes=None, issue_changes=None, verify=False):
+        sha = "a" * 40
+        case = dict(id="sample", intro_sha=sha, base_sha=sha+"~1", repo="sglang", label=label, target_file="op.py")
+        issue = dict(id="A", status="supported", attribution="introduced_by_pr", question="consumer budget",
+                     evidence=[dict(path="op.py", repo="target", start=1, end=2)])
+        issue.update(issue_changes or {})
+        report = dict(commit=sha, snapshots={"target": sha}, investigation_status="converged",
+                      review_status="complete", comparison=dict(target_commit=sha, requested_ref=sha+"~1"),
+                      pr_verdict=dict(decision="REQUEST_CHANGES", blocking_issue_ids=["A"]),
+                      coverage=[dict(phase="decode", status="checked")], issues=[issue])
+        report.update(changes or {})
+        proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(report), stderr="")
+        with patch.object(exam, "_ensure_clean_intro_commit"), patch.object(exam.subprocess, "run", return_value=proc), \
+             patch.object(auto_repro, "verify_report", return_value={"confirmed_ids": []}) as mock:
+            result = exam._run_one_case(case, clean_cache_root=self.root, full_cache_root=self.root,
+                out_dir=self.root/"out", provider="chat", model_name="fixture", max_turns=0,
+                upstream_vllm=None, judge_gt=lambda c,r,a: {"verdict":"SAME_MECHANISM","matched_issue_ids":["A"]},
+                audit_extra=None, audit_extras_enabled=False, methods_store=self.root/"m.json", verify_mock=verify)
+            if verify:
+                mock.assert_called_once()
+        return result
+
+    def test_partial_sibling_or_unrelated_format_error_keeps_hit_but_not_completion(self):
+        for status in ("converged", "interrupted", "partial"):
+            with self.subTest(status=status):
+                result = self._grade_fixture(changes=dict(investigation_status=status, review_status="partial",
+                    pending_corrections=[dict(id="B", kind="issues", record="truncated")]), verify=True)
+                self.assertEqual(result["outcome"], "STRICT_HIT")
+                self.assertEqual(result["mock_verify_status"], "ok")
+                self.assertFalse(exam._case_complete(result))
+        disputed = self._grade_fixture(changes=dict(pending_corrections=[dict(id="A", kind="issues")]))
+        self.assertNotEqual(disputed["outcome"], "STRICT_HIT")
+        self.assertEqual(self._grade_fixture(changes=dict(commit="b"*40))["outcome"], "ERROR")
+
+    def test_transport_interruption_preserves_independent_evidence_only(self):
+        failure = dict(investigation_status="interrupted", analysis_stats=dict(transport_errors=4))
+        partial = self._grade_fixture(changes=failure)
+        self.assertEqual(partial["outcome"], "STRICT_HIT")
+        self.assertFalse(exam._case_complete(partial))
+        empty = self._grade_fixture(changes=dict(failure, issues=[]))
+        self.assertEqual(empty["outcome"], "ERROR")
+        disputed = self._grade_fixture(issue_changes={"countercheck": {"outcome": "unresolved"}})
+        self.assertNotEqual(disputed["outcome"], "STRICT_HIT")
+
+    def test_critic_status_applies_to_same_issue_and_negative_even_with_stale_verdict(self):
+        downgraded = dict(critic_review={"verdict":"DOWNGRADE_NEEDS_VERIFY"}, effective_status="open")
+        result = self._grade_fixture(label="negative", issue_changes=downgraded, verify=True)
+        self.assertEqual(result["fp_issue_ids"], [])
+        self.assertEqual(result["outcome"], "NEEDS_VERIFY")
+        self.assertEqual(self._grade_fixture(issue_changes=downgraded)["outcome"], "SEMANTIC_ONLY")
+        self.assertEqual(self._grade_fixture(issue_changes={"effective_status":"open"})["outcome"], "SEMANTIC_ONLY")
+        case = {"target_file":"op.py"}
+        issue = dict(id="A", status="supported", evidence=[{"path":"op.py"}], attribution="introduced_by_pr",
+                     runtime_verdict="CONFIRMED", **downgraded)
+        other = dict(id="B", status="supported", attribution="introduced_by_pr", evidence=[{"path":"op.py"}])
+        report = {"pr_verdict":{"decision":"REQUEST_CHANGES"}}
+        self.assertFalse(exam._check_strict_gates(case, report, [issue,other], ["A"])["strict_hit"])
+        issue["verified_real_bug"] = True
+        self.assertTrue(exam._check_strict_gates(case, report, [issue], ["A"])["strict_hit"])
+        issue["effective_status"] = "duplicate"
+        self.assertFalse(exam._check_strict_gates(case, report, [issue], ["A"])["strict_hit"])
+
+    def test_runtime_only_counts_as_executed_not_as_fully_reviewed(self):
+        runtime = dict(status="blocked", blocker=dict(kind="runtime_evidence"))
+        result = self._grade_fixture(label="negative", changes=dict(review_status="partial"), issue_changes=runtime)
+        self.assertTrue(exam._case_complete(result))
+        self.assertEqual(result["review_status"], "partial")
+        self.assertEqual(result["outcome"], "NEEDS_VERIFY")
+        for key, value in (("coverage", [{"status":"unexamined"}]), ("pr_sharding", {"unread_changed_paths":["x"]}),
+                           ("pending_corrections", [{"kind":"issues", "id":"B"}])):
+            bad = self._grade_fixture(changes={"review_status":"partial", key:value}, issue_changes=runtime)
+            self.assertFalse(exam._case_complete(bad))
+        self.assertFalse(exam._case_complete(dict(result, mock_verify_status="error")))
+
+    def test_long_snapshot_names_and_unc_prefix_preserve_containment(self):
+        import io, tarfile
+        import shutil
+        from rsi_mock.pr_mock_e2e import _extended_windows_path as prefix, snapshot_path
+        self.assertEqual(prefix(r"C:\tmp\snapshot"), "\\\\?\\C:\\tmp\\snapshot")
+        self.assertEqual(prefix(r"\\server\share\snapshot"), "\\\\?\\UNC\\server\\share\\snapshot")
+        self.assertEqual(prefix(prefix(r"C:\tmp")), prefix(r"C:\tmp"))
+        def archive(name):
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w") as tf:
+                info = tarfile.TarInfo(name)
+                info.size = 2
+                tf.addfile(info,io.BytesIO(b"{}"))
+            stream.seek(0)
+            return stream
+        dest = self.root/"snapshot"
+        dest.mkdir()
+        dest = snapshot_path(dest)
+        self.addCleanup(shutil.rmtree, dest)
+        name = "python/sglang/" + "triton-configs/"*10 + "x"*150 + ".json"
+        auto_repro._extract_git_tar_archive(archive(name), dest)
+        self.assertEqual((dest/name).read_bytes(), b"{}")
+        with self.assertRaises(ValueError):
+            auto_repro._extract_git_tar_archive(archive("../escape"), dest)
 
     def test_converged_partial_report_with_blocked_issue_is_graded_not_errored(self):
         sha = "a" * 40
@@ -334,7 +440,10 @@ class ReleaseRegressionTests(unittest.TestCase):
                 audit_extra=lambda c, r, i: {"verdict": "PLAUSIBLE_EDGE_CASE"},
                 audit_extras_enabled=False, methods_store=self.root / "m.json",
             )
-        self.assertEqual(res["outcome"], "STRICT_HIT")
+        # A matched mechanism survives, but the incomplete Critic did not approve it.
+        self.assertEqual(res["outcome"], "SEMANTIC_ONLY")
+        self.assertFalse(res["strict_hit"])
+        self.assertFalse(exam._case_complete(res))
         self.assertEqual(res["critic_status"], "partial")
         self.assertIn("Invalid Critic source request", res["critic_error"])
 

@@ -48,8 +48,9 @@ from rsi_orchestrator.verification.active_mock_probe import (
     inject_confirmed_probes_into_report,
 )
 from rsi_analysis.core.convergence import _unwrap_json_envelope
+from rsi_analysis.inputs.pr_input import effective_issue_status
 from rsi_orchestrator.verification.mock_bridge import MANIFEST_COLUMNS, _default_fingerprint, _sanitize_tsv
-from rsi_mock.pr_mock_e2e import run_experiment
+from rsi_mock.pr_mock_e2e import run_experiment, snapshot_path
 from rsi_mock.sglang_env_adapter import sglang_source_root
 from rsi_orchestrator.adjudication import _classify_verdict, _is_harness_noise
 from rsi_orchestrator.verification.planner import active_plan, manifest_entry, select_verification_level, triage_issue, verification_issues
@@ -935,8 +936,9 @@ def _verification_snapshot(report, target_repo, out_dir, head_sha):
         if any(not repo.commit.startswith(ref.lower()) for ref in refs):
             raise ValueError("Analysis and verification commits differ")
         # Unique destination avoids stale data and concurrent replacement of a running probe.
-        out_dir.mkdir(parents=True, exist_ok=True)
-        snap = Path(tempfile.mkdtemp(prefix="_pr_snapshot_", dir=out_dir))
+        snapshot_parent = snapshot_path(out_dir)
+        snapshot_parent.mkdir(parents=True, exist_ok=True)
+        snap = Path(tempfile.mkdtemp(prefix="_pr_snapshot_", dir=snapshot_parent))
         try:
             with tempfile.TemporaryFile() as archive:
                 subprocess.run(["git", "--no-replace-objects", "-C", repo.path, "archive", "--format=tar", repo.commit],
@@ -1304,6 +1306,7 @@ def verify_report(
         # Annotate copy of report so benchmark_suite.py can distinguish EXTRA_REAL_BUG vs FALSE_POSITIVE
         v_issue = verified_by_id.get(issue_id)
         if v_issue is not None:
+            v_issue.pop("verified_real_bug", None)
             v_issue["runtime_verdict"] = verdict
             v_issue["runtime_note"] = note
             if verdict == "CONFIRMED" and (after_res or {}).get("status") == "NOT_TRIGGERED":
@@ -1331,6 +1334,8 @@ def verify_report(
                 else:
                     if str(v_issue.get("status") or "").lower() != "supported":
                         v_issue["status"] = "supported"
+
+            v_issue["effective_status"] = effective_issue_status(v_issue)
 
         manifest_rows.append({
             "case_id": case_id,

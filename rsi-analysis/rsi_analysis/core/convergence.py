@@ -883,7 +883,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
     def result(status, review=None, reason=None):
         counts = Counter(row["status"] for row in issues.values())
         rows = [coverage.get(phase, {"phase": phase, "status": "unexamined"}) for phase in active_phases]
-        incomplete = any(row["status"] in ("blocked", "open", "unexamined") for row in rows)
+        incomplete = (any(row["status"] in ("blocked", "open", "unexamined") for row in rows)
+                      or any(item.get("update_errors") for item in item_feedback.values()))
         inspected = {name: sorted({row["path"] for row in repo.reads.values()}) for name, repo in repositories.items()}
         return {
             "commit": repositories["target"].commit,
@@ -943,8 +944,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 if entry.get("kind") == "issues"]
 
     def complete(arguments):
-        if pending_issues():
-            raise ValueError("Resubmit pending issues using their correction IDs before finishing")
+        # Rejected submissions are never decisions. Leave unresolved corrections in
+        # the report (partial review), but finish work on the accepted ledger.
         pending = [row["id"] for row in issues.values() if row["status"] == "open" and not row.get("handoff_phase")]
         unexamined = [phase for phase in active_phases
                       if phase not in coverage or coverage[phase]["status"] == "open"]
@@ -1003,14 +1004,17 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 phase in coverage and coverage[phase]["status"] != "open"
                 for phase in active_phases
             )
-            has_pending_errors = any(pending.get("update_errors") for pending in item_feedback.values())
-            if all_issues_decided and all_phases_accounted and not has_pending_errors and _has_symptom_explanation():
-                review = [
-                    {"phase": phase, "observation": coverage[phase]["observation"]}
-                    for phase in active_phases
-                ]
-                persist()
-                return result("converged", review=review)
+            if all_issues_decided and all_phases_accounted and _has_symptom_explanation():
+                try:
+                    review = complete({"coverage_review": [
+                        {"phase": phase, "observation": coverage[phase]["observation"]}
+                        for phase in active_phases
+                    ]})
+                except ValueError:
+                    pass
+                else:
+                    persist()
+                    return result("converged", review=review)
             return result("interrupted", reason="no_new_state_or_tool_requests")
         if assessment_focus is not None:
             pending_rows = coverage if assessment_focus["kind"] == "phase" else issues
@@ -1150,6 +1154,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             continue
 
         feedback = {"update_errors": list(item_feedback.get(memory_key, {}).get("update_errors", []))}
+        previous_errors = errors
         changed = False
         state_changed = False
         known_reads = {rid for repo in repositories.values() for rid in repo.reads}
@@ -1188,7 +1193,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         )
                         key = row["id"] if field == "issues" else row["phase"]
                         previous = state.get(key, {})
-                        if shard and row["phase"] not in active_phases:
+                        if shard and field == "coverage" and row["phase"] not in active_phases:
                             owner = shard["phase_owners"].get(row["phase"])
                             raise ValueError(f"{row['phase']} belongs to {owner}. Only update {active_phases}")
                         if swarm_task:
@@ -1331,7 +1336,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                         if key in ("kind", "id")}
             if "finish" in action:
                 if feedback.get("update_errors"):
-                    raise ValueError("Review the latest reads and correct update errors before completing")
+                    # Preserve the current turn too. A valid finish returns before
+                    # the normal end-of-round checkpoint and feedback update.
+                    item_feedback[memory_key] = {"update_errors": feedback["update_errors"]}
                 if calls_requested:
                     feedback["finish_deferred"] = (
                         "Executed the requested source calls first; review the returned results and submit finish "
@@ -1360,7 +1367,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     recovery_log.append({"round": total_calls, "record": content, "error": str(error)})
         work_entry["new_windows"] = sum(len(repo.reads) for repo in repositories.values()) - reads_before
         work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
-        has_validation_error = bool(feedback.get("error") or feedback.get("update_errors") or feedback.get("tool_errors"))
+        # Old rejections remain available for correction but do not consume
+        # another repair turn every time their owner is scheduled.
+        has_validation_error = (errors > previous_errors or
+                                (focus.get("mode") == "repair" and bool(feedback.get("update_errors"))))
         open_work_count = (
             sum(1 for row in issues.values() if row.get("status") == "open" and not row.get("handoff_phase"))
             + sum(1 for phase in active_phases if coverage.get(phase, {}).get("status", "open") == "open")
@@ -1387,7 +1397,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "reached its ceiling for an open issue, mark it blocked(kind='runtime_evidence') with a concrete dynamic "
                 "verification next_action, mark accounted phases checked, and submit finish."
             )
-        if not has_validation_error:
+        if not has_validation_error and not feedback.get("update_errors"):
             history.append([{"role": "assistant", "content": reply},
                             {"role": "user", "content": json.dumps(feedback, ensure_ascii=True)}])
         item_feedback[memory_key] = {key: value for key, value in feedback.items() if key != "results"}

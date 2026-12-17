@@ -237,6 +237,31 @@ class PRReviewTests(unittest.TestCase):
             self.assertEqual(report["review_status"], "partial")
             self.assertNotEqual(report["pr_verdict"]["decision"], "APPROVE")
 
+    def test_five_subsystems_share_four_workers_without_a_half_budget_wave(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), "-c", "user.name=Test",
+                    "-c", "user.email=test@example.com", *args], text=True).strip()
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "base")
+            for n in range(5):
+                directory = root / "pkg" / f"sub{n}"
+                directory.mkdir(parents=True)
+                (directory / "run.py").write_text("def run(): return 1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "five subsystems")
+            budgets = []
+            def inspect_budget(sources, model, prompt, context, inspect, **kw):
+                budgets.append((kw["max_seconds"], context["changed_paths"]))
+                return dict(issues=[], coverage=[], investigation_status="interrupted", review_status="partial")
+            with open_repository(root) as repo, patch("rsi_analysis.cli.main.investigate", side_effect=inspect_budget):
+                analyze(repo, object(), base="HEAD~1", max_seconds=1100, workers=4, enable_critic=True,
+                        model_factory=object, community=Community(enabled=False))
+            self.assertEqual(sorted(b for b,_ in budgets), [920]*4)
+            self.assertCountEqual([p for _,paths in budgets for p in paths], [f"pkg/sub{i}/run.py" for i in range(5)])
+
     def test_pr_diff_unread_changed_runtime_file_gate_and_status(self):
         from rsi_analysis.core.convergence import _is_runtime_changed_path, investigate
         from rsi_analysis.core.lifecycle import LIFECYCLE_PHASES
