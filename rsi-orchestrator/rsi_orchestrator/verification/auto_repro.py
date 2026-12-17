@@ -526,28 +526,74 @@ def _build_synthesizer(
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ])
-        parsed = json.loads(_unwrap_json_envelope(raw))
-        if not isinstance(parsed, dict):
-            raise ValueError("Synthesizer must return a JSON object")
-        if not isinstance(parsed.get("case_script"), str) or not parsed.get("case_script", "").strip():
-            s2_ctx = issue.get("_stage2_context") or {}
-            fallback_script = s2_ctx.get("stage1_case_script")
-            if isinstance(fallback_script, str) and fallback_script.strip():
-                parsed["case_script"] = fallback_script
-            else:
-                raise ValueError("Synthesizer must return a JSON object with a string 'case_script'")
-        return parsed
+        return _decode_synthesizer_reply(raw, issue)
 
     return _synthesize
 
 
-def _extract_json_object(raw: str) -> dict:
-    """Extract the trailing JSON object from stdout that may include SSH login banners."""
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        raise ValueError(f"No JSON object found in remote output: {raw[-600:]}")
-    return json.loads(raw[start : end + 1])
+_FENCED_PY_RE = re.compile(r"```(?:python|py)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL | re.IGNORECASE)
+_FENCED_DIFF_RE = re.compile(r"```(?:diff|patch)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL | re.IGNORECASE)
+
+
+def _decode_synthesizer_reply(raw: str, issue: dict) -> dict:
+    """Parse synthesizer output robustly: scan valid JSON objects first, falling back to fenced Python blocks."""
+    parsed: dict = {}
+    try:
+        parsed = _extract_json_object(
+            _unwrap_json_envelope(raw),
+            preferred_keys=("case_script", "fix_edits", "fix_patch", "entry"),
+        )
+    except ValueError:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    script = parsed.get("case_script")
+    if not isinstance(script, str) or not script.strip():
+        for m in _FENCED_PY_RE.finditer(raw or ""):
+            code = m.group(1).strip()
+            if "def run_e2e" in code:
+                parsed["case_script"] = code + "\n"
+                break
+    if (not isinstance(parsed.get("fix_patch"), str) or not parsed.get("fix_patch", "").strip()) and not parsed.get("fix_edits"):
+        for m in _FENCED_DIFF_RE.finditer(raw or ""):
+            diff_txt = m.group(1).strip()
+            if "--- " in diff_txt and "+++ " in diff_txt:
+                parsed["fix_patch"] = diff_txt + "\n"
+                break
+    if not isinstance(parsed.get("case_script"), str) or not parsed.get("case_script", "").strip():
+        s2_ctx = issue.get("_stage2_context") or {}
+        fallback_script = s2_ctx.get("stage1_case_script")
+        if isinstance(fallback_script, str) and fallback_script.strip():
+            parsed["case_script"] = fallback_script
+        else:
+            raise ValueError("Synthesizer must return a JSON object (or ```python block) with 'case_script'")
+    return parsed
+
+
+def _extract_json_object(raw: str, preferred_keys: tuple[str, ...] = ("schema",)) -> dict:
+    """Extract the last valid JSON dict from output that may contain SSH banners, logs (`{}`), or prose."""
+    decoder = json.JSONDecoder()
+    dicts: list[dict] = []
+    text = raw or ""
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                dicts.append(obj)
+            pos = max(idx + 1, end_idx)
+        except ValueError:
+            pos = idx + 1
+    if preferred_keys:
+        for obj in reversed(dicts):
+            if any(k in obj for k in preferred_keys):
+                return obj
+    if dicts:
+        return dicts[-1]
+    raise ValueError(f"No JSON object found in output: {text[-600:]}")
 
 
 _TRANSIENT_SSH_MARKERS = (

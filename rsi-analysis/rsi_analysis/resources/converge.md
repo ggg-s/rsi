@@ -122,38 +122,29 @@ Discovery example (always open, use a pinned read and an inclusive line range):
 {"hypothesis":"同一请求的块可能在写入完成前复用","trigger":"异步写入时取消请求",
  "evidence":"target:R3:20-25","impact":"迟到的写入覆盖新请求的数据"}
 
-Issue record example (supported — every edge under call_chain.edges wraps {read_id,start,end} in "evidence"):
-{"id":"I1","phase":"kv_transfer","question":"...","resource":"...","configuration":"...","status":"supported",
- "observation":"...","decision":"触发条件、首个违约点、后果与源码修复方案",
- "evidence":[{"read_id":"target:R3","start":20,"end":25}],
- "call_chain":{"resource":"...","configuration":"...","edges":{
-   "activation":{"evidence":{"read_id":"target:R1","start":10,"end":18},"anchor":"if enable_async:","identity":"...","observation":"..."},
-   "producer":{"evidence":{"read_id":"target:R2","start":30,"end":40},"anchor":"queue.put(task)","identity":"...","observation":"..."},
-   "handoff":{"evidence":{"read_id":"target:R3","start":20,"end":25},"anchor":"events.clear()","identity":"...","observation":"..."},
-   "consumer":{"evidence":{"read_id":"target:R4","start":50,"end":58},"anchor":"free_blocks(ids)","identity":"...","observation":"..."},
-   "guard":{"evidence":{"read_id":"target:R3","start":18,"end":25},"anchor":"return","identity":"...","observation":"未先排空队列"}
- }},
- "repair":{"category":"framework_adaptation_defect","site":"file.py:20-25","change":"...","rationale":"..."},
+Issue record example (supported — flat schema; compact "read_id:start-end" citations are accepted everywhere):
+{"id":"I1","phase":"kv_transfer","resource":"events","status":"supported","attribution":"introduced_by_pr",
+ "observation":"取消路径清空 events 前未排空后台队列，迟到回调会污染新请求",
+ "decision":"触发条件、首个违约点、后果与源码修复方案",
+ "evidence":["target:R2:30-40","target:R3:18-25","target:R4:50-58"],
  "verification_hint":{"surface":"kv_lifecycle","requires_real_hardware":false}}
 
-- open: provide a concrete next source read and explain the gap in observation. Keep it open while a
+- open: provide a concrete next_read and explain the gap in observation. Keep it open while a
   decisive source read remains available. A hypothesis is worth recording when a cited implementation
   and a concrete candidate trigger/mechanism exist. Generic coverage gaps belong in coverage.
 - supported: provide decision (trigger, first broken contract, downstream impact, and concrete
-  framework code fix) and call_chain with resource, configuration and edges activation, producer,
-  handoff, consumer, guard. For each edge give identity, observation, evidence (one
-  read_id/start/end object), and anchor (one exact whole behavior line within that citation).
+  framework code fix) and grounded evidence citations covering the activation/producer/handoff/consumer
+  lines (each cited range must contain executable behavior lines, not just comments or def headers).
+  If resource_pending is true, bind the concrete resource name in resource. An explicit 5-edge
+  call_chain is optional (the controller auto-assembles call_chain from verified evidence when omitted).
   Check decisive protections and competing explanations. A source-reachable feature combination
   may support a conditional risk even if deployment is unknown. You may also include an optional
-  repair object (category: "framework_adaptation_defect" or "unreasonable_combination", site,
-  change, rationale, preserve) describing how framework code should be patched, and an optional
-  verification_hint object ({surface, requires_real_hardware, required_levels}) to guide dynamic
-  rsi-mock verification: set requires_real_hardware=false with surface in "control_flow",
-  "collective_symmetry" (rank/branch collective mismatch verifiable via mock_hcom), "kv_lifecycle",
-  "config_budget", or "http_routing" whenever Python/Mock execution can reproduce the mechanism;
-  only set requires_real_hardware=true (surface="real_hardware_timing") for physical NPU/GPU
-  multi-stream kernel races, AIV memory stomps, or physical HBM fragmentation. Only include
-  required_levels (e.g. ["L1"] or ["L3"]) when live HTTP routing or content comparison is strictly mandatory.
+  repair string/object and an optional verification_hint object ({surface, requires_real_hardware,
+  required_levels}) to guide dynamic rsi-mock verification: set requires_real_hardware=false with
+  surface in "control_flow", "collective_symmetry" (rank/branch collective mismatch verifiable via
+  mock_hcom), "kv_lifecycle", "config_budget", or "http_routing" whenever Python/Mock execution can
+  reproduce the mechanism; only set requires_real_hardware=true (surface="real_hardware_timing") for
+  physical NPU/GPU multi-stream kernel races, AIV memory stomps, or physical HBM fragmentation.
 
 Framework-First Accommodation Principle (框架代码补强优先，兼顾合理性判断):
 - Evaluate independently whether each feature combination or parameter setting in scenario is
@@ -173,17 +164,15 @@ Framework-First Accommodation Principle (框架代码补强优先，兼顾合理
 - refuted: provide decision and anchor of the decisive source behavior in evidence. Explain how it
   rules out this exact hypothesis under the stated configuration. You need not trace a later edge if an
   earlier verified dispatch or guard makes it unreachable.
-- blocked: provide blocker with kind missing_source, missing_configuration or runtime_evidence, plus
-  missing, why_unavailable, attempted and next_action. Explain why an external artifact is needed for a
-  decision. Time, limited inspection, an ambiguous search, and missing reads in the current snapshot
+- blocked: provide blocker with kind ("missing_source", "missing_configuration", or "runtime_evidence")
+  and missing (what external source, config, or runtime observation is needed, plus optional next_action).
+  Time, limited inspection, an ambiguous search, and missing reads in the current snapshot
   are not blockers. Omit next_read in terminal states.
 
 Coverage record:
-{"phase":"scheduling","status":"checked","boundaries":["入队及抢占后的恢复","选定调度器向执行器交付状态"],
- "observed_modes":[{"mode":"async_scheduling","trigger":"scheduler_config.async_scheduling","status":"checked","note":"已核对异步占位符与抢占回收"}],
- "observation":"说明正常路径、实际交接及异常分支分别检查到什么",
- "evidence":[{"read_id":"upstream:R5","start":18,"end":25}]}
-observed_modes is optional; use it (especially in broad_blind mode without a startup command) to inventory
+{"phase":"scheduling","status":"checked","observation":"说明正常路径、实际交接及异常分支分别检查到什么",
+ "evidence":["upstream:R5:18-25"]}
+boundaries and observed_modes are optional; use observed_modes (especially in broad_blind mode without a startup command) to inventory
 materially distinct execution modes/branches seen in the phase's source and carry them across downstream phases.
 Use status open with next_read when a meaningful in-scope boundary is still available; checked uses
 cited source and named boundaries. Use not_applicable only with source evidence excluding that phase.
@@ -211,8 +200,7 @@ boundaries in the supplied snapshots have been cited, mark that phase checked ra
 open for minor unread helpers.
 For completion, recheck coverage for any missed meaningful exceptional branch, handoff or concrete
 lead. If you find a lead, add it and investigate it. When all phases have been accounted for and all
-registered issues are supported, refuted or concretely blocked, submit:
-{"finish":{"coverage_review":[{"phase":"ingress","observation":"回看实际入口、交接、异常分支及具体剩余缺口"}]}}
-Include exactly one review observation for each supplied phase, including blocked or excluded scope.
+registered issues are supported, refuted or concretely blocked, submit {"finish":{}} (or
+{"finish":{"coverage_review":[{"phase":"ingress","observation":"..."}]}}).
 A finish may include final updates but no new source calls. If the controller returns open items,
 continue inspecting them. State conclusions within source scope. Runtime reproduction is separate.

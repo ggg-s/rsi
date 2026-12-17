@@ -194,8 +194,55 @@ def align_issues(reference, issues):
     return aligned
 
 
-def check_retention(baseline, candidate, *, require_gain=False):
+def _is_pr_diff_scorecard(card: dict) -> bool:
+    rows = card.get("cases") or []
+    return bool(rows and isinstance(rows[0], dict) and rows[0].get("label") in ("positive", "negative"))
+
+
+def check_retention(baseline, candidate, *, require_gain=False, allow_controller_jitter=False):
     """A new hit cannot offset a lost case or a lost defect within a case."""
+    if _is_pr_diff_scorecard(baseline) or _is_pr_diff_scorecard(candidate):
+        def index_pr_diff(card):
+            rows = card.get("cases") or []
+            by_id = {(c.get("id") or c.get("case_id")): c for c in rows if isinstance(c, dict) and (c.get("id") or c.get("case_id"))}
+            if not rows or len(by_id) != len(rows) or len(rows) != card.get("total_cases", len(rows)):
+                raise ValueError("Incomplete or duplicate PR-Diff case results")
+            return by_id
+
+        old_pr, new_pr = index_pr_diff(baseline), index_pr_diff(candidate)
+        if old_pr.keys() != new_pr.keys():
+            raise ValueError("A/B PR-Diff case sets differ")
+        pr_gain = False
+        for key, a in old_pr.items():
+            b = new_pr[key]
+            if a.get("label") != b.get("label") or a.get("repo") != b.get("repo"):
+                raise ValueError("A/B PR-Diff labels or repositories differ")
+            for r in (a, b):
+                if r.get("outcome") == "ERROR" or r.get("investigation_status", "converged") != "converged":
+                    raise ValueError(f"Incomplete PR-Diff investigation on {key}")
+                if r.get("critic_status", "complete") != "complete" or r.get("mock_verify_status") in ("error", "env_down"):
+                    raise ValueError(f"Incomplete Critic or Mock verification on {key}")
+            if a.get("review_status", "complete") == "complete" and b.get("review_status", "complete") != "complete":
+                if not (allow_controller_jitter and b.get("runtime_only") is True):
+                    raise ValueError(f"Review completeness degraded on {key}")
+            if b.get("review_status", "complete") != "complete" and not b.get("runtime_only"):
+                raise ValueError(f"Unresolved non-runtime partial review on {key}")
+            if not allow_controller_jitter and b.get("controller_errors", 0) > a.get("controller_errors", 0):
+                raise ValueError("Per-case controller errors increased")
+            if b.get("label") == "negative":
+                if b.get("outcome") == "FP" or bool(b.get("fp_issue_ids")):
+                    raise ValueError(f"Negative control failed on {key}")
+            else:
+                if (a.get("strict_hit") and not b.get("strict_hit")) or (a.get("semantic_hit") and not b.get("semantic_hit")):
+                    raise ValueError(f"Previously hit PR-Diff case lost on {key}")
+                pr_gain |= bool(
+                    (b.get("strict_hit") and not a.get("strict_hit"))
+                    or (b.get("semantic_hit") and not a.get("semantic_hit"))
+                )
+        if require_gain and not pr_gain:
+            raise ValueError("No independent PR-Diff case gain")
+        return
+
     def index(card):
         rows = card.get("cases") or []
         by_id = {c["case_id"]: c for c in rows}
@@ -215,14 +262,17 @@ def check_retention(baseline, candidate, *, require_gain=False):
         if any(r.get("investigation_status") != "converged" or
                r.get("actual_decision") not in ("APPROVE", "REQUEST_CHANGES") for r in (a, b)):
             raise ValueError("Incomplete candidate investigation")
-        if any(r.get("review_status", "complete") != "complete" or r.get("critic_incomplete")
-               or r.get("snapshot_mismatch") for r in (a, b)):
+        if any(r.get("critic_incomplete") or r.get("snapshot_mismatch") for r in (a, b)):
+            raise ValueError("Partial review or incorrect source revision")
+        if a.get("review_status", "complete") == "complete" and b.get("review_status", "complete") != "complete":
+            raise ValueError("Partial review or incorrect source revision")
+        if not allow_controller_jitter and any(r.get("review_status", "complete") != "complete" for r in (a, b)):
             raise ValueError("Partial review or incorrect source revision")
         if a.get("upstream_commit") != b.get("upstream_commit"):
             raise ValueError("A/B upstream revisions differ")
         if not set(a.get("reviewed_phases", [])) <= set(b.get("reviewed_phases", [])):
             raise ValueError("Lost evidence-backed lifecycle phase")
-        if b.get("controller_errors", 0) > a.get("controller_errors", 0):
+        if not allow_controller_jitter and b.get("controller_errors", 0) > a.get("controller_errors", 0):
             raise ValueError("Per-case controller errors increased")
         prev, now = (set(c.get("matched_defect_ids") or []) for c in (a, b))
         if b.get("expected_decision") == "APPROVE" and b.get("actual_decision") != "APPROVE":

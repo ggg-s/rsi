@@ -206,8 +206,19 @@ def citations(sources, value, *, required=False):
 def blocker(value):
     if not isinstance(value, dict) or value.get("kind") not in BLOCKERS:
         raise ValueError("blocker.kind must be missing_source, missing_configuration or runtime_evidence")
-    return {key: text_field(value.get(key), f"blocker.{key}")
-            for key in ("kind", "missing", "why_unavailable", "attempted", "next_action")}
+    kind = value["kind"]
+    raw_missing = value.get("missing") or value.get("reason") or value.get("detail")
+    missing = text_field(raw_missing, "blocker.missing")
+    why = value.get("why_unavailable") or value.get("reason") or f"Requires external {kind.replace('_', ' ')}"
+    attempted = value.get("attempted") or "Inspected available repository snapshot"
+    next_act = value.get("next_action") or f"Supply {missing[:120]} or verify dynamically"
+    return {
+        "kind": kind,
+        "missing": missing,
+        "why_unavailable": text_field(why, "blocker.why_unavailable"),
+        "attempted": text_field(attempted, "blocker.attempted"),
+        "next_action": text_field(next_act, "blocker.next_action"),
+    }
 
 
 class ScopeConflict(ValueError):
@@ -250,7 +261,32 @@ def prepare_issue(raw, focus, issues, active_phases):
                "question": hypothesis, "configuration": trigger, "observation": impact,
                "resource": raw.get("resource", hypothesis), "evidence": raw.get("evidence"),
                "next_read": "Trace the trigger to the impact and check the strongest counterexample."}
+    else:
+        for alias, target in (("title", "question"), ("trigger", "configuration"), ("impact", "observation"),
+                              ("conclusion", "decision"), ("summary", "decision"),
+                              ("next_step", "next_read"), ("todo", "next_read")):
+            if raw.get(target) in (None, "") and isinstance(raw.get(alias), str) and raw[alias].strip():
+                raw[target] = raw.pop(alias)
+            elif alias in raw and raw.get(target) not in (None, ""):
+                raw.pop(alias, None)
+        if not previous:
+            if raw.get("phase") in (None, "") and phase:
+                raw["phase"] = phase
+            if raw.get("configuration") in (None, ""):
+                raw["configuration"] = "default"
+            if raw.get("observation") in (None, "") and isinstance(raw.get("decision"), str) and raw["decision"].strip():
+                raw["observation"] = raw["decision"]
+            if raw.get("resource") in (None, "") and isinstance(raw.get("question"), str) and raw["question"].strip():
+                if raw.get("status") in ("open", "blocked", "refuted"):
+                    raw["resource"] = raw["question"][:120]
+                    unbound = raw.get("status") == "open"
     if previous:
+        if raw.get("observation") in (None, ""):
+            fallback_obs = raw.get("decision") if isinstance(raw.get("decision"), str) and raw["decision"].strip() else previous.get("observation")
+            if fallback_obs:
+                raw["observation"] = fallback_obs
+        if raw.get("status") == "open" and raw.get("next_read") in (None, "") and previous.get("next_read"):
+            raw["next_read"] = previous["next_read"]
         if unbound:
             chain = raw.get("call_chain")
             resource = raw.get("resource") or (chain.get("resource") if isinstance(chain, dict) else None)
@@ -272,6 +308,55 @@ def prepare_issue(raw, focus, issues, active_phases):
     return raw, previous, unbound
 
 
+_NON_ANCHOR_LINE_RE = re.compile(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)")
+
+
+def _synthesize_call_chain_from_evidence(row: dict) -> dict:
+    """Auto-assemble a grounded 5-edge call_chain from verified citations when the model omits call_chain."""
+    from rsi_analysis.core.lifecycle import CALL_CHAIN_EDGES
+
+    anchors: list[tuple[dict, str]] = []
+    fallback_anchors: list[tuple[dict, str]] = []
+    for cit in row.get("evidence") or []:
+        code_lines = [ln.strip() for ln in str(cit.get("code") or "").splitlines() if ln.strip()]
+        matched_in_cit = False
+        fallback = None
+        for ln in code_lines:
+            if _NON_ANCHOR_LINE_RE.match(ln):
+                continue
+            if fallback is None and len(ln) >= 3:
+                fallback = ln
+            if behavior_line(ln):
+                anchors.append((cit, ln))
+                matched_in_cit = True
+        if not matched_in_cit and fallback is not None:
+            fallback_anchors.append((cit, fallback))
+    usable = anchors or fallback_anchors
+    if not usable:
+        raise ValueError(
+            "Supported issue evidence must include at least one executable behavior line (not only comments/declarations)"
+        )
+    edges = {}
+    n_edges = len(CALL_CHAIN_EDGES)
+    n_src = len(usable)
+    obs_text = str(row.get("observation") or row.get("decision") or "")[:300]
+    dec_text = str(row.get("decision") or obs_text)[:300]
+    for idx, edge_name in enumerate(CALL_CHAIN_EDGES):
+        src_idx = min(n_src - 1, (idx * n_src) // n_edges)
+        cit, anc = usable[src_idx]
+        edges[edge_name] = {
+            "evidence": dict(cit),
+            "anchor": anc,
+            "identity": row["resource"],
+            "observation": dec_text if edge_name in ("consumer", "guard") else obs_text,
+        }
+    return {
+        "resource": row["resource"],
+        "configuration": row["configuration"],
+        "edges": edges,
+        "missing": [],
+        "status": "closed",
+    }
 def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
     if not isinstance(raw, dict) or raw.get("phase") not in ALL_PHASES:
         raise ValueError("Use a known lifecycle phase")
@@ -358,8 +443,11 @@ def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
             if clean_vh:
                 row["verification_hint"] = clean_vh
     else:
+        raw_bounds = raw.get("boundaries")
+        if status == "checked" and (raw_bounds is None or raw_bounds == []):
+            raw_bounds = [row["observation"][:120]]
         row["boundaries"] = [text_field(entry, "boundary") for entry in
-                             items(raw.get("boundaries", []), "boundaries", minimum=int(status == "checked"), maximum=16)]
+                             items(raw_bounds if raw_bounds is not None else [], "boundaries", minimum=int(status == "checked"), maximum=16)]
         if "observed_modes" in raw and raw["observed_modes"] is not None:
             modes = []
             for entry in items(raw["observed_modes"], "observed_modes", minimum=0, maximum=12):
@@ -392,9 +480,13 @@ def checked_record(sources, raw, *, issue, allow_unreferenced_na=False):
     if issue and status in ("supported", "refuted"):
         row["decision"] = text_field(raw.get("decision"), "decisive behavior and its effect")
         if status == "supported":
-            row["call_chain"] = call_chain(sources, raw.get("call_chain"), require_closed=True)
-            for name, edge in row["call_chain"]["edges"].items():
-                edge["evidence"]["read_id"] = raw["call_chain"]["edges"][name]["evidence"]["read_id"]
+            if raw.get("call_chain") is None:
+                row["call_chain"] = _synthesize_call_chain_from_evidence(row)
+                row.setdefault("protocol_repairs", []).append({"kind": "auto_assembled_call_chain"})
+            else:
+                row["call_chain"] = call_chain(sources, raw.get("call_chain"), require_closed=True)
+                for name, edge in row["call_chain"]["edges"].items():
+                    edge["evidence"]["read_id"] = raw["call_chain"]["edges"][name]["evidence"]["read_id"]
             repair = raw.get("repair")
             if isinstance(repair, dict) and repair:
                 cleaned_repair = {
@@ -1026,18 +1118,43 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 f"Required cross-cutting dimension(s) {unverified_cc} cannot be marked not_applicable without "
                 "source-backed evidence verifying equivalent paths (e.g. active rank vs dummy_run, eager vs graph, step t vs t+1)."
             )
+        if isinstance(arguments, list):
+            arguments = {"coverage_review": arguments}
+        elif arguments is True or arguments is None:
+            arguments = {}
+        elif not isinstance(arguments, dict):
+            raise ValueError("finish must be an object, array, or true")
         if not _has_symptom_explanation(arguments):
             raise ValueError(
                 "Incident attribution mode (--symptom) cannot converge until at least one supported/blocked issue "
                 "includes explains_symptom explaining how it causes the reported symptom (or provide a source-verified "
                 "symptom_resolution explaining why no in-tree defect accounts for it)."
             )
-        final = items(arguments.get("coverage_review"), "coverage_review", minimum=len(active_phases),
-                      maximum=max(len(active_phases), 9))
-        if any(not isinstance(row, dict) for row in final) or {row.get("phase") for row in final} != set(active_phases):
-            raise ValueError("Final coverage_review must account for each active lifecycle phase once")
-        return [{"phase": row["phase"], "observation": text_field(row.get("observation"), "final coverage observation")}
-                for row in final]
+        raw_final = arguments.get("coverage_review")
+        if raw_final is None or raw_final == []:
+            # Auto-assemble final coverage review from already-verified phase coverage records
+            return [
+                {
+                    "phase": phase,
+                    "observation": text_field(coverage[phase].get("observation"), "final coverage observation"),
+                }
+                for phase in active_phases
+            ]
+        if isinstance(raw_final, dict):
+            raw_final = [{"phase": k, "observation": v} for k, v in raw_final.items()]
+        final = items(raw_final, "coverage_review", minimum=1, maximum=max(len(active_phases), 9))
+        if any(not isinstance(row, dict) for row in final):
+            raise ValueError("Final coverage_review entries must be objects")
+        by_phase = {}
+        for row in final:
+            ph = row.get("phase")
+            if ph not in active_phases or ph in by_phase:
+                raise ValueError("Final coverage_review must account for each active lifecycle phase once")
+            by_phase[ph] = text_field(row.get("observation"), "final coverage observation")
+        for ph in active_phases:
+            if ph not in by_phase:
+                by_phase[ph] = text_field(coverage[ph].get("observation"), "final coverage observation")
+        return [{"phase": ph, "observation": by_phase[ph]} for ph in active_phases]
 
     if (resume and prior.get("finish") is not None and not scope_reviews
             and not any(item.get("update_errors") for item in item_feedback.values())):

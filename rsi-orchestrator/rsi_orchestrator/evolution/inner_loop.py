@@ -81,15 +81,15 @@ def _default_run_analysis(
     symptom: str | None = None,
     symptom_log: Path | None = None,
     community: str = "off",
-    max_seconds: int = 1500,
-    timeout: int = 2400,
+    max_seconds: int = 0,
+    timeout: int | None = None,
 ) -> Path:
     """Invoke `main.py` as a subprocess and write its JSON report to `report_out`."""
     ckpt_path = report_out.with_suffix(".ckpt.json")
     if ckpt_path.exists():
         ckpt_path.unlink()
-    eff_max_seconds = max(120, int(max_seconds)) if max_seconds and max_seconds > 0 else max(120, int(timeout * 0.65))
-    eff_timeout = max(int(timeout), eff_max_seconds + 600)
+    eff_max_seconds = int(max_seconds) if max_seconds and int(max_seconds) > 0 else 0
+    eff_timeout = max(int(timeout), eff_max_seconds + 600) if timeout is not None else (eff_max_seconds + 600 if eff_max_seconds > 0 else None)
     cmd = [
         sys.executable,
         str(analysis_main),
@@ -102,9 +102,9 @@ def _default_run_analysis(
         community,
         "--checkpoint",
         str(ckpt_path),
-        "--max-seconds",
-        str(eff_max_seconds),
     ]
+    if eff_max_seconds > 0:
+        cmd.extend(["--max-seconds", str(eff_max_seconds)])
     if model_name:
         cmd.extend(["--model", model_name])
     if reasoning_effort:

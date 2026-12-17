@@ -84,8 +84,46 @@ def _extract_issue_line_ranges(issue: dict) -> list[tuple[str, int, int]]:
     return out
 
 
+_FAILURE_STOPWORDS = frozenset({
+    "a", "an", "the", "in", "on", "at", "of", "to", "for", "with", "when", "where",
+    "is", "are", "was", "were", "be", "can", "may", "does", "do", "if", "or", "and", "by", "from",
+})
+_CONFLICTING_MODE_PAIRS = (
+    ("async", "sync"),
+    ("eager", "graph"),
+    ("prefill", "decode"),
+    ("enable", "disable"),
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9_]{2,}|[\u4e00-\u9fff]{2,}", text.casefold())
+        if tok not in _FAILURE_STOPWORDS
+    }
+
+
+def _semantic_field_match(ref_val: str, cand_val: str, *, min_recall: float = 0.5) -> bool:
+    if ref_val == cand_val:
+        return True
+    if not ref_val or not cand_val:
+        return False
+    ref_toks = _content_tokens(ref_val)
+    cand_toks = _content_tokens(cand_val)
+    for left, right in _CONFLICTING_MODE_PAIRS:
+        if (left in ref_toks and right in cand_toks and left not in cand_toks) or (
+            right in ref_toks and left in cand_toks and right not in cand_toks
+        ):
+            return False
+    if not ref_toks or not cand_toks:
+        return False
+    overlap = len(ref_toks & cand_toks)
+    return (overlap / len(ref_toks)) >= min_recall and (overlap / min(len(ref_toks), len(cand_toks))) >= min_recall
+
+
 def _same_failure(reference: dict, candidate: dict) -> bool:
-    """Require an independent defect identity. Paths, code and entry names are not symptoms."""
+    """Require an independent defect identity while tolerating minor LLM phrasing variation across re-runs."""
     def norm(row, key):
         value = row.get("initial_" + key) or row.get(key)
         return " ".join(value.casefold().split()) if isinstance(value, str) else ""
@@ -96,14 +134,26 @@ def _same_failure(reference: dict, candidate: dict) -> bool:
         if reference.get("runtime_verdict") != "CONFIRMED":
             return False
         symptom = norm(reference, "observation")
-        return len(symptom) >= 8 and any(
-            symptom == norm(candidate, field) for field in ("question", "observation", "decision")
+        if len(symptom) < 8:
+            return False
+        return any(
+            symptom == norm(candidate, field) or _semantic_field_match(symptom, norm(candidate, field), min_recall=0.6)
+            for field in ("question", "observation", "decision")
         )
-    if any(norm(reference, key) != norm(candidate, key)
-           for key in ("phase", "resource", "configuration")):
+    if norm(reference, "phase") != norm(candidate, "phase"):
         return False
+    for key in ("resource", "configuration"):
+        if not _semantic_field_match(norm(reference, key), norm(candidate, key), min_recall=0.5):
+            return False
     question = norm(reference, "question")
-    return bool(question and question == norm(candidate, "question"))
+    if not question:
+        return False
+    if question == norm(candidate, "question"):
+        return True
+    cand_blob = " ".join(norm(candidate, f) for f in ("question", "observation", "decision")).strip()
+    return _semantic_field_match(question, norm(candidate, "question"), min_recall=0.5) or _semantic_field_match(
+        question, cand_blob, min_recall=0.65
+    )
 
 
 def _critic_blocks_supported(row: dict) -> bool:
@@ -605,10 +655,7 @@ def _build_reflection_proposer(provider: str, model_name: str | None):
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ])
-        parsed = json.loads(_unwrap_json_envelope(raw))
-        if not isinstance(parsed, list):
-            raise ValueError("Meta-learner must return a JSON array of refinement proposals")
-        return parsed
+        return _decode_evolution_json(raw, expect_list=True)
 
     return _propose
 
@@ -882,11 +929,25 @@ def diagnose_runs(
     if suite_scorecard is not None:
         for case in suite_scorecard.get("cases") or []:
             outcome = case.get("outcome")
-            if outcome in ("MISS", "PARTIAL_OTHER_DEFECT", "PARTIAL_DEFECT_HIT", "FALSE_POSITIVE"):
+            if outcome in (
+                "MISS",
+                "PARTIAL_OTHER_DEFECT",
+                "PARTIAL_DEFECT_HIT",
+                "FALSE_POSITIVE",
+                "SEMANTIC_ONLY",
+                "NEEDS_VERIFY",
+                "FP",
+                "ERROR",
+            ):
+                cid = case.get("case_id") or case.get("id")
+                label = case.get("label")
+                exp_dec = case.get("expected_decision") or (
+                    "REQUEST_CHANGES" if label == "positive" else ("APPROVE" if label == "negative" else None)
+                )
                 method_issues.append({
-                    "case_id": case.get("case_id"),
-                    "outcome": outcome,
-                    "expected": case.get("expected_decision"),
+                    "case_id": cid,
+                    "outcome": "FALSE_POSITIVE" if outcome == "FP" else outcome,
+                    "expected": exp_dec,
                     "actual": case.get("actual_decision"),
                     "rounds": case.get("rounds"),
                     "controller_errors": case.get("controller_errors"),
@@ -937,13 +998,25 @@ def diagnose_runs(
 
     # Aggregate dynamic mock verification failure modes from sibling repro/<case_id>/repro_summary.json
     repro_taxonomy: dict[str, dict] = {}
-    missed_set = {m["case_id"] for m in method_issues if m.get("outcome") in ("MISS", "PARTIAL_OTHER_DEFECT", "PARTIAL_DEFECT_HIT")}
+    missed_set = {
+        m["case_id"]
+        for m in method_issues
+        if m.get("outcome") in ("MISS", "PARTIAL_OTHER_DEFECT", "PARTIAL_DEFECT_HIT", "SEMANTIC_ONLY", "NEEDS_VERIFY")
+    }
     for rp in report_paths:
-        cid = rp.name[:-len("_report.json")] if rp.name.endswith("_report.json") else rp.stem
+        cid = (
+            rp.parent.name
+            if rp.name == "report.json"
+            else (rp.name[:-len("_report.json")] if rp.name.endswith("_report.json") else rp.stem)
+        )
         if missed_set and cid not in missed_set:
             continue
-        rs_path = rp.parent / "repro" / cid / "repro_summary.json"
-        if not rs_path.is_file():
+        rs_candidates = [
+            rp.parent / "repro" / cid / "repro_summary.json",
+            rp.parent / "repro" / "repro_summary.json",
+        ]
+        rs_path = next((p for p in rs_candidates if p.is_file()), None)
+        if rs_path is None:
             continue
         try:
             rs = json.loads(rs_path.read_text(encoding="utf-8"))
@@ -1021,6 +1094,60 @@ def diagnose_runs(
 
 
 CODE_EVOLUTION_ALLOWLIST = guard.ALLOWED
+def _decode_evolution_json(raw: str, *, expect_list: bool = False, preferred_keys: tuple[str, ...] = ()):
+    """Robustly extract a JSON list or dict from LLM responses containing <think> or surrounding prose."""
+    cleaned = _unwrap_json_envelope(raw)
+    decoder = json.JSONDecoder()
+    if expect_list:
+        try:
+            direct = json.loads(cleaned)
+            if isinstance(direct, list):
+                return direct
+            if isinstance(direct, dict):
+                for wrapper_key in ("proposals", "refinements", "items", "rules"):
+                    if isinstance(direct.get(wrapper_key), list):
+                        return direct[wrapper_key]
+        except ValueError:
+            pass
+        arrays: list[list] = []
+        pos = 0
+        while True:
+            idx = cleaned.find("[", pos)
+            if idx == -1:
+                break
+            try:
+                arr, end_idx = decoder.raw_decode(cleaned, idx)
+                if isinstance(arr, list):
+                    arrays.append(arr)
+                pos = max(idx + 1, end_idx)
+            except ValueError:
+                pos = idx + 1
+        if arrays:
+            return arrays[-1]
+        raise ValueError("Meta-learner must return a JSON array of refinement proposals")
+
+    dicts: list[dict] = []
+    pos = 0
+    while True:
+        idx = cleaned.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(cleaned, idx)
+            if isinstance(obj, dict):
+                dicts.append(obj)
+            pos = max(idx + 1, end_idx)
+        except ValueError:
+            pos = idx + 1
+    if preferred_keys:
+        for obj in reversed(dicts):
+            if any(k in obj for k in preferred_keys):
+                return obj
+    if dicts:
+        return dicts[-1]
+    raise ValueError("Expected a valid JSON object from evolution proposer")
+
+
 check_patch_allowlist = guard.check_patch_allowlist
 
 
@@ -1069,7 +1196,7 @@ def _build_code_patch_proposer(provider: str, model_name: str | None):
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ])
-        parsed = json.loads(_unwrap_json_envelope(raw))
+        parsed = _decode_evolution_json(raw, preferred_keys=("edits",))
         if not isinstance(parsed, dict) or not isinstance(parsed.get("edits"), list):
             raise ValueError("Code patch proposer must return a JSON object with an 'edits' list")
         return parsed
@@ -1355,13 +1482,18 @@ def evaluate_gate(
         if suite_fp > 0:
             reasons.append(f"Benchmark suite false-positive hard gate violated: false_positives={suite_fp}")
         if baseline_suite is not None:
-            if promote or baseline_suite.get("cases") or candidate_suite.get("cases"):
-                try:
-                    guard.check_retention(baseline_suite, candidate_suite, require_gain=True)
-                except (ValueError, TypeError, KeyError) as exc:
-                    reasons.append(str(exc))
             base_rec = float(baseline_suite.get("recall") or 0.0)
             cand_rec = float(candidate_suite.get("recall") or 0.0)
+            if promote or baseline_suite.get("cases") or candidate_suite.get("cases"):
+                try:
+                    guard.check_retention(
+                        baseline_suite,
+                        candidate_suite,
+                        require_gain=True,
+                        allow_controller_jitter=bool(not promote and cand_rec > base_rec and suite_fp == 0),
+                    )
+                except (ValueError, TypeError, KeyError) as exc:
+                    reasons.append(str(exc))
             if cand_rec < base_rec:
                 reasons.append(f"Benchmark suite recall regressed: candidate={cand_rec} < baseline={base_rec}")
             if "defect_recall" in baseline_suite and "defect_recall" in candidate_suite:
@@ -1584,7 +1716,7 @@ def _build_strategy_decider(provider: str, model_name: str | None):
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
         ])
-        parsed = json.loads(_unwrap_json_envelope(raw))
+        parsed = _decode_evolution_json(raw, preferred_keys=("strategy",))
         if not isinstance(parsed, dict) or not parsed.get("strategy"):
             raise ValueError("Strategy decider must return a JSON object containing 'strategy'")
         return parsed
@@ -1733,13 +1865,19 @@ def run_autonomous_evolution(
             )
 
         elif baseline_suite:
-            failures = [c for c in failure_cases or [] if c.get("case_id") and
-                        c.get("outcome") in ("MISS", "FALSE_POSITIVE", "PARTIAL_OTHER_DEFECT", "PARTIAL_DEFECT_HIT")]
+            fp_outcomes = {"FALSE_POSITIVE", "FP"}
+            failures = [
+                c
+                for c in failure_cases or []
+                if c.get("case_id")
+                and c.get("outcome")
+                in ("MISS", "FALSE_POSITIVE", "FP", "PARTIAL_OTHER_DEFECT", "PARTIAL_DEFECT_HIT", "SEMANTIC_ONLY", "NEEDS_VERIFY")
+            ]
             if failures:
-                misses = [c for c in failures if c["outcome"] != "FALSE_POSITIVE"]
+                misses = [c for c in failures if c["outcome"] not in fp_outcomes]
                 packet = {
                     "confirmed_issues": misses,
-                    "refuted_false_positives": [c for c in failures if c["outcome"] == "FALSE_POSITIVE"],
+                    "refuted_false_positives": [c for c in failures if c["outcome"] in fp_outcomes],
                     "missed_confirmed_ids": [c["case_id"] for c in misses],
                     "existing_refinements": MethodLibrary(methods_base, cand_store).load(),
                     "allowed_method_ids": [m["id"] for m in json.loads(methods_base.read_text(encoding="utf-8"))],

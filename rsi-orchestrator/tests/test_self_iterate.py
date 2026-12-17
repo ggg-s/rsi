@@ -320,6 +320,49 @@ class SelfIterateTests(unittest.TestCase):
                 self.assertEqual(score["missed_confirmed"], ["A"])
         score = score_run(report("cand.json", [issue("I", start=164)]), manifest, reference_report=base)
         self.assertEqual(score["hit_ids"], ["A"])
+        # Paraphrased question on the same phase/resource/config + overlapping line range still aligns cleanly
+        paraphrased = dict(issue("I", start=164), question="unmasked negative slot index out-of-bounds")
+        score_para = score_run(report("cand_para.json", [paraphrased]), manifest, reference_report=base)
+        self.assertEqual(score_para["hit_ids"], ["A"])
+
+    def test_pr_diff_retention_gate_and_robust_json_decoders(self):
+        from rsi_orchestrator.evolution import safeguards
+        from rsi_orchestrator.verification.auto_repro import _decode_synthesizer_reply, _extract_json_object
+
+        base_pr = {
+            "total_cases": 2,
+            "cases": [
+                {"id": "PRDIFF-01", "repo": "vllm", "label": "positive", "outcome": "SEMANTIC_ONLY",
+                 "strict_hit": False, "semantic_hit": True, "investigation_status": "converged", "review_status": "complete"},
+                {"id": "PRDIFF-02", "repo": "vllm", "label": "negative", "outcome": "TN",
+                 "fp_issue_ids": [], "investigation_status": "converged", "review_status": "complete"},
+            ],
+        }
+        cand_pr = {
+            "total_cases": 2,
+            "cases": [
+                {"id": "PRDIFF-01", "repo": "vllm", "label": "positive", "outcome": "STRICT_HIT",
+                 "strict_hit": True, "semantic_hit": True, "investigation_status": "converged", "review_status": "complete"},
+                {"id": "PRDIFF-02", "repo": "vllm", "label": "negative", "outcome": "TN",
+                 "fp_issue_ids": [], "investigation_status": "converged", "review_status": "complete"},
+            ],
+        }
+        safeguards.check_retention(base_pr, cand_pr, require_gain=True)
+
+        # Remote stdout containing `{}` in log banner before trailing execution JSON
+        noisy_stdout = 'Failed core proc(s): {}\n{"schema": "rsi.execution/v1", "pr_id": "c1"}\n'
+        self.assertEqual(_extract_json_object(noisy_stdout)["pr_id"], "c1")
+
+        # Synthesizer reply with broken JSON string escaping rescued via fenced ```python block
+        fenced_reply = (
+            'Here is the probe with config \'{"mode": 1}\':\n'
+            "```python\n"
+            "def run_e2e(phase: str) -> dict:\n"
+            "    return {'status': 'CONFIRMED'}\n"
+            "```\n"
+        )
+        decoded = _decode_synthesizer_reply(fenced_reply, {})
+        self.assertIn("def run_e2e", decoded["case_script"])
 
 
 

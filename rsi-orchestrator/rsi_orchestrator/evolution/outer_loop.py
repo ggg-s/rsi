@@ -17,7 +17,7 @@ from typing import Callable
 from . import framework, pr_diff_eval, safeguards as guard
 from .inner_loop import STAGED_QUEUE_DEFAULT, WORKING_METHODS_DEFAULT, merge_official_and_working_stores
 from rsi_orchestrator.evolution.benchmark_suite import run_suite_batch
-from rsi_orchestrator.evolution.self_iterate import evaluate_gate, run_autonomous_evolution
+from rsi_orchestrator.evolution.self_iterate import diagnose_runs, evaluate_gate, run_autonomous_evolution
 
 HERE = PROJECT_DIR
 
@@ -57,28 +57,47 @@ def _build_failure_cases(
     cases: list[dict] = []
     for c in scorecard.get("cases") or []:
         outcome = c.get("outcome")
-        if outcome in ("MISS", "PARTIAL_OTHER_DEFECT", "PARTIAL_DEFECT_HIT", "FALSE_POSITIVE"):
-            cid = str(c.get("case_id") or "")
+        if outcome in (
+            "MISS",
+            "PARTIAL_OTHER_DEFECT",
+            "PARTIAL_DEFECT_HIT",
+            "FALSE_POSITIVE",
+            "SEMANTIC_ONLY",
+            "NEEDS_VERIFY",
+            "FP",
+            "ERROR",
+        ):
+            cid = str(c.get("case_id") or c.get("id") or "")
+            label = c.get("label")
+            expected_dec = c.get("expected_decision") or (
+                "REQUEST_CHANGES" if label == "positive" else ("APPROVE" if label == "negative" else None)
+            )
             entry: dict = {
                 "case_id": cid,
-                "kind": c.get("kind"),
+                "kind": c.get("kind") or label,
                 "outcome": outcome,
-                "expected": c.get("expected_decision"),
+                "expected": expected_dec,
                 "actual": c.get("actual_decision"),
                 "rounds": c.get("rounds"),
                 "controller_errors": c.get("controller_errors"),
             }
+            if c.get("strict_gates"):
+                entry["strict_gates"] = c["strict_gates"]
             if c.get("operation"):
                 entry.update(operation=c["operation"], comparison=c["comparison"])
-            mj = c.get("mechanism_judge")
+            mj = c.get("mechanism_judge") or c.get("judge")
             if isinstance(mj, dict) and mj:
                 entry["mechanism_judge"] = {
                     "verdict": mj.get("verdict"),
                     "reason": str(mj.get("reason") or "")[:240],
                 }
             if runs_dir is not None and cid:
-                rep_p = runs_dir / f"{cid}_report.json"
-                if rep_p.is_file():
+                rep_candidates = [
+                    runs_dir / f"{cid}_report.json",
+                    runs_dir / "cases" / cid / "report.json",
+                ]
+                rep_p = next((p for p in rep_candidates if p.is_file()), None)
+                if rep_p is not None:
                     try:
                         rep = json.loads(rep_p.read_text(encoding="utf-8"))
                         issues = rep.get("issues") or []
@@ -90,8 +109,12 @@ def _build_failure_cases(
                         )
                     except (OSError, ValueError):
                         pass
-                rs_p = runs_dir / "repro" / cid / "repro_summary.json"
-                if rs_p.is_file():
+                rs_candidates = [
+                    runs_dir / "repro" / cid / "repro_summary.json",
+                    runs_dir / "cases" / cid / "repro" / "repro_summary.json",
+                ]
+                rs_p = next((p for p in rs_candidates if p.is_file()), None)
+                if rs_p is not None:
                     try:
                         rs = json.loads(rs_p.read_text(encoding="utf-8"))
                         entry["repro_diagnostics"] = [
@@ -236,7 +259,9 @@ def run_goal_driven_outer_loop(
                     remote_mock=remote_mock,
                     analysis_main=source / "main.py",
                 )
-                return {"scorecard": sc, "diagnosis": {}}
+                pr_reports = sorted((out_d / "cases").glob("*/report.json")) if (out_d / "cases").is_dir() else []
+                diag = diagnose_runs(pr_reports, suite_scorecard=sc) if pr_reports else {}
+                return {"scorecard": sc, "diagnosis": diag}
             result = run_suite_batch(
                 suite_path,
                 out_dir=out_d,
@@ -393,11 +418,24 @@ def run_goal_driven_outer_loop(
             "evolution": None,
         }
 
-        if cur_recall >= target_recall and cur_fp == 0 and all(
-                (not c.get("operation") or c.get("hit")) and
-                c.get("investigation_status") == "converged" and c.get("review_status", "complete") == "complete" and
-                not c.get("critic_incomplete") and not c.get("snapshot_mismatch") and
-                c.get("actual_decision") in ("APPROVE", "REQUEST_CHANGES") for c in base_sc.get("cases", [])):
+        def _case_goal_clean(c: dict) -> bool:
+            if is_pr_diff_suite or c.get("label") in ("positive", "negative"):
+                return (
+                    c.get("outcome") != "ERROR"
+                    and c.get("investigation_status", "converged") == "converged"
+                    and c.get("critic_status", "complete") == "complete"
+                    and (c.get("review_status", "complete") == "complete" or c.get("runtime_only") is True)
+                )
+            return (
+                (not c.get("operation") or c.get("hit"))
+                and c.get("investigation_status") == "converged"
+                and c.get("review_status", "complete") == "complete"
+                and not c.get("critic_incomplete")
+                and not c.get("snapshot_mismatch")
+                and c.get("actual_decision") in ("APPROVE", "REQUEST_CHANGES")
+            )
+
+        if cur_recall >= target_recall and cur_fp == 0 and all(_case_goal_clean(c) for c in base_sc.get("cases", [])):
             goal_achieved = True
             stop_reason = "target_recall_achieved"
             generations.append(gen_rec)

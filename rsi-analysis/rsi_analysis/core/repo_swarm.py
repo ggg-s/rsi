@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import sys
 import time
 from collections import Counter, defaultdict
@@ -612,14 +613,37 @@ def _critic_recommendation(issue, review):
     return str(review.get("verdict") or "KEEP").upper()
 
 
+def _extract_last_json_dict(text: str, preferred_keys: tuple[str, ...] = ()) -> dict:
+    """Scan all `{` offsets with JSONDecoder.raw_decode so `{}` in prose or <think> never corrupts parsing."""
+    cleaned = re.sub(r"^(?:\s*<think>.*?</think>\s*)+", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+    decoder = json.JSONDecoder()
+    dicts: list[dict] = []
+    pos = 0
+    while True:
+        idx = cleaned.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(cleaned, idx)
+            if isinstance(obj, dict):
+                dicts.append(obj)
+            pos = max(idx + 1, end_idx)
+        except ValueError:
+            pos = idx + 1
+    if preferred_keys:
+        for obj in reversed(dicts):
+            if any(k in obj for k in preferred_keys):
+                return obj
+    if dicts:
+        return dicts[-1]
+    raise ValueError("No valid JSON object found")
+
+
 def _critic_response(model, messages, max_retries):
     for attempt in range(max_retries + 1):
         try:
             text = str(model.respond(messages) or "").strip()
-            result = json.loads(text[text.index("{"):text.rindex("}") + 1])
-            if not isinstance(result, dict):
-                raise ValueError("Invalid Critic response")
-            return result
+            return _extract_last_json_dict(text, preferred_keys=("reviews", "calls"))
         except Exception:
             if attempt == max_retries:
                 raise
@@ -727,8 +751,31 @@ def _validate_critic_batch_reviews(result, expected):
     return reviews, None
 
 
+def _salvage_partial_critic_reviews(result, expected):
+    """Preserve uniquely valid reviews when a large batch has 1-2 missing/malformed entries."""
+    if not isinstance(result, dict) or not isinstance(result.get("reviews"), list):
+        return {}
+    counts = Counter(
+        r.get("id") for r in result["reviews"] if isinstance(r, dict) and isinstance(r.get("id"), str)
+    )
+    salvaged = {}
+    for review in result["reviews"]:
+        if not isinstance(review, dict):
+            continue
+        iid = review.get("id")
+        if iid not in expected or counts.get(iid, 0) != 1:
+            continue
+        if review.get("verdict") not in ("KEEP", "DUPLICATE", "DOWNGRADE_NEEDS_VERIFY"):
+            continue
+        verdict = _critic_recommendation(copy.deepcopy(expected[iid]), copy.deepcopy(review))
+        if verdict in ("KEEP", "DUPLICATE", "DOWNGRADE_NEEDS_VERIFY"):
+            salvaged[iid] = {"verdict": verdict, "reason": str(review.get("reason") or "")[:160]}
+    return salvaged
+
+
 def _critic_batch(batch, model, repositories, max_retries, reads):
     expected = {issue["id"]: issue for issue in batch}
+    max_calls_per_round = max(4, min(10, len(batch)))
     context = _critic_context(copy.deepcopy(batch))
     prompt = context["system"]
     if repositories:
@@ -737,7 +784,7 @@ def _critic_batch(batch, model, repositories, max_retries, reads):
             "\nBefore deciding, independently check guards and callers when relevant. "
             f'You may return {{"calls":[{{"tool":"read_file","args":{{"repo":"{avail_repos}",'
             '"path":"exact/repo/relative/path.py","start":1,"end":40}}}}]}}. '
-            "Paths must exist in the snapshot (no '..'). At most two rounds of four reads each, "
+            f"Paths must exist in the snapshot (no '..'). At most two rounds of {max_calls_per_round} reads each, "
             f"then return final {{\"reviews\": [...]}} covering every issue ID {list(expected)}."
         )
     messages = [{"role": "system", "content": prompt},
@@ -745,15 +792,23 @@ def _critic_batch(batch, model, repositories, max_retries, reads):
     read_rounds = 0
     repairs_used = 0
     last_err = "Incomplete Critic batch"
+    best_partial: dict = {}
+    last_result: dict = {}
     for _turn in range(5):
         result = _critic_response(model, messages, max_retries)
+        last_result = result
         calls = result.get("calls")
         if not calls:
             reviews, rev_err = _validate_critic_batch_reviews(result, expected)
             if reviews is not None:
-                return result, reviews
+                return result, reviews, None
+            salvaged = _salvage_partial_critic_reviews(result, expected)
+            if len(salvaged) > len(best_partial):
+                best_partial = salvaged
             last_err = rev_err or "Invalid Critic reviews"
             if repairs_used >= 1:
+                if best_partial:
+                    return last_result, best_partial, last_err
                 raise ValueError(last_err)
             repairs_used += 1
             messages.extend([
@@ -766,15 +821,17 @@ def _critic_batch(batch, model, repositories, max_retries, reads):
             ])
             continue
 
-        if not repositories or read_rounds >= 2 or not isinstance(calls, list) or len(calls) > 4:
+        if not repositories or read_rounds >= 2 or not isinstance(calls, list) or len(calls) > max_calls_per_round:
             last_err = "Invalid Critic read budget"
             if repairs_used >= 1:
+                if best_partial:
+                    return last_result, best_partial, last_err
                 raise ValueError(last_err)
             repairs_used += 1
             messages.extend([
                 {"role": "assistant", "content": json.dumps(result, ensure_ascii=False)},
                 {"role": "user", "content": json.dumps({
-                    "tool_error": "Read budget exhausted or invalid calls list (max 2 read rounds, max 4 calls per round).",
+                    "tool_error": f"Read budget exhausted or invalid calls list (max 2 read rounds, max {max_calls_per_round} calls per round).",
                     "expected_issue_ids": list(expected),
                     "instruction": "Do NOT send more calls. Return final {\"reviews\": [...]} covering every expected issue ID now.",
                 }, ensure_ascii=False)},
@@ -814,6 +871,8 @@ def _critic_batch(batch, model, repositories, max_retries, reads):
             {"role": "assistant", "content": json.dumps({"calls": calls}, ensure_ascii=False)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ])
+    if best_partial:
+        return last_result, best_partial, last_err
     raise ValueError(last_err)
 
 
@@ -823,8 +882,9 @@ def run_critic_pass(
     *,
     max_retries: int = 2,
     repositories=None,
+    batch_size: int = 20,
 ) -> dict[str, Any]:
-    """Review every supported issue, isolating incomplete batches without contaminating investigation_status."""
+    """Review every supported issue, isolating incomplete entries without wiping valid sibling verdicts."""
     supported = [i for i in merged_report.get("issues", []) if i.get("status") == "supported"]
     if not supported:
         merged_report["critic_status"] = "complete"
@@ -833,12 +893,22 @@ def run_critic_pass(
         if repo is not None and repo.commit != merged_report["snapshots"][name]:
             raise ValueError("Critic snapshot mismatch")
     by_id, notes, reads, errors = {}, [], [], []
-    for offset in range(0, len(supported), 20):
-        batch = supported[offset:offset + 20]
+    step = max(1, int(batch_size))
+    for offset in range(0, len(supported), step):
+        batch = supported[offset:offset + step]
         try:
-            result, reviews = _critic_batch(batch, critic_model, repositories, max(0, int(max_retries)), reads)
+            result, reviews, partial_err = _critic_batch(batch, critic_model, repositories, max(0, int(max_retries)), reads)
             notes.extend(str(x)[:180] for x in result.get("cross_subsystem_notes") or [])
             by_id.update(reviews)
+            if partial_err is not None:
+                errors.append(str(partial_err)[:160])
+                for issue in batch:
+                    if issue["id"] not in reviews:
+                        issue["critic_review"] = {
+                            "verdict": "DOWNGRADE_NEEDS_VERIFY",
+                            "reason": "Review incomplete",
+                            "incomplete": True,
+                        }
         except Exception as exc:
             errors.append(str(exc)[:160] or type(exc).__name__)
             for issue in batch:

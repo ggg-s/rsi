@@ -1012,3 +1012,57 @@ class ConvergenceTests(unittest.TestCase):
             chk_rec = {"phase": "prefill", "status": "checked", "boundaries": ["op"], "observation": "ok", "evidence": []}
             with self.assertRaises(ValueError):
                 checked_record(sources, chk_rec, issue=False, allow_unreferenced_na=True)
+
+    def test_simplified_flat_protocol_converges_without_manual_call_chain_or_redundant_fields(self):
+        # 1. Open discovery -> flat supported update (no 20-key call_chain, compact string citation, alias fields)
+        # 2. Slim 2-field blocker (kind + missing)
+        # 3. Slim checked coverage (no explicit boundaries) + empty finish object {}
+        slim_cov = [
+            {"phase": ph, "status": "checked", "observation": f"checked {ph}", "evidence": "target:R1:2-4"}
+            for ph in LIFECYCLE_PHASES
+        ]
+        replies = iter([
+            self.read,
+            {
+                "updates": {
+                    "issues": [
+                        dict(self.discovery, id="S1"),
+                        {
+                            "id": "B1",
+                            "phase": "decode",
+                            "status": "blocked",
+                            "title": "driver stream timing",
+                            "impact": "needs runtime trace",
+                            "evidence": "target:R1:2-4",
+                            "blocker": {"kind": "runtime_evidence", "missing": "ACL stream ordering"},
+                        },
+                    ],
+                    "coverage": slim_cov,
+                }
+            },
+            {
+                "updates": {
+                    "issues": [
+                        {
+                            "id": "S1",
+                            "resource": "request.key",
+                            "status": "supported",
+                            "attribution": "introduced_by_pr",
+                            "conclusion": "submit(request.key) executes without draining prior state",
+                            "evidence": ["target:R1:2-4"],
+                        }
+                    ]
+                },
+                "finish": {},
+            },
+        ])
+        report, _ = self.run_agent(replies)
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertEqual(report["analysis_stats"]["controller_errors"], 0)
+        self.assertEqual(report["issue_summary"]["supported"], 1)
+        self.assertEqual(report["issue_summary"]["blocked"], 1)
+        s1 = next(i for i in report["issues"] if i["id"] == "S1")
+        self.assertEqual(s1["call_chain"]["status"], "closed")
+        self.assertEqual(s1["call_chain"]["edges"]["activation"]["anchor"], "if request.cancelled:")
+        self.assertEqual(s1["call_chain"]["edges"]["guard"]["anchor"], "submit(request.key)")
+        self.assertEqual(len(report["final_coverage_review"]), len(LIFECYCLE_PHASES))

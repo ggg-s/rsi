@@ -160,21 +160,26 @@ def _make_model(provider: str, model_name: str, reasoning_effort: str | None = N
 
 
 def _parse_json_response(raw: Any, fallback: dict[str, Any]) -> dict[str, Any]:
-    text = str(raw or "").strip()
-    if "```" in text:
-        for chunk in text.split("```"):
-            c = chunk.strip()
-            if c.startswith("json"):
-                c = c[4:].strip()
-            if c.startswith("{") and c.endswith("}"):
-                text = c
-                break
-    lo, hi = text.find("{"), text.rfind("}")
-    if lo != -1 and hi > lo:
+    text = re.sub(r"^(?:\s*<think>.*?</think>\s*)+", "", str(raw or ""), flags=re.DOTALL | re.IGNORECASE).strip()
+    decoder = json.JSONDecoder()
+    dicts: list[dict[str, Any]] = []
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
         try:
-            return json.loads(text[lo : hi + 1])
+            obj, end_idx = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                dicts.append(obj)
+            pos = max(idx + 1, end_idx)
         except ValueError:
-            pass
+            pos = idx + 1
+    for obj in reversed(dicts):
+        if "verdict" in obj:
+            return obj
+    if dicts:
+        return dicts[-1]
     out = dict(fallback)
     out["reason"] = text[:160]
     return out
@@ -283,19 +288,38 @@ def _build_judges(provider: str, model_name: str, cache_path: Path, reasoning_ef
             },
             "reported_issues": compact,
         }
-        raw = ask([
+        valid_ids = {i["id"] for i in compact}
+        messages = [
             {"role": "system", "content": gt_sys},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ])
-        parsed = _parse_json_response(raw, {})
-        if parsed.get("verdict") not in ("SAME_MECHANISM", "OTHER_DEFECT", "NO_MATCH"):
-            raise ValueError("Invalid mechanism verdict")
-        if parsed["verdict"] == "SAME_MECHANISM" and not (
-                parsed.get("matched_issue_ids") and set(parsed["matched_issue_ids"]) <= {i["id"] for i in compact}):
-            raise ValueError("Unknown or missing matched issue")
+        ]
+        parsed: dict[str, Any] = {}
+        last_err = "Invalid mechanism verdict"
+        for attempt in range(3):
+            raw = ask(messages)
+            parsed = _parse_json_response(raw, {})
+            verdict = str(parsed.get("verdict") or "").strip().upper()
+            matched = [str(x) for x in (parsed.get("matched_issue_ids") or []) if str(x) in valid_ids]
+            if verdict in ("SAME_MECHANISM", "OTHER_DEFECT", "NO_MATCH"):
+                if verdict != "SAME_MECHANISM" or matched:
+                    parsed["verdict"] = verdict
+                    parsed["matched_issue_ids"] = matched
+                    last_err = ""
+                    break
+                last_err = f"Unknown or missing matched_issue_ids (valid: {sorted(valid_ids)})"
+            else:
+                last_err = "verdict must be SAME_MECHANISM, OTHER_DEFECT, or NO_MATCH"
+            if attempt < 2:
+                messages = [
+                    *messages,
+                    {"role": "assistant", "content": str(raw or "")[:600]},
+                    {"role": "user", "content": f"Format error: {last_err}. Return ONLY one valid JSON object."},
+                ]
+        if last_err:
+            raise ValueError(last_err)
         res = {
-            "verdict": str(parsed.get("verdict") or "NO_MATCH").upper(),
-            "matched_issue_ids": [str(x) for x in (parsed.get("matched_issue_ids") or [])],
+            "verdict": parsed["verdict"],
+            "matched_issue_ids": parsed["matched_issue_ids"],
             "reason": str(parsed.get("reason") or "")[:180],
         }
         with cache_lock:
@@ -323,15 +347,33 @@ def _build_judges(provider: str, model_name: str, cache_path: Path, reasoning_ef
             },
             "reported_issue": compact,
         }
-        raw = ask([
+        if not pr_diff:
+            raise ValueError("Missing PR diff or invalid extra audit")
+        messages = [
             {"role": "system", "content": extra_sys},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ])
-        parsed = _parse_json_response(raw, {})
-        if not pr_diff or parsed.get("verdict") not in ("REAL_EXTRA_BUG", "PLAUSIBLE_EDGE_CASE", "FALSE_POSITIVE"):
+        ]
+        parsed: dict[str, Any] = {}
+        last_err = "Invalid extra audit"
+        for attempt in range(3):
+            raw = ask(messages)
+            parsed = _parse_json_response(raw, {})
+            verdict = str(parsed.get("verdict") or "").strip().upper()
+            if verdict in ("REAL_EXTRA_BUG", "PLAUSIBLE_EDGE_CASE", "FALSE_POSITIVE"):
+                parsed["verdict"] = verdict
+                last_err = ""
+                break
+            last_err = "verdict must be REAL_EXTRA_BUG, PLAUSIBLE_EDGE_CASE, or FALSE_POSITIVE"
+            if attempt < 2:
+                messages = [
+                    *messages,
+                    {"role": "assistant", "content": str(raw or "")[:600]},
+                    {"role": "user", "content": f"Format error: {last_err}. Return ONLY one valid JSON object."},
+                ]
+        if last_err:
             raise ValueError("Missing PR diff or invalid extra audit")
         res = {
-            "verdict": str(parsed.get("verdict") or "FALSE_POSITIVE").upper(),
+            "verdict": parsed["verdict"],
             "severity": str(parsed.get("severity") or "low").lower(),
             "reason": str(parsed.get("reason") or "")[:180],
         }
@@ -715,8 +757,14 @@ def _run_one_case(
                     "audit": ares,
                 })
 
+        pos_outcome = (
+            "STRICT_HIT"
+            if strict_hit
+            else ("SEMANTIC_ONLY" if semantic_hit else ("NEEDS_VERIFY" if blocked else "MISS"))
+        )
         return {
             "id": cid,
+            "case_id": cid,
             "repo": repo_name,
             "label": "positive",
             "failure_mode": case.get("failure_mode", "NONE"),
@@ -724,13 +772,15 @@ def _run_one_case(
             "intro_subject": case.get("intro_subject", ""),
             "investigation_status": report.get("investigation_status"),
             "review_status": report.get("review_status"),
+            "expected_decision": "REQUEST_CHANGES",
+            "actual_decision": pr_verdict.get("decision"),
+            "hit": strict_hit,
+            "false_positive": False,
+            "rounds": int(report.get("model_rounds") or 0),
+            "controller_errors": int((report.get("analysis_stats") or {}).get("controller_errors") or 0),
             "supported_count": len(supported),
             "blocked_count": len(blocked),
-            "outcome": (
-                "STRICT_HIT"
-                if strict_hit
-                else ("SEMANTIC_ONLY" if semantic_hit else ("NEEDS_VERIFY" if blocked else "MISS"))
-            ),
+            "outcome": pos_outcome,
             "semantic_hit": semantic_hit,
             "strict_hit": strict_hit,
             "strict_gates": strict_info,
@@ -771,8 +821,14 @@ def _run_one_case(
                 "audit": ares,
             })
 
+    neg_outcome = (
+        "FP"
+        if fp_ids or pr_verdict.get("decision") == "REQUEST_CHANGES"
+        else ("NEEDS_VERIFY" if pr_verdict.get("decision") == "NEEDS_DYNAMIC_VERIFY" else "TN")
+    )
     return {
         "id": cid,
+        "case_id": cid,
         "repo": repo_name,
         "label": "negative",
         "failure_mode": "NONE",
@@ -780,14 +836,16 @@ def _run_one_case(
         "intro_subject": case.get("intro_subject", ""),
         "investigation_status": report.get("investigation_status"),
         "review_status": report.get("review_status"),
+        "expected_decision": "APPROVE",
+        "actual_decision": pr_verdict.get("decision"),
+        "hit": neg_outcome == "TN",
+        "false_positive": neg_outcome == "FP",
+        "rounds": int(report.get("model_rounds") or 0),
+        "controller_errors": int((report.get("analysis_stats") or {}).get("controller_errors") or 0),
         "supported_count": len(supported),
         "blocked_count": len(blocked),
         "fp_issue_ids": fp_ids,
-        "outcome": (
-            "FP"
-            if fp_ids or pr_verdict.get("decision") == "REQUEST_CHANGES"
-            else ("NEEDS_VERIFY" if pr_verdict.get("decision") == "NEEDS_DYNAMIC_VERIFY" else "TN")
-        ),
+        "outcome": neg_outcome,
         "extra_audits": extra_audits,
         **mock_meta,
         "report_path": str(report_path),
@@ -1072,6 +1130,7 @@ def run_pr_diff_suite(
         "recall": strict_recall,
         "defect_recall": semantic_recall,
         "false_positives": neg_fp,
+        "total_controller_errors": sum(int(r.get("controller_errors") or 0) for r in results),
         "elapsed_s": round(time.time() - t_start, 1),
         "critic_incomplete_cases": critic_incomplete_cases,
         "mock_verification": {

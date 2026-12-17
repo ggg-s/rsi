@@ -79,6 +79,19 @@ def behavior_line(line):
                  or re.search(r"[\w\]\)]\s*(?:[+|&-]?=|\()", line)))
 
 
+def _expand_compact_citations(entries, repairs, *, kind="compact_citation"):
+    if not isinstance(entries, list):
+        return
+    for index, ref in enumerate(entries):
+        if isinstance(ref, str):
+            match = re.fullmatch(r"([\w.-]+:R[0-9]+):([0-9]+)(?:-([0-9]+))?", ref.strip())
+            if match:
+                rid, start, end = match.groups()
+                expanded = {"read_id": rid, "start": int(start), "end": int(end or start)}
+                entries[index] = expanded
+                repairs.append({"kind": kind, "evidence": expanded})
+
+
 def normalize_record(sources, value):
     """Normalize presentation only. All citations still resolve against pinned reads."""
     if not isinstance(value, dict):
@@ -92,18 +105,16 @@ def normalize_record(sources, value):
     if isinstance(raw.get("boundaries"), str) and raw["boundaries"].strip():
         raw["boundaries"] = [raw["boundaries"].strip()]
         repairs.append({"kind": "wrapped_singleton_boundary"})
-    if isinstance(raw.get("countercheck"), dict) and isinstance(raw["countercheck"].get("evidence"), dict):
-        raw["countercheck"]["evidence"] = [raw["countercheck"]["evidence"]]
-        repairs.append({"kind": "wrapped_singleton_countercheck_evidence"})
+    if isinstance(raw.get("countercheck"), dict):
+        cc_ev = raw["countercheck"].get("evidence")
+        if isinstance(cc_ev, (dict, str)):
+            raw["countercheck"]["evidence"] = [cc_ev]
+            repairs.append({"kind": "wrapped_singleton_countercheck_evidence"})
+        _expand_compact_citations(raw["countercheck"].get("evidence"), repairs)
     evidence = raw.get("evidence", [])
     if isinstance(evidence, list):
+        _expand_compact_citations(evidence, repairs)
         for index, ref in enumerate(evidence):
-            if isinstance(ref, str):
-                match = re.fullmatch(r"([\w.-]+:R[0-9]+):([0-9]+)(?:-([0-9]+))?", ref.strip())
-                if match:
-                    rid, start, end = match.groups()
-                    ref = {"read_id": rid, "start": int(start), "end": int(end or start)}
-                    repairs.append({"kind": "compact_citation", "evidence": ref})
             canonical = canonical_reference(sources, ref, field_path=f"evidence[{index}]")
             if canonical != ref:
                 repairs.append({"kind": "citation_display_fields", "evidence": canonical})

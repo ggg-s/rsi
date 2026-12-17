@@ -9,10 +9,11 @@ CITATION_SCHEMA = {"type": "object", "properties": {
     "read_id": {"type": "string"}, "start": {"type": "integer", "minimum": 1},
     "end": {"type": "integer", "minimum": 1}},
     "required": ["read_id", "start", "end"], "additionalProperties": False}
-EVIDENCE_SCHEMA = {"type": "array", "items": CITATION_SCHEMA, "maxItems": 8}
+CITATION_ITEM_SCHEMA = {"anyOf": [CITATION_SCHEMA, {"type": "string"}]}
+EVIDENCE_SCHEMA = {"type": "array", "items": CITATION_ITEM_SCHEMA, "maxItems": 8}
 COUNTERCHECK_SCHEMA = {"type": "object", "properties": {
     "outcome": {"type": "string", "enum": ["refutes", "does_not_refute", "unresolved"]},
-    "reason": {"type": "string"}, "evidence": {**EVIDENCE_SCHEMA, "minItems": 1}},
+    "reason": {"type": "string"}, "evidence": {"anyOf": [{**EVIDENCE_SCHEMA, "minItems": 1}, CITATION_SCHEMA, {"type": "string"}]}},
     "required": ["outcome", "reason", "evidence"], "additionalProperties": False}
 VERIFICATION_HINT_SCHEMA = {"type": "object", "properties": {
     "surface": {"type": "string", "enum": [
@@ -24,10 +25,13 @@ VERIFICATION_HINT_SCHEMA = {"type": "object", "properties": {
     "additionalProperties": False}
 RECORD_FIELDS = {
     "phase": {"type": "string", "enum": list(ALL_PHASES)},
-    **{key: {"type": "string"} for key in ("id", "question", "resource", "configuration", "observation",
-        "initial_question", "initial_resource", "initial_configuration", "next_read", "decision", "anchor", "reopen_reason")},
-    "evidence": EVIDENCE_SCHEMA, "next_evidence": {**EVIDENCE_SCHEMA, "maxItems": 4},
-    "boundaries": {"type": "array", "items": {"type": "string"}},
+    **{key: {"type": "string"} for key in (
+        "id", "question", "title", "resource", "configuration", "trigger", "observation", "impact",
+        "initial_question", "initial_resource", "initial_configuration",
+        "next_read", "next_step", "todo", "decision", "conclusion", "summary", "anchor", "reopen_reason")},
+    "evidence": {"anyOf": [EVIDENCE_SCHEMA, CITATION_SCHEMA, {"type": "string"}]},
+    "next_evidence": {**EVIDENCE_SCHEMA, "maxItems": 4},
+    "boundaries": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
     "countercheck": COUNTERCHECK_SCHEMA, "blocker": {"type": "object"}, "call_chain": {"type": "object"},
 }
 DISCOVERY_SCHEMA = {
@@ -47,20 +51,19 @@ ISSUE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
     "repair": {"type": ["object", "string"]},
     "verification_hint": VERIFICATION_HINT_SCHEMA,
     "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]}},
-    "required": ["id", "status", "observation", "evidence"],
+    "required": ["id", "status", "evidence"],
     "allOf": [
-        {"if": {"properties": {"status": {"const": "open"}}}, "then": {"required": ["next_read"]}},
-        {"if": {"properties": {"status": {"const": "refuted"}}}, "then": {"required": ["decision", "anchor"]}},
-        {"if": {"properties": {"status": {"const": "supported"}}}, "then": {"required": ["decision", "call_chain"]}},
+        {"if": {"properties": {"status": {"const": "supported"}}}, "then": {"required": ["decision"]}},
+        {"if": {"properties": {"status": {"const": "refuted"}}}, "then": {"required": ["decision"]}},
         {"if": {"properties": {"status": {"const": "blocked"}}}, "then": {"required": ["blocker"]}},
     ], "additionalProperties": False}
 COVERAGE_SCHEMA = {"type": "object", "properties": {**RECORD_FIELDS,
     "observed_modes": {"type": "array"},
     "status": {"type": "string", "enum": ["open", "checked", "not_applicable", "blocked"]}},
-    "required": ["phase", "status", "observation", "evidence"],
+    "required": ["phase", "status", "observation"],
     "allOf": [
         {"if": {"properties": {"status": {"const": "open"}}}, "then": {"required": ["next_read"]}},
-        {"if": {"properties": {"status": {"const": "checked"}}}, "then": {"required": ["boundaries"]}},
+        {"if": {"properties": {"status": {"const": "checked"}}}, "then": {"required": ["evidence"]}},
         {"if": {"properties": {"status": {"const": "blocked"}}}, "then": {"required": ["blocker"]}},
     ], "additionalProperties": False}
 
@@ -98,9 +101,14 @@ INVESTIGATION_TOOL = {
                             "evidence": {"type": "array", "items": {"type": "object"}},
                         }, "additionalProperties": False}},
                     "required": ["tool", "args"], "additionalProperties": False}},
-                "finish": {"type": "object", "properties": {
-                    "coverage_review": {"type": "array", "items": {"type": "object"}}},
-                    "required": ["coverage_review"], "additionalProperties": False},
+                "finish": {"anyOf": [
+                    {"type": "boolean"},
+                    {"type": "array", "items": {"type": "object"}},
+                    {"type": "object", "properties": {
+                        "coverage_review": {"type": "array", "items": {"type": "object"}},
+                        "symptom_resolution": {"type": "string"}},
+                     "additionalProperties": False},
+                ]},
             }, "additionalProperties": False,
         },
     },
