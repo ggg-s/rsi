@@ -130,17 +130,17 @@ Discovery example (always open, use a pinned read and an inclusive line range):
 {"hypothesis":"同一请求的块可能在写入完成前复用","trigger":"异步写入时取消请求",
  "evidence":"target:R3:20-25","impact":"迟到的写入覆盖新请求的数据"}
 
-Issue record example (supported — every edge under call_chain.edges wraps {read_id,start,end} in "evidence"):
+Issue record example (supported — omit call_chain.configuration so the controller fills it verbatim from initial_configuration):
 {"id":"I1","phase":"kv_transfer","resource":"events","status":"supported","attribution":"introduced_by_pr",
  "observation":"取消路径清空 events 前未排空后台队列，迟到回调会污染新请求",
  "decision":"触发条件、首个违约点、后果与源码修复方案",
  "evidence":[{"read_id":"target:R3","start":20,"end":25}],
- "call_chain":{"resource":"events","configuration":"...","edges":{
-   "activation":{"evidence":{"read_id":"target:R1","start":10,"end":18},"anchor":"if enable_async:","identity":"...","observation":"..."},
-   "producer":{"evidence":{"read_id":"target:R2","start":30,"end":40},"anchor":"queue.put(task)","identity":"...","observation":"..."},
-   "handoff":{"evidence":{"read_id":"target:R3","start":20,"end":25},"anchor":"events.clear()","identity":"...","observation":"..."},
-   "consumer":{"evidence":{"read_id":"target:R4","start":50,"end":58},"anchor":"free_blocks(ids)","identity":"...","observation":"..."},
-   "guard":{"evidence":{"read_id":"target:R3","start":18,"end":25},"anchor":"return","identity":"...","observation":"未先排空队列"}
+ "call_chain":{"resource":"events","edges":{
+   "activation":{"evidence":{"read_id":"target:R1","start":10,"end":18},"anchor":"if enable_async:","identity":"events","observation":"..."},
+   "producer":{"evidence":{"read_id":"target:R2","start":30,"end":40},"anchor":"queue.put(task)","identity":"events","observation":"..."},
+   "handoff":{"evidence":{"read_id":"target:R3","start":20,"end":25},"anchor":"events.clear()","identity":"events","observation":"..."},
+   "consumer":{"evidence":{"read_id":"target:R4","start":50,"end":58},"anchor":"free_blocks(ids)","identity":"events","observation":"..."},
+   "guard":{"evidence":{"read_id":"target:R3","start":18,"end":25},"anchor":"return","identity":"events","observation":"未先排空队列"}
  }},
  "repair":{"category":"framework_adaptation_defect","site":"file.py:20-25","change":"...","rationale":"..."},
  "verification_hint":{"surface":"kv_lifecycle","requires_real_hardware":false}}
@@ -155,9 +155,12 @@ Issue record example (refuted — anchor MUST copy one exact executable behavior
   decisive source read remains available. A hypothesis is worth recording when a cited implementation
   and a concrete candidate trigger/mechanism exist. Generic coverage gaps belong in coverage.
 - supported: provide decision (trigger, first broken contract, downstream impact, and concrete
-  framework code fix), evidence, and call_chain with resource, configuration and edges activation,
-  producer, handoff, consumer, guard. For each edge give identity, observation, evidence (one
+  framework code fix), evidence, and call_chain with resource and edges activation,
+  producer, handoff, consumer, guard (omit call_chain.configuration so the controller auto-fills it
+  verbatim from initial_configuration). For each edge give identity, observation, evidence (one
   read_id/start/end object), and anchor (one exact whole executable behavior line within that citation).
+  If the issue currently has an unresolved countercheck in state, include countercheck with
+  outcome="does_not_refute", reason, and evidence.
   If resource_pending is true, bind the concrete resource name in resource and call_chain.resource.
   Check decisive protections and competing explanations. A source-reachable feature combination
   may support a conditional risk even if deployment is unknown. You may also include an optional
@@ -184,12 +187,19 @@ Framework-First Accommodation Principle (框架代码补强优先，兼顾合理
      Explain why it is unreasonable and recommend the concrete parameter/configuration adjustment;
      if the framework currently fails silently or hangs instead of rejecting it early, also note
      the missing config-time validation guard.
-- refuted: provide decision and anchor of the decisive source behavior in evidence. Explain how it
-  rules out this exact hypothesis under the stated configuration. Local non-crash is NOT refutation:
-  before refuting a modified flag, extra output/computation (e.g. an enabled extra return tensor/LSE),
-  tuple signature, or cache/hash key construction, verify ALL reachable callers/unpackers and downstream
-  lookup/equality consumers; confirming that a C++/Python callee executes without throwing locally does
-  not rule out caller unpack/shape mismatches, silent wrong-value consumption, or cross-request cache collisions.
+- refuted: provide decision and anchor of the decisive source behavior in evidence. If the issue
+  currently has an unresolved countercheck in state, include countercheck with outcome="refutes",
+  reason, and evidence. Explain how it rules out this exact hypothesis under the stated configuration.
+  Local non-crash is NOT refutation: before refuting a modified flag, extra output/computation
+  (e.g. an enabled extra return tensor/LSE), tuple signature, or cache/hash key construction, verify
+  ALL reachable callers/unpackers and downstream lookup/equality consumers; confirming that a
+  C++/Python callee executes without throwing locally does not rule out caller unpack/shape
+  mismatches, silent wrong-value consumption, or cross-request cache collisions. Likewise, confirming
+  that a downstream wrapper/formatter safely discards an extra output without crashing does NOT
+  refute a silently overridden caller flag/parameter or unconditional extra memory allocation,
+  compute, or kernel-path dispatch on the hot path: an unjustified silent parameter/contract override
+  should be reported as supported (or closed as blocked with kind="runtime_evidence" if kernel-side
+  behavior/overhead cannot be confirmed statically), not refuted.
 - blocked: provide blocker with kind ("missing_source", "missing_configuration", or "runtime_evidence")
   and missing (what external source, config, or runtime observation is needed, plus optional next_action).
   Time, limited inspection, an ambiguous search, and missing reads in the current snapshot

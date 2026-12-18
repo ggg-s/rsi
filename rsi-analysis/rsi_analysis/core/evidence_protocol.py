@@ -141,6 +141,9 @@ def normalize_record(sources, value):
             if not isinstance(edge, dict) or "gap" in edge:
                 continue
             if "evidence" in edge:
+                if isinstance(edge["evidence"], list) and len(edge["evidence"]) == 1:
+                    edge["evidence"] = edge["evidence"][0]
+                    repairs.append({"kind": "unwrapped_singleton_edge_evidence", "edge": edge_name})
                 compact_edge = _parse_compact_citation(edge["evidence"])
                 if compact_edge is not None:
                     edge["evidence"] = compact_edge

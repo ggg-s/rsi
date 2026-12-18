@@ -1145,3 +1145,54 @@ class ConvergenceTests(unittest.TestCase):
         self.assertIn("return reject(request.key)", [c["anchor"] for c in err_entry["available_behavior_lines"]])
         self.assertEqual(report["investigation_status"], "converged")
         self.assertEqual(report["issue_summary"]["refuted"], 1)
+
+    def test_discovery_accepts_benign_open_fields_and_coverage_review_prompts_pending_reply_ids(self):
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        broken_json = '{"updates": {"issues": [{"hypothesis": "broken" "trigger": "x"}]}}'
+        replies = [
+            self.read,
+            broken_json,
+            {"updates": {"issues": [{**self.discovery, "id": "I1", "status": "open", "next_read": "check caller"}],
+                         "coverage": checked}},
+            {"updates": {"issues": [{"id": "I1", "status": "refuted",
+                                     "observation": "入口直接执行 return reject(request.key)"}]}},
+            {
+                "updates": {
+                    "issues": [
+                        {
+                            "id": "D2_reply",
+                            "phase": "ingress",
+                            "question": "broken",
+                            "resource": "request.key",
+                            "configuration": "x",
+                            "status": "refuted",
+                            "observation": "入口直接执行 return reject(request.key)",
+                            "evidence": [self.citation],
+                        }
+                    ]
+                },
+                "finish": {"coverage_review": [{"phase": ph, "observation": "ok"} for ph in LIFECYCLE_PHASES]},
+            },
+        ]
+        report, prompts = self.run_agent(iter(replies))
+        self.assertEqual(prompts[4]["work_item"]["kind"], "coverage_review")
+        self.assertIn("D2_reply", prompts[4]["work_item"]["instruction"])
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertEqual(report["review_status"], "complete")
+        self.assertEqual(report["pending_corrections"], [])
+        self.assertEqual(report["issue_summary"]["refuted"], 2)
+
+    def test_resolution_check_surfaces_unresolved_countercheck_reminder(self):
+        checked = [self.coverage(ph) for ph in LIFECYCLE_PHASES]
+        opened = {
+            **self.issue("I1", "ingress", "open"),
+            "countercheck": {"outcome": "unresolved", "reason": "Need caller check", "evidence": [self.citation]},
+        }
+        replies = [
+            self.read,
+            {"updates": {"issues": [opened], "coverage": checked}},
+            {"calls": [{"tool": "search_code", "args": {"query": "submit"}}]},
+        ]
+        _, prompts = self.run_agent(iter(replies), len(replies))
+        self.assertEqual(prompts[2]["resolution_check"].get("pending_countercheck_outcome"), "unresolved")
+        self.assertIn("does_not_refute", prompts[2]["resolution_check"]["instruction"])

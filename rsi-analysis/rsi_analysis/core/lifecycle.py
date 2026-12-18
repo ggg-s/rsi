@@ -147,8 +147,13 @@ def call_chain(sources, value, *, require_closed=False, salvage=False):
                 raise ValueError(f"call_chain.edges.{name}.anchor must quote a whole line within its evidence")
             if re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s|import\s|from\s|fn\s|func\s)", anchor):
                 raise ValueError(f"call_chain.edges.{name}.anchor needs behavior or dispatch, not a declaration/import/comment")
-            edges[name] = {"evidence": citation, "anchor": anchor,
-                           **{key: text_field(edge.get(key), f"call_chain.edges.{name}.{key}") for key in ("identity", "observation")}}
+            identity_val = edge.get("identity") if edge.get("identity") not in (None, "") else result["resource"]
+            edges[name] = {
+                "evidence": citation,
+                "anchor": anchor,
+                "identity": text_field(identity_val, f"call_chain.edges.{name}.identity"),
+                "observation": text_field(edge.get("observation"), f"call_chain.edges.{name}.observation"),
+            }
         except (ValueError, TypeError, KeyError) as error:
             if not salvage:
                 raise

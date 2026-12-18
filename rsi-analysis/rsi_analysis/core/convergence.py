@@ -277,17 +277,24 @@ def prepare_issue(raw, focus, issues, active_phases):
     if not phase and len(active_phases) == 1:
         phase = active_phases[0]
     if "hypothesis" in raw:
-        if raw.keys() - {"hypothesis", "trigger", "impact", "evidence", "id", "phase", "resource"}:
+        allowed_discovery_keys = {
+            "hypothesis", "trigger", "impact", "evidence", "id", "phase", "resource",
+            "status", "observation", "next_read", "attribution",
+        }
+        bad_keys = raw.keys() - allowed_discovery_keys
+        if bad_keys or (raw.get("status") not in (None, "", "open")):
             raise ValueError("Use a discovery alone. Submit decisions separately with their issue ID.")
         unbound = not raw.get("resource")
         hypothesis = text_field(raw["hypothesis"], "hypothesis")
         trigger = text_field(raw.get("trigger"), "trigger")
-        impact = text_field(raw.get("impact"), "impact")
+        impact = text_field(raw.get("impact") or raw.get("observation"), "impact")
         # The original hypothesis identifies the subject until the model binds a resource.
         raw = {"id": raw["id"], "phase": raw.get("phase", previous.get("phase", phase)), "status": "open",
                "question": hypothesis, "configuration": trigger, "observation": impact,
                "resource": raw.get("resource", hypothesis), "evidence": raw.get("evidence"),
-               "next_read": "Trace the trigger to the impact and check the strongest counterexample."}
+               "next_read": raw.get("next_read") or "Trace the trigger to the impact and check the strongest counterexample."}
+        if raw.get("attribution") in (None, "") and previous.get("attribution"):
+            raw["attribution"] = previous["attribution"]
     else:
         for alias, target in (("title", "question"), ("trigger", "configuration"), ("impact", "observation"),
                               ("conclusion", "decision"), ("summary", "decision"),
@@ -749,11 +756,21 @@ def _coerce_evidence_list(raw_ev):
     return out
 
 
-def correction_record(sources, raw, error, *, effective_raw=None):
+def correction_record(sources, raw, error, *, effective_raw=None, previous=None):
     """Keep the rejected record, exact valid anchors, and expected schema fragment for self-repair."""
     result = {"record": raw, "error": str(error)}
     error_text = str(error)
     inspected = effective_raw if isinstance(effective_raw, dict) else raw
+    if "changed original scope" in error_text and isinstance(previous, dict) and previous:
+        result["required_original_scope"] = {
+            "question": previous.get("initial_question", previous.get("question")),
+            "resource": previous.get("initial_resource", previous.get("resource")),
+            "configuration": previous.get("initial_configuration", previous.get("configuration")),
+        }
+        result["error"] = (
+            f"{error_text} Tip: omit unchanged question/resource/configuration and omit call_chain.configuration "
+            "so the controller fills them verbatim from the original issue."
+        )
     if isinstance(inspected, dict) and inspected.get("status") == "supported" and "call_chain" in error_text:
         result["expected_edge_shape"] = {
             "evidence": {"read_id": "target:R1", "start": 10, "end": 20},
@@ -1289,7 +1306,20 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             "work_observations": observations.get(memory_key, []),
             "recent_inspections": list(recent_inspections)}
         if focus["kind"] == "coverage_review" and pending_issues():
-            payload["pending_corrections"] = pending_issues()
+            pending_list = pending_issues()
+            payload["pending_corrections"] = pending_list
+            pending_ids = [entry.get("id") for entry in pending_list if entry.get("id")]
+            if pending_ids:
+                focus = {
+                    **focus,
+                    "instruction": (
+                        focus["instruction"]
+                        + f" Resolve pending_corrections {pending_ids} by resubmitting each affected issue "
+                        f"with its exact correction id (e.g. {pending_ids[0]}) before or together with finish, "
+                        "otherwise review_status will remain partial."
+                    ),
+                }
+                payload["work_item"] = focus
         if participant and issue_claims is not None:
             payload["peer_issues"] = issue_claims.peers(participant["shard_id"])
         selected = coverage.get(focus.get("id"), {}) if focus["kind"] == "phase" else issues.get(focus.get("id"), {})
@@ -1319,6 +1349,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     }
         elif focus["kind"] == "issue":
             stalled = focus["id"] in stalled_issues
+            pending_cc = (selected.get("countercheck") or {}).get("outcome")
             payload["resolution_check"] = {
                 "initial_question": selected.get("initial_question"),
                 "initial_resource": selected.get("initial_resource"),
@@ -1326,10 +1357,15 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "open_count": sum(r["status"] == "open" and not r.get("handoff_phase") for r in issues.values()),
                 "no_new_evidence": stalled,
                 "overlapping_issues": related_open_issues(issues, selected),
+                **({"pending_countercheck_outcome": pending_cc} if pending_cc == "unresolved" else {}),
                 "instruction": (
                     ("Previous turn added no new source reads or search observations to this issue. Reconcile existing reads or inspect the missing caller/consumer edge. "
                      if stalled else "") +
+                    ("This issue currently has an unresolved countercheck: when deciding supported you MUST include countercheck(outcome='does_not_refute'), and when deciding refuted you MUST include countercheck(outcome='refutes'). "
+                     if pending_cc == "unresolved" else "") +
                     "Verify both callee behavior AND all reachable callers/unpackers/consumers before deciding (a callee executing without local error does NOT refute a caller unpack mismatch, wrong output semantics, or cache-key collision). "
+                    "A downstream wrapper safely discarding an extra return value without crashing does NOT refute a silently overridden caller flag/parameter or unconditional extra allocation/compute/kernel-path overhead on the hot path; treat an unjustified silent parameter/contract override as supported (or blocked with kind='runtime_evidence' if kernel overhead cannot be confirmed statically), not refuted. "
+                    "When deciding supported, omit call_chain.configuration (the controller auto-fills it verbatim from initial_configuration). "
                     "If a verified guard truly rules out the mechanism end-to-end, cite a whole behavior line. "
                     "If only runtime execution can settle it, submit blocked(kind='runtime_evidence'). "
                     "Register any separate defect mechanism discovered along the way under a new issue ID.")}
@@ -1570,7 +1606,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         feedback["update_errors"] = [entry for entry in feedback["update_errors"]
                             if not (entry.get("kind") == field and entry.get("id") == previous_id)]
                         feedback["update_errors"].append({"id": previous_id, "kind": field,
-                            **correction_record(sources, original, error, effective_raw=raw)})
+                            **correction_record(sources, original, error, effective_raw=raw,
+                                                previous=state.get(previous_id) if field == "issues" else None)})
             focus_state = issues if focus["kind"] == "issue" else coverage
             if (focus.get("assessment") and focus["kind"] in ("issue", "phase")
                     and not (registered_discovery and focus["kind"] == "phase")
@@ -1636,6 +1673,14 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         and not focus.get("assessment") and assessment_focus is None):
                     assessment_focus = {key: value for key, value in focus.items()
                                         if key in ("kind", "id")}
+            if (errors == previous_errors and focus.get("mode") == "repair"
+                    and registered_discovery and feedback.get("update_errors")):
+                # Clear synthetic no-id discovery placeholders (D<round>_<idx>) once the repair
+                # turn validly registers a discovery; keep D<round>_reply until explicitly resubmitted.
+                feedback["update_errors"] = [
+                    entry for entry in feedback["update_errors"]
+                    if not re.fullmatch(r"D\d+_\d+", str(entry.get("id") or ""))
+                ]
             if "finish" in action:
                 if feedback.get("update_errors"):
                     # Preserve the current turn too. A valid finish returns before
