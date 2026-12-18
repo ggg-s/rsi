@@ -356,6 +356,7 @@ def run_inner_loop(
                 decider=strategy_decider,
                 provider=provider,
                 model_name=model_name,
+                reasoning_effort=reasoning_effort,
             )
         round_record["strategy_decision"] = strategy_decision
         strategy = strategy_decision["strategy"]
@@ -386,6 +387,7 @@ def run_inner_loop(
                 proposer=reflect_proposer,
                 provider=provider,
                 model_name=model_name,
+                reasoning_effort=reasoning_effort,
                 max_attempts=max_reflect_attempts,
             )
             round_record["reflection"] = reflection
@@ -413,6 +415,7 @@ def run_inner_loop(
                 proposer=code_proposer,
                 provider=provider,
                 model_name=model_name,
+                reasoning_effort=reasoning_effort,
                 run_tests=run_tests,
             )
             round_record["code_evolution"] = code_evo

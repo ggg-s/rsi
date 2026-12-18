@@ -334,6 +334,42 @@ def score_run(
     }
 
 
+def _build_evolution_model(
+    provider: str,
+    model_name: str | None,
+    *,
+    reasoning_effort: str | None = None,
+    default_antigravity: str | None = "gemini-4-neon-medium",
+):
+    """Build a unified LLM client for evolution/reflection/patch nodes with bounded timeout and reasoning_effort."""
+    from rsi_analysis.cli.main import resolve_model_timeout
+
+    call_timeout = resolve_model_timeout(None)
+    eff_reasoning = reasoning_effort or os.getenv("RSI_REASONING_EFFORT") or None
+    if provider == "antigravity":
+        from rsi_analysis.models.antigravity_model import AntigravityModel
+        return AntigravityModel(
+            model_name or default_antigravity,
+            timeout=call_timeout,
+            reasoning_effort=eff_reasoning,
+        )
+    if provider == "codex":
+        from rsi_analysis.models.codex_model import CodexModel
+        return CodexModel(
+            model_name,
+            timeout=call_timeout,
+            reasoning_effort=eff_reasoning,
+        )
+    from rsi_analysis.cli.main import ChatModel
+    return ChatModel(
+        os.getenv("RSI_MODEL_URL", ""),
+        model_name or os.getenv("RSI_MODEL", ""),
+        os.getenv("RSI_API_KEY"),
+        timeout=call_timeout,
+        reasoning_effort=eff_reasoning,
+    )
+
+
 def _load_proposals_from_model(
     report_path: Path,
     manifest_path: Path,
@@ -342,23 +378,19 @@ def _load_proposals_from_model(
     provider: str,
     model_name: str | None,
     methods_base: Path,
+    reasoning_effort: str | None = None,
 ) -> list[dict]:
     """Ask a model to distill confirmed/missed cases into domain-agnostic refinements."""
     score = score_run(report_path, manifest_path, target=target)
     report = json.loads(report_path.read_text(encoding="utf-8"))
     methods = json.loads(methods_base.read_text(encoding="utf-8"))
     method_ids = [m["id"] for m in methods]
-
-    if provider == "antigravity":
-        from rsi_analysis.models.antigravity_model import AntigravityModel
-        model = AntigravityModel(model_name, timeout=180)
-    elif provider == "codex":
-        from rsi_analysis.models.codex_model import CodexModel
-        model = CodexModel(model_name, timeout=180)
-    else:
-        from rsi_analysis.cli.main import ChatModel
-        model = ChatModel(os.getenv("RSI_MODEL_URL", ""), model_name or os.getenv("RSI_MODEL", ""),
-                          os.getenv("RSI_API_KEY"), timeout=120)
+    model = _build_evolution_model(
+        provider,
+        model_name,
+        reasoning_effort=reasoning_effort,
+        default_antigravity=None,
+    )
 
     sys_prompt = (
         "You are an RSI meta-learner. Distill verified reliability findings into reusable, "
@@ -611,22 +643,9 @@ def build_reflection_packet(
     return packet
 
 
-def _build_reflection_proposer(provider: str, model_name: str | None):
+def _build_reflection_proposer(provider: str, model_name: str | None, reasoning_effort: str | None = None):
     """Build an LLM-backed meta-learner that distills CONFIRMED bugs & REFUTED false positives into refinements."""
-    if provider == "antigravity":
-        from rsi_analysis.models.antigravity_model import AntigravityModel
-        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180)
-    elif provider == "codex":
-        from rsi_analysis.models.codex_model import CodexModel
-        model = CodexModel(model_name, timeout=180)
-    else:
-        from rsi_analysis.cli.main import ChatModel
-        model = ChatModel(
-            os.getenv("RSI_MODEL_URL", ""),
-            model_name or os.getenv("RSI_MODEL", ""),
-            os.getenv("RSI_API_KEY"),
-            timeout=120,
-        )
+    model = _build_evolution_model(provider, model_name, reasoning_effort=reasoning_effort)
 
     def _propose(packet: dict, rejection_feedback: list[dict] | None) -> list[dict]:
         sys_prompt = (
@@ -671,6 +690,7 @@ def reflect_and_evolve(
     proposer=None,
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     max_attempts: int = 2,
 ) -> dict:
     """Reflect on CONFIRMED + REFUTED runtime verdicts and evolve an isolated candidate store with bounded retry."""
@@ -706,7 +726,7 @@ def reflect_and_evolve(
             },
         }
 
-    prop_fn = proposer or _build_reflection_proposer(provider, model_name)
+    prop_fn = proposer or _build_reflection_proposer(provider, model_name, reasoning_effort=reasoning_effort)
     rejection_feedback: list[dict] | None = None
     last_evo: dict = {
         "candidate_store": str(candidate_store),
@@ -1151,22 +1171,9 @@ def _decode_evolution_json(raw: str, *, expect_list: bool = False, preferred_key
 check_patch_allowlist = guard.check_patch_allowlist
 
 
-def _build_code_patch_proposer(provider: str, model_name: str | None):
+def _build_code_patch_proposer(provider: str, model_name: str | None, reasoning_effort: str | None = None):
     """Build an LLM proposer that emits minimal domain-agnostic search/replace edits for allowlisted files."""
-    if provider == "antigravity":
-        from rsi_analysis.models.antigravity_model import AntigravityModel
-        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=240)
-    elif provider == "codex":
-        from rsi_analysis.models.codex_model import CodexModel
-        model = CodexModel(model_name, timeout=240)
-    else:
-        from rsi_analysis.cli.main import ChatModel
-        model = ChatModel(
-            os.getenv("RSI_MODEL_URL", ""),
-            model_name or os.getenv("RSI_MODEL", ""),
-            os.getenv("RSI_API_KEY"),
-            timeout=180,
-        )
+    model = _build_evolution_model(provider, model_name, reasoning_effort=reasoning_effort)
 
     sys_prompt = (
         "You are an RSI code-layer self-improvement engineer. Given recurring failure cases and diagnosis "
@@ -1216,7 +1223,7 @@ def _run_component_tests(root: Path) -> subprocess.CompletedProcess:
         result = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", "discover", "-s",
              "tests" if (directory / "tests").is_dir() else "."],
-            cwd=directory, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+            cwd=directory, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360,
             env={**os.environ, "PYTHONPATH": str(directory)},
         )
         if not result.returncode and not re.search(r"Ran [1-9]\d* tests? in ", result.stderr):
@@ -1236,6 +1243,7 @@ def evolve_code_patch(
     proposer=None,
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     max_attempts: int = 2,
     run_tests: bool = True,
     allowlist: frozenset[str] = CODE_EVOLUTION_ALLOWLIST,
@@ -1272,7 +1280,7 @@ def evolve_code_patch(
         "failure_cases": failure_cases or [],
         "files": file_contents,
     }
-    prop_fn = proposer or _build_code_patch_proposer(provider, model_name)
+    prop_fn = proposer or _build_code_patch_proposer(provider, model_name, reasoning_effort=reasoning_effort)
     last_err: str | None = None
     last_rationale: str | None = None
     attempts_used = 0
@@ -1613,6 +1621,7 @@ def auto_escalate_evolution(
     suite_evaluator=None,
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     run_tests: bool = True,
     promote: bool = True,
     log_path: Path | None = None,
@@ -1669,22 +1678,9 @@ EVOLUTION_STRATEGIES: tuple[str, ...] = (
 )
 
 
-def _build_strategy_decider(provider: str, model_name: str | None):
+def _build_strategy_decider(provider: str, model_name: str | None, reasoning_effort: str | None = None):
     """Build an LLM meta-decision agent that inspects evidence and decides HOW RSI should self-iterate."""
-    if provider == "antigravity":
-        from rsi_analysis.models.antigravity_model import AntigravityModel
-        model = AntigravityModel(model_name or "gemini-4-neon-medium", timeout=180)
-    elif provider == "codex":
-        from rsi_analysis.models.codex_model import CodexModel
-        model = CodexModel(model_name, timeout=180)
-    else:
-        from rsi_analysis.cli.main import ChatModel
-        model = ChatModel(
-            os.getenv("RSI_MODEL_URL", ""),
-            model_name or os.getenv("RSI_MODEL", ""),
-            os.getenv("RSI_API_KEY"),
-            timeout=120,
-        )
+    model = _build_evolution_model(provider, model_name, reasoning_effort=reasoning_effort)
 
     sys_prompt = (
         "You are the RSI Meta-Decision Agent governing both inner-loop and outer-loop self-iteration.\n"
@@ -1735,6 +1731,7 @@ def decide_evolution_strategy(
     decider=None,
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     """Ask the LLM meta-decision agent how to self-iterate, enforcing deterministic allowlist/enum sanitization."""
     allowlist = guard.ALLOWED.intersection(allowlist)
@@ -1751,7 +1748,7 @@ def decide_evolution_strategy(
         "directly_tested_operations": sorted({c["operation"] for c in failure_cases or [] if c.get("operation")}),
         "editable_bodies": {k: guard.BODIES.get(k, ["prompt literals"]) for k in allowlist},
     }
-    decide_fn = decider or _build_strategy_decider(provider, model_name)
+    decide_fn = decider or _build_strategy_decider(provider, model_name, reasoning_effort=reasoning_effort)
     raw_decision = decide_fn(context)
 
     strategy = str(raw_decision.get("strategy") or "NO_OP").strip().upper()
@@ -1807,6 +1804,7 @@ def run_autonomous_evolution(
     review: guard.IndependentReview | None = None,
     provider: str = "antigravity",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     run_tests: bool = True,
     promote: bool = True,
     log_path: Path | None = None,
@@ -1829,6 +1827,7 @@ def run_autonomous_evolution(
         decider=decider,
         provider=provider,
         model_name=model_name,
+        reasoning_effort=reasoning_effort,
     )
     strategy = decision["strategy"]
     if strategy in ("NO_OP", "DYNAMIC_VERIFY_FIRST"):
@@ -1862,6 +1861,7 @@ def run_autonomous_evolution(
                 proposer=rule_proposer,
                 provider=provider,
                 model_name=model_name,
+                reasoning_effort=reasoning_effort,
             )
 
         elif baseline_suite:
@@ -1884,7 +1884,7 @@ def run_autonomous_evolution(
                     "allowed_phases": list(ALL_PHASES),
                     "diagnosis": diagnosis,
                 }
-                propose = rule_proposer or _build_reflection_proposer(provider, model_name)
+                propose = rule_proposer or _build_reflection_proposer(provider, model_name, reasoning_effort=reasoning_effort)
                 rule_res = evolve_candidate(propose(packet, None), methods_base, current_store, cand_store,
                                             valid_sources={c["case_id"] for c in failures})
         if not rule_res or not rule_res.get("accepted"):
@@ -1906,6 +1906,7 @@ def run_autonomous_evolution(
             proposer=code_proposer,
             provider=provider,
             model_name=model_name,
+            reasoning_effort=reasoning_effort,
             run_tests=run_tests,
         )
         if code_res["passed"] and code_res.get("patch_path"):

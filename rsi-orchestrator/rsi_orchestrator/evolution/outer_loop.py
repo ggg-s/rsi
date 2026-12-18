@@ -469,6 +469,7 @@ def run_goal_driven_outer_loop(
             candidate_evaluator=_candidate_evaluator,
             provider=provider,
             model_name=model,
+            reasoning_effort=reasoning_effort,
             run_tests=run_tests,
             promote=True,
             review=review,
