@@ -1182,20 +1182,20 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                       if phase not in coverage or coverage[phase]["status"] == "open"]
         if pending or unexamined:
             raise ValueError(f"Continue investigation. Open issues: {pending}. Open or unexamined phases: {unexamined}")
-        if is_pr_diff and 0 < len(changed_runtime_paths) <= 12:
+        if is_pr_diff and 0 < len(changed_runtime_paths) <= 24:
             unread_changed = _unread_changed_runtime_paths()
             near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
             if unread_changed and not near_timeout:
                 raise ValueError(
-                    f"Continue PR-diff investigation. Unread changed runtime file(s): {unread_changed}. "
+                    f"Continue PR-diff investigation. Unread changed runtime file(s): {unread_changed[:12]}. "
                     "Read and audit each modified runtime file before finishing."
                 )
-        if is_pr_diff and 0 < len(changed_hunks) <= 16:
+        if is_pr_diff and 0 < len(changed_hunks) <= 32:
             uncovered_hunks = _uncovered_changed_hunks()
             near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
             if uncovered_hunks and not near_timeout:
                 raise ValueError(
-                    f"Continue PR-diff investigation. Uncovered modified hunk(s): {uncovered_hunks[:8]}. "
+                    f"Continue PR-diff investigation. Uncovered modified hunk(s): {uncovered_hunks[:10]}. "
                     "Read the source around each modified hunk/function before finishing (reading a different "
                     "part of the same file does not cover an unread modified function)."
                 )
@@ -1373,11 +1373,12 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
             unread_changed = _unread_changed_runtime_paths()
             uncovered_hunks = _uncovered_changed_hunks()
             file_issue_counts = _changed_file_issue_counts()
-            heavily_audited = [p for p, cnt in file_issue_counts.items() if cnt >= 3]
+            heavily_audited = [p for p, cnt in file_issue_counts.items() if cnt >= 2]
             pr_cov = {
                 "changed_runtime_count": len(changed_runtime_paths),
                 "unread_changed_runtime_paths": unread_changed[:12],
                 "uncovered_changed_hunks": uncovered_hunks[:12],
+                **({"next_uncovered_hunk": uncovered_hunks[0]} if uncovered_hunks else {}),
                 "per_file_issue_counts": file_issue_counts,
             }
             if focus["kind"] == "issue":
@@ -1386,11 +1387,11 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     "If unread changed files or uncovered hunks remain, batch reads for them and register every independent defect mechanism under its own ID.")
             elif (unread_changed or uncovered_hunks) and heavily_audited:
                 pr_cov["breadth_first_warning"] = (
-                    f"File(s) {heavily_audited} already have >=3 registered issues while "
+                    f"File(s) {heavily_audited} already have >=2 registered issues while "
                     f"{len(unread_changed)} file(s) and {len(uncovered_hunks)} modified hunk(s) remain uncovered "
                     f"(e.g. {(uncovered_hunks or unread_changed)[:5]}). "
                     "Stop opening additional secondary issues on heavily-audited files until every modified "
-                    "runtime hunk/function receives a first-pass audit."
+                    "runtime file and hunk receives a first-pass audit."
                 )
             elif unread_changed or uncovered_hunks:
                 pr_cov["instruction"] = (

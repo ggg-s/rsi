@@ -179,6 +179,8 @@ def run_goal_driven_outer_loop(
     case_ids: str = "",
     baseline_scorecard: Path | None = None,
     max_turns: int = 0,
+    screen_failures_first: bool = False,
+    screen_max_cases: int = 8,
     # Injectable hooks for deterministic unit testing
     suite_runner: Callable[[Path, Path, Path | None], dict] | None = None,
     decider=None,
@@ -230,11 +232,12 @@ def run_goal_driven_outer_loop(
                                          provider=provider, model=model, workers=workers,
                                          upstream=upstream, reasoning_effort=reasoning_effort)
 
-    def _eval(store: Path, out_d: Path, patch_p: Path | None) -> dict:
+    def _eval(store: Path, out_d: Path, patch_p: Path | None, *, case_ids_override: str | None = None) -> dict:
         if suite_runner is not None:
             return suite_runner(store, out_d, patch_p)
         if out_d.exists() and any(out_d.iterdir()):
             raise ValueError("Use a fresh outer-loop work directory for independent evaluation")
+        eff_case_ids = case_ids_override if case_ids_override is not None else case_ids
         with guard.analysis_copy(repo_root, patch_p) as source:
             if is_pr_diff_suite:
                 sc = pr_diff_eval.run_pr_diff_suite(
@@ -252,7 +255,7 @@ def run_goal_driven_outer_loop(
                     full_cache_root=full_cache_root,
                     upstream_vllm=upstream,
                     no_extra_audit=no_extra_audit,
-                    case_ids=case_ids,
+                    case_ids=eff_case_ids,
                     baseline_scorecard=baseline_scorecard,
                     verify_mock=verify_mock,
                     executor=executor,
@@ -451,6 +454,50 @@ def run_goal_driven_outer_loop(
         cand_eval_holder: dict[str, dict] = {}
 
         def _candidate_evaluator(cand_store: Path, patch_p: Path | None) -> dict:
+            if (
+                screen_failures_first
+                and is_pr_diff_suite
+                and suite_runner is None
+                and failure_cases
+                and screen_max_cases > 0
+            ):
+                screen_ids = [
+                    str(c["case_id"])
+                    for c in failure_cases
+                    if c.get("case_id") and c.get("outcome") in ("MISS", "NEEDS_VERIFY", "SEMANTIC_ONLY", "ERROR")
+                ][:screen_max_cases]
+                if 0 < len(screen_ids) < len(expected_case_ids):
+                    print(
+                        f"[outer_loop] gen {gen_idx}: fast-screening {len(screen_ids)} failed cases first: {screen_ids}",
+                        flush=True,
+                    )
+                    scr_ev = _eval(
+                        cand_store,
+                        gen_dir / "screen_runs",
+                        patch_p,
+                        case_ids_override=",".join(screen_ids),
+                    )
+                    scr_sc = scr_ev["scorecard"]
+                    scr_hits = sum(
+                        1 for c in (scr_sc.get("cases") or []) if c.get("outcome") == "STRICT_HIT"
+                    )
+                    if scr_hits == 0:
+                        print(
+                            f"[outer_loop] gen {gen_idx}: fast-screen recovered 0/{len(screen_ids)} failed cases; skipping full suite.",
+                            flush=True,
+                        )
+                        rejected_sc = {
+                            **scr_sc,
+                            "recall": 0.0,
+                            "fast_screen_rejected": True,
+                            "screen_case_ids": screen_ids,
+                        }
+                        cand_eval_holder["eval"] = {"scorecard": rejected_sc, "diagnosis": scr_ev.get("diagnosis") or {}}
+                        return rejected_sc
+                    print(
+                        f"[outer_loop] gen {gen_idx}: fast-screen recovered {scr_hits}/{len(screen_ids)} failed cases; running full suite.",
+                        flush=True,
+                    )
             ev = _eval(cand_store, gen_dir / "candidate_runs", patch_p)
             cand_eval_holder["eval"] = ev
             return ev["scorecard"]
@@ -571,6 +618,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-turns", type=int, default=0)
     parser.add_argument("--case-ids", default="")
     parser.add_argument("--baseline-scorecard", type=Path, help="PR-Diff retention comparison for reporting only")
+    parser.add_argument("--screen-failures-first", action="store_true",
+                        help="Two-stage candidate eval: fast-screen failed cases first and skip full suite if 0 recovered")
+    parser.add_argument("--screen-max-cases", type=int, default=8,
+                        help="Maximum failed cases to run in fast-screen stage (default: 8)")
     parser.add_argument("--no-extra-audit", action="store_true")
     parser.add_argument("--clean-cache-root", type=Path, default=pr_diff_eval.DEFAULT_CLEAN_CACHE)
     parser.add_argument("--full-cache-root", type=Path, default=pr_diff_eval.DEFAULT_FULL_CACHE)
@@ -626,6 +677,8 @@ def main(argv: list[str] | None = None) -> int:
         case_ids=args.case_ids,
         baseline_scorecard=args.baseline_scorecard,
         max_turns=args.max_turns,
+        screen_failures_first=args.screen_failures_first,
+        screen_max_cases=args.screen_max_cases,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if (summary["goal_achieved"] or summary["stop_reason"] == "eval_only_completed") else 1

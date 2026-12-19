@@ -1304,10 +1304,13 @@ def main():
             repo = stack.enter_context(open_repository(target_path, args.ref, kind=target_kind))
             upstream = None
             if upstream_path:
+                up_p = Path(upstream_path)
+                up_is_git_root = (up_p / ".git").exists() or ((up_p / "HEAD").is_file() and (up_p / "objects").is_dir())
                 eff_upstream_ref = args.upstream_ref
                 if (
                     eff_upstream_ref is None
                     and upstream_kind != "directory"
+                    and up_is_git_root
                     and (args.ref or args.base or args.previous_release)
                     and getattr(repo, "commit", None)
                 ):

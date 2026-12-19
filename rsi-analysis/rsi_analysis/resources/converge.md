@@ -202,8 +202,11 @@ Framework-First Accommodation Principle (框架代码补强优先，兼顾合理
   behavior/overhead cannot be confirmed statically), not refuted.
 - blocked: provide blocker with kind ("missing_source", "missing_configuration", or "runtime_evidence")
   and missing (what external source, config, or runtime observation is needed, plus optional next_action).
-  Time, limited inspection, an ambiguous search, and missing reads in the current snapshot
-  are not blockers. Omit next_read in terminal states.
+  Do NOT mark a deterministic static contract/type bug as blocked when source already proves the mismatch
+  under an in-scope branch (e.g., adding a Python list to a `np.ndarray` expecting concatenation, calling a
+  method with an incompatible signature/duplicate keyword, or indexing with the wrong dimension): report it
+  directly as `supported`. Time, limited inspection, an ambiguous search, and missing reads in the current
+  snapshot are not blockers. Omit next_read in terminal states.
 
 Coverage record:
 {"phase":"scheduling","status":"checked","observation":"说明正常路径、实际交接及异常分支分别检查到什么",

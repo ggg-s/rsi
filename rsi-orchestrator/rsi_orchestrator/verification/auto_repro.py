@@ -1120,8 +1120,11 @@ def verify_report(
     scenario: str | None = None,
     service_http_smoke: bool = True,
     escalate_service_http: bool | None = None,
+    max_issues: int | None = None,
+    max_verify_seconds: int | None = None,
 ) -> dict:
     """Verify actionable issues in `report_path` against `target_repo` and emit manifest + verified report."""
+    verify_started = time.monotonic()
     report = json.loads(report_path.read_text(encoding="utf-8"))
     issues = verification_issues(report)
     exec_repo, verified_commit = _verification_snapshot(report, target_repo, out_dir, head_sha)
@@ -1381,7 +1384,23 @@ def verify_report(
                 "detail": str(exc)[-500:],
             }
 
-    for idx, issue in enumerate(issues, start=1):
+    eff_max_issues = (
+        int(max_issues)
+        if max_issues is not None
+        else int(os.getenv("RSI_AUTO_REPRO_MAX_ISSUES", "8") or "8")
+    )
+    eff_max_seconds = (
+        int(max_verify_seconds)
+        if max_verify_seconds is not None
+        else int(os.getenv("RSI_AUTO_REPRO_MAX_SECONDS", "600") or "600")
+    )
+    pr_changed_paths = set(
+        str(p).strip()
+        for p in ((report.get("pr_metadata") or {}).get("changed_paths") or [])
+        if str(p).strip()
+    )
+    eligible_issues: list[tuple[int, dict]] = []
+    for orig_idx, issue in enumerate(issues, start=1):
         status = str(issue.get("status") or "").strip().lower()
         if status not in ("supported", "open", "runtime_unverified", "blocked"):
             continue
@@ -1391,6 +1410,33 @@ def verify_report(
             "missing_source",
         ):
             continue
+        eligible_issues.append((orig_idx, issue))
+
+    def _issue_priority(pair: tuple[int, dict]) -> tuple[int, int, int, int]:
+        orig_idx, iss = pair
+        attr = str(iss.get("attribution") or "").strip()
+        st = str(iss.get("status") or "").strip().lower()
+        blk_kind = str((iss.get("blocker") or {}).get("kind") or "").strip()
+        ev_paths = {
+            str(ref.get("path") or "").strip()
+            for ref in (iss.get("evidence") or [])
+            if isinstance(ref, dict) and ref.get("path")
+        }
+        return (
+            0 if attr in ("introduced_by_pr", "amplified_by_pr") else 1,
+            0 if (st == "supported" or (st == "blocked" and blk_kind == "runtime_evidence")) else 1,
+            0 if (pr_changed_paths and bool(ev_paths & pr_changed_paths)) else 1,
+            orig_idx,
+        )
+
+    eligible_issues.sort(key=_issue_priority)
+    if eff_max_issues > 0 and len(eligible_issues) > eff_max_issues:
+        eligible_issues = eligible_issues[:eff_max_issues]
+
+    for idx, issue in eligible_issues:
+        if eff_max_seconds > 0 and results and (time.monotonic() - verify_started) >= eff_max_seconds:
+            break
+        status = str(issue.get("status") or "").strip().lower()
 
         issue_id = str(issue.get("id") or f"I{idx}").strip()
         http_serve_available = bool(os.getenv("RSI_MOCK_SERVE_URL")) or (
@@ -1692,9 +1738,15 @@ def verify_report(
                     )
             if verdict == "CONFIRMED" and (after_res or {}).get("status") == "NOT_TRIGGERED":
                 v_issue["verified_real_bug"] = True
+            if verdict == "CONFIRMED":
                 is_pr_report = bool(verified_report.get("pr_metadata") or "pr_verdict" in verified_report)
                 is_mitigated = bool(v_issue.get("service_mitigated"))
-                if is_pr_report:
+                was_blocked_rt = (
+                    str(v_issue.get("status") or "").lower() == "blocked"
+                    and (v_issue.get("blocker") or {}).get("kind") == "runtime_evidence"
+                )
+                has_after_pass = (after_res or {}).get("status") == "NOT_TRIGGERED"
+                if is_pr_report and (has_after_pass or was_blocked_rt):
                     attr = v_issue.get("attribution")
                     if attr in ("introduced_by_pr", "amplified_by_pr"):
                         if str(v_issue.get("status") or "").lower() != "supported":

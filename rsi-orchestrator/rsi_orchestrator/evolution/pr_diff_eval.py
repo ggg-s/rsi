@@ -273,7 +273,16 @@ def _build_judges(provider: str, model_name: str, cache_path: Path, reasoning_ef
             if ckey in cache:
                 return dict(cache[ckey])
 
-        fix_diff = _read_diff(full_repo, f"{case['fix_sha']}~1", case["fix_sha"], [case["target_file"]], max_chars=9000)
+        target_files = [case["target_file"]] if case.get("target_file") else []
+        fix_diff = _read_diff(full_repo, f"{case['fix_sha']}~1", case["fix_sha"], target_files, max_chars=9000)
+        if not fix_diff and case.get("fix_sha"):
+            try:
+                _ensure_clean_intro_commit(case["repo"], full_repo, case["fix_sha"])
+                fix_diff = _read_diff(full_repo, f"{case['fix_sha']}~1", case["fix_sha"], target_files, max_chars=9000)
+                if not fix_diff and target_files:
+                    fix_diff = _read_diff(full_repo, f"{case['fix_sha']}~1", case["fix_sha"], [], max_chars=9000)
+            except Exception:
+                pass
         if not fix_diff:
             raise ValueError("Missing reference fix diff")
         payload = {
