@@ -161,7 +161,9 @@ class ChatModel:
         self.json_object = json_mode == "on" or (
             json_mode == "auto" and (urlsplit(url).hostname == "api.deepseek.com" or is_deepseek_model)
         )
-        self.native_investigation = self.json_object and urlsplit(url).hostname == "api.deepseek.com"
+        self.native_investigation = self.json_object and (
+            urlsplit(url).hostname == "api.deepseek.com" or is_deepseek_model
+        )
         self.headers = {"Content-Type": "application/json"}
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
@@ -193,16 +195,31 @@ class ChatModel:
                     resp_body = response.read(2 * 1024 * 1024 + 1)
                 break
             except HTTPError as error:
-                if error.code == 400 and self._json_mode == "auto" and not native and self.json_object:
-                    self.json_object = False
-                    body.pop("response_format", None)
-                    request = Request(
-                        self.url,
-                        data=json.dumps(body).encode("utf-8"),
-                        headers=self.headers,
-                        method="POST",
-                    )
-                    continue
+                if error.code == 400 and self._json_mode == "auto":
+                    if native:
+                        native = False
+                        self.native_investigation = False
+                        body.pop("tools", None)
+                        body.pop("tool_choice", None)
+                        if self.json_object:
+                            body["response_format"] = {"type": "json_object"}
+                        request = Request(
+                            self.url,
+                            data=json.dumps(body).encode("utf-8"),
+                            headers=self.headers,
+                            method="POST",
+                        )
+                        continue
+                    if self.json_object:
+                        self.json_object = False
+                        body.pop("response_format", None)
+                        request = Request(
+                            self.url,
+                            data=json.dumps(body).encode("utf-8"),
+                            headers=self.headers,
+                            method="POST",
+                        )
+                        continue
                 if error.code in (502, 503, 504) and attempt < self.max_retries:
                     time.sleep(1.0 * (attempt + 1))
                     continue

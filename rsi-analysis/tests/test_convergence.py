@@ -1222,8 +1222,20 @@ class ConvergenceTests(unittest.TestCase):
         list_upd = decode_action(json.dumps({"updates": [{"id": "I1", "status": "open"}, {"phase": "ingress", "status": "checked"}]}))
         self.assertEqual(len(list_upd["updates"]["issues"]), 1)
         self.assertEqual(len(list_upd["updates"]["coverage"]), 1)
+        bare_calls = decode_action(json.dumps([{"tool": "read_file", "args": {"repo": "target", "path": "engine.py", "start": 1, "end": 4}}]))
+        self.assertEqual(len(bare_calls["calls"]), 1)
+        leading_json_dsml = (
+            '{"repo":"target","path":"engine.py","start":1,"end":4}</｜DSML｜ parameter>\n'
+            '</｜DSML｜ invoke>\n'
+            '<｜DSML｜ invoke name="search_code">\n'
+            '<｜DSML｜ parameter name="args">{"repo":"target","query":"submit"}</｜DSML｜ parameter>\n'
+            '</｜DSML｜ invoke>'
+        )
+        decoded_tail = decode_action(leading_json_dsml)
+        self.assertEqual(decoded_tail["calls"][0]["tool"], "search_code")
 
     def test_canonical_reference_rebinds_to_matching_window_on_same_file_and_accepts_short_compact_ref(self):
+        from rsi_analysis.core.convergence import citations
         from rsi_analysis.core.evidence_protocol import normalize_record
         from rsi_analysis.inputs.repository import Sources
         with open_repository(self.source, kind="directory") as repo:
@@ -1233,3 +1245,5 @@ class ConvergenceTests(unittest.TestCase):
             raw = {"evidence": ["R1:2-4"]}
             norm, _ = normalize_record(sources, raw)
             self.assertEqual(norm["evidence"], [{"read_id": "target:R2", "start": 2, "end": 4}])
+            cited = citations(sources, [{"read_id": "target:R1", "start": 2, "end": 4}], required=True)
+            self.assertEqual(cited[0]["read_id"], "target:R2")

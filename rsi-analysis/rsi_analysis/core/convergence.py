@@ -210,12 +210,14 @@ def decode_action(reply):
     result = {"updates": {}, "calls": []}
     if not rest:
         raise ValueError("Return one JSON object")
-    if rest.startswith("<"):
+    if rest.startswith("<") or ("DSML" in rest and "invoke" in rest.lower()):
         xml_decoded = _decode_xml_tool_calls(rest)
         if xml_decoded is not None:
             return xml_decoded
     while rest:
         part, end = decoder.raw_decode(rest)
+        if isinstance(part, list) and part and all(isinstance(x, dict) and set(x) == {"tool", "args"} for x in part):
+            part = {"calls": part}
         if isinstance(part, dict):
             # Ignore harmless model commentary keys only when a real protocol key is also present.
             if part.keys() & _PROTOCOL_KEYS:
@@ -264,8 +266,11 @@ def decode_action(reply):
 
 
 def citations(sources, value, *, required=False):
-    return [{"read_id": ref["read_id"], **sources.cite(canonical_reference(sources, ref))}
-            for ref in items(value, "evidence", minimum=int(required), maximum=16)]
+    out = []
+    for ref in items(value, "evidence", minimum=int(required), maximum=16):
+        canon = canonical_reference(sources, ref)
+        out.append({"read_id": canon["read_id"], **sources.cite(canon)})
+    return out
 
 
 def blocker(value):
@@ -367,6 +372,14 @@ def prepare_issue(raw, focus, issues, active_phases):
         if raw.get("attribution") in (None, "") and previous.get("attribution"):
             raw["attribution"] = previous["attribution"]
     else:
+        status_aliases = {
+            "confirmed": "supported",
+            "verified": "supported",
+            "rejected": "refuted",
+            "dismissed": "refuted",
+        }
+        if isinstance(raw.get("status"), str) and raw["status"].strip().lower() in status_aliases:
+            raw["status"] = status_aliases[raw["status"].strip().lower()]
         for alias, target in (("title", "question"), ("trigger", "configuration"), ("impact", "observation"),
                               ("conclusion", "decision"), ("summary", "decision"),
                               ("reason", "decision"), ("effect", "decision"), ("explanation", "decision"),
