@@ -24,7 +24,31 @@ def canonical_reference(sources, value, *, field_path="evidence"):
     try:
         source = sources.cite(reference)
     except (ValueError, TypeError, KeyError) as exc:
-        raise ValueError(f"{field_path}: {exc}") from exc
+        rebound = None
+        if (
+            "Evidence range is outside" in str(exc)
+            and isinstance(reference.get("read_id"), str)
+            and isinstance(reference.get("start"), int)
+            and isinstance(reference.get("end"), int)
+        ):
+            repo_name = reference["read_id"].partition(":")[0]
+            repo = getattr(sources, "repositories", {}).get(repo_name)
+            orig_win = repo.reads.get(reference["read_id"]) if repo is not None else None
+            if orig_win is not None:
+                path = orig_win["path"]
+                start, end = reference["start"], reference["end"]
+                for alt_rid, win in repo.reads.items():
+                    if win["path"] == path and win["start"] <= start <= end <= win["end"]:
+                        candidate_ref = {**reference, "read_id": alt_rid}
+                        try:
+                            source = sources.cite(candidate_ref)
+                            reference = candidate_ref
+                            rebound = alt_rid
+                            break
+                        except (ValueError, TypeError, KeyError):
+                            continue
+        if rebound is None:
+            raise ValueError(f"{field_path}: {exc}") from exc
     for key in ("repo", "path", "commit"):
         if key in value and value[key] != source[key]:
             raise ValueError(f"{field_path}.{key} does not match its pinned read_id")
@@ -81,10 +105,11 @@ def behavior_line(line):
 
 def _parse_compact_citation(ref):
     if isinstance(ref, str):
-        match = re.fullmatch(r"([\w.-]+:R[0-9]+):([0-9]+)(?:-([0-9]+))?", ref.strip())
+        match = re.fullmatch(r"(?:([\w.-]+):)?(R[0-9]+):([0-9]+)(?:-([0-9]+))?", ref.strip())
         if match:
-            rid, start, end = match.groups()
-            return {"read_id": rid, "start": int(start), "end": int(end or start)}
+            repo, rid, start, end = match.groups()
+            full_rid = f"{repo or 'target'}:{rid}"
+            return {"read_id": full_rid, "start": int(start), "end": int(end or start)}
     return None
 
 

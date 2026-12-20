@@ -1196,3 +1196,40 @@ class ConvergenceTests(unittest.TestCase):
         _, prompts = self.run_agent(iter(replies), len(replies))
         self.assertEqual(prompts[2]["resolution_check"].get("pending_countercheck_outcome"), "unresolved")
         self.assertIn("does_not_refute", prompts[2]["resolution_check"]["instruction"])
+
+    def test_decode_action_parses_dsml_and_xml_tool_calls_and_list_updates(self):
+        dsml = (
+            '<｜DSML｜ calls>\n'
+            '<｜DSML｜ invoke name="read_file">\n'
+            '<｜DSML｜ parameter name="args" string="false">{"repo": "target", "path": "engine.py", "start": 1, "end": 4}</｜DSML｜ parameter>\n'
+            '</｜DSML｜ invoke>\n'
+            '</｜DSML｜ calls>'
+        )
+        decoded = decode_action(dsml)
+        self.assertEqual(decoded["calls"], [{"tool": "read_file", "args": {"repo": "target", "path": "engine.py", "start": 1, "end": 4}}])
+        xml = (
+            '<tool_calls>\n'
+            '<invoke name="read_file">\n'
+            '<parameter name="repo">target</parameter>\n'
+            '<parameter name="path">engine.py</parameter>\n'
+            '<parameter name="start">1</parameter>\n'
+            '<parameter name="end">4</parameter>\n'
+            '</invoke>\n'
+            '</tool_calls>'
+        )
+        decoded_xml = decode_action(xml)
+        self.assertEqual(decoded_xml["calls"], [{"tool": "read_file", "args": {"repo": "target", "path": "engine.py", "start": 1, "end": 4}}])
+        list_upd = decode_action(json.dumps({"updates": [{"id": "I1", "status": "open"}, {"phase": "ingress", "status": "checked"}]}))
+        self.assertEqual(len(list_upd["updates"]["issues"]), 1)
+        self.assertEqual(len(list_upd["updates"]["coverage"]), 1)
+
+    def test_canonical_reference_rebinds_to_matching_window_on_same_file_and_accepts_short_compact_ref(self):
+        from rsi_analysis.core.evidence_protocol import normalize_record
+        from rsi_analysis.inputs.repository import Sources
+        with open_repository(self.source, kind="directory") as repo:
+            repo.read_file("engine.py", 1, 2)
+            repo.read_file("engine.py", 1, 4)
+            sources = Sources(repo)
+            raw = {"evidence": ["R1:2-4"]}
+            norm, _ = normalize_record(sources, raw)
+            self.assertEqual(norm["evidence"], [{"read_id": "target:R2", "start": 2, "end": 4}])

@@ -143,6 +143,66 @@ def _unwrap_json_envelope(text):
     return rest
 
 
+_XML_INVOKE_RE = re.compile(
+    r"<(?:[^>\n]*?DSML[^>\n]*?\s*)?invoke\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)</(?:[^>\n]*?DSML[^>\n]*?\s*)?invoke>",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_PARAM_RE = re.compile(
+    r"<(?:[^>\n]*?DSML[^>\n]*?\s*)?parameter\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)</(?:[^>\n]*?DSML[^>\n]*?\s*)?parameter>",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_INT_ARGS = frozenset({"start", "end", "center", "number", "page", "offset", "read_matches"})
+
+
+def _decode_xml_tool_calls(text: str):
+    """Losslessly parse DeepSeek DSML / XML <invoke> tool-call envelopes into protocol calls."""
+    if "<" not in text or "invoke" not in text.lower():
+        return None
+    calls = []
+    for match in _XML_INVOKE_RE.finditer(text):
+        tool_name = match.group(1).strip()
+        inner = match.group(2)
+        params = {}
+        for pm in _XML_PARAM_RE.finditer(inner):
+            pname = pm.group(1).strip()
+            pval = pm.group(2).strip()
+            params[pname] = pval
+        if tool_name == "calls":
+            raw_list = inner.strip()
+            if "calls" in params:
+                raw_list = params["calls"]
+            elif len(params) == 1:
+                raw_list = next(iter(params.values()))
+            try:
+                parsed = json.loads(raw_list)
+            except ValueError:
+                continue
+            if isinstance(parsed, list):
+                calls.extend(c for c in parsed if isinstance(c, dict) and "tool" in c)
+            continue
+        if "args" in params:
+            try:
+                parsed_args = json.loads(params["args"])
+            except ValueError:
+                continue
+            if isinstance(parsed_args, dict):
+                calls.append({"tool": tool_name, "args": parsed_args})
+            continue
+        if params:
+            coerced = {}
+            for k, v in params.items():
+                if k in _XML_INT_ARGS and v.lstrip("-").isdigit():
+                    coerced[k] = int(v)
+                elif k == "whole_word" and v.lower() in ("true", "false"):
+                    coerced[k] = v.lower() == "true"
+                else:
+                    coerced[k] = v
+            calls.append({"tool": tool_name, "args": coerced})
+    if not calls:
+        return None
+    return {"updates": {}, "calls": calls[:6]}
+
+
 def decode_action(reply):
     """Accept concatenated protocol objects without discarding their updates or reads."""
     decoder = json.JSONDecoder()
@@ -150,6 +210,10 @@ def decode_action(reply):
     result = {"updates": {}, "calls": []}
     if not rest:
         raise ValueError("Return one JSON object")
+    if rest.startswith("<"):
+        xml_decoded = _decode_xml_tool_calls(rest)
+        if xml_decoded is not None:
+            return xml_decoded
     while rest:
         part, end = decoder.raw_decode(rest)
         if isinstance(part, dict):
@@ -167,6 +231,13 @@ def decode_action(reply):
         if not isinstance(part, dict) or part.keys() - {"updates", "calls", "finish"}:
             raise ValueError("Use only updates, calls and finish")
         updates = part.get("updates", {})
+        if isinstance(updates, list) and all(isinstance(x, dict) for x in updates):
+            cov_items = [x for x in updates if "phase" in x and "id" not in x and "hypothesis" not in x]
+            iss_items = [x for x in updates if x not in cov_items]
+            updates = {
+                **({"issues": iss_items} if iss_items else {}),
+                **({"coverage": cov_items} if cov_items else {}),
+            }
         if not isinstance(updates, dict) or updates.keys() - {"issues", "coverage"}:
             raise ValueError("updates must contain issue and coverage lists")
         for field, rows in updates.items():

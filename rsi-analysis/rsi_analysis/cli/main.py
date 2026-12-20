@@ -156,7 +156,11 @@ class ChatModel:
         self.timeout = resolve_model_timeout(timeout) if timeout is None else (timeout if timeout > 0 else None)
         self.max_retries = max(0, int(max_retries))
         self.reasoning_effort = eff
-        self.json_object = json_mode == "on" or (json_mode == "auto" and urlsplit(url).hostname == "api.deepseek.com")
+        self._json_mode = json_mode
+        is_deepseek_model = "deepseek" in model.lower()
+        self.json_object = json_mode == "on" or (
+            json_mode == "auto" and (urlsplit(url).hostname == "api.deepseek.com" or is_deepseek_model)
+        )
         self.native_investigation = self.json_object and urlsplit(url).hostname == "api.deepseek.com"
         self.headers = {"Content-Type": "application/json"}
         if key:
@@ -182,13 +186,23 @@ class ChatModel:
             body["response_format"] = {"type": "json_object"}
         payload = json.dumps(body).encode("utf-8")
         request = Request(self.url, data=payload, headers=self.headers, method="POST")
-        body = b""
+        resp_body = b""
         for attempt in range(self.max_retries + 1):
             try:
                 with self.opener.open(request, timeout=self.timeout) as response:
-                    body = response.read(2 * 1024 * 1024 + 1)
+                    resp_body = response.read(2 * 1024 * 1024 + 1)
                 break
             except HTTPError as error:
+                if error.code == 400 and self._json_mode == "auto" and not native and self.json_object:
+                    self.json_object = False
+                    body.pop("response_format", None)
+                    request = Request(
+                        self.url,
+                        data=json.dumps(body).encode("utf-8"),
+                        headers=self.headers,
+                        method="POST",
+                    )
+                    continue
                 if error.code in (502, 503, 504) and attempt < self.max_retries:
                     time.sleep(1.0 * (attempt + 1))
                     continue
@@ -198,6 +212,7 @@ class ChatModel:
                     time.sleep(1.0 * (attempt + 1))
                     continue
                 raise ValueError("Model endpoint was unreachable or timed out") from error
+        body = resp_body
         if len(body) > 2 * 1024 * 1024:
             raise ValueError("Model response exceeded 2 MiB")
         try:
