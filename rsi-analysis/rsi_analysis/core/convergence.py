@@ -214,8 +214,10 @@ def decode_action(reply):
         xml_decoded = _decode_xml_tool_calls(rest)
         if xml_decoded is not None:
             return xml_decoded
+    decoded_any = False
     while rest:
         part, end = decoder.raw_decode(rest)
+        decoded_any = True
         if isinstance(part, list) and part and all(isinstance(x, dict) and set(x) == {"tool", "args"} for x in part):
             part = {"calls": part}
         if isinstance(part, dict):
@@ -262,6 +264,12 @@ def decode_action(reply):
                 raise ValueError("Submit only one final coverage review")
             result["finish"] = part["finish"]
         rest = rest[end:].strip()
+        if decoded_any and rest and not rest.strip("}], \t\r\n"):
+            break
+        if decoded_any and rest.startswith(","):
+            candidate = rest.lstrip(", \t\r\n")
+            if candidate.startswith('"'):
+                rest = "{" + candidate
     return result
 
 

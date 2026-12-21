@@ -248,13 +248,32 @@ class ChatModel:
                 self.usage_totals[key] = self.usage_totals.get(key, 0) + value
         if native and message.get("tool_calls"):
             actions = []
+            native_source_tools = {
+                "list_files", "read_file", "search_code", "find_references",
+                "find_definitions", "get_evidence", "analyze_static_facts",
+            }
             for call in items(message["tool_calls"], "native tool calls", minimum=1, maximum=6):
                 if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
                     raise ValueError("Native tool calls need a function object")
                 function = call.get("function", {})
-                if call.get("type") != "function" or function.get("name") != "investigation_step":
+                fname = function.get("name")
+                if call.get("type") != "function" or (fname != "investigation_step" and fname not in native_source_tools):
                     raise ValueError("Use investigation_step for native tool calls")
                 arguments = function.get("arguments")
+                if fname != "investigation_step":
+                    if isinstance(arguments, str):
+                        try:
+                            parsed_args = json.loads(arguments)
+                        except ValueError as error:
+                            raise ValueError("Native function arguments must be a JSON object or string") from error
+                    elif isinstance(arguments, dict):
+                        parsed_args = arguments
+                    else:
+                        raise ValueError("Native function arguments must be a JSON object or string")
+                    if not isinstance(parsed_args, dict):
+                        raise ValueError("Native function arguments must be a JSON object or string")
+                    actions.append(json.dumps({"calls": [{"tool": fname, "args": parsed_args}]}, ensure_ascii=False))
+                    continue
                 # The convergence controller owns decoding, recovery and final validation.
                 # Preserve truncated arguments for the same repair path as textual replies.
                 if isinstance(arguments, dict):

@@ -208,4 +208,31 @@ class ModelContextTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             self.assertEqual(send.call_args.kwargs["timeout"], 300)
 
+    def test_native_transport_normalizes_direct_source_tool_calls(self):
+        from rsi_analysis.core.convergence import decode_action
+        client = ChatModel("http://proxy.internal/v1/chat/completions", "deepseek-flash", "k")
+        body = {"choices": [{"message": {"content": None, "tool_calls": [
+            {"type": "function", "function": {"name": "read_file", "arguments": '{"repo":"target","path":"a.py","start":1,"end":20}'}},
+            {"type": "function", "function": {"name": "search_code", "arguments": {"repo": "target", "query": "foo"}}},
+        ]}}]}
+        with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(body).encode())):
+            raw = client.respond(self.messages({"work_item": {"id": "I1"}}))
+        action = decode_action(raw)
+        self.assertEqual(len(action["calls"]), 2)
+        self.assertEqual(action["calls"][0]["tool"], "read_file")
+        self.assertEqual(action["calls"][1]["tool"], "search_code")
+
+    def test_decode_action_recovers_trailing_brace_and_split_updates(self):
+        from rsi_analysis.core.convergence import decode_action
+        extra_brace = '{"calls": [{"tool": "read_file", "args": {"repo": "target", "path": "a.py", "start": 1, "end": 10}}], "updates": {"issues": [{"id": "I1", "status": "open", "observation": "ok"}]}}}'
+        a1 = decode_action(extra_brace)
+        self.assertEqual(len(a1["calls"]), 1)
+        self.assertEqual(a1["updates"]["issues"][0]["id"], "I1")
+
+        split_updates = '{"calls": [{"tool": "list_files", "args": {"repo": "target"}}]}, "updates": {"issues": [{"id": "I2", "status": "open", "observation": "split"}]}}'
+        a2 = decode_action(split_updates)
+        self.assertEqual(len(a2["calls"]), 1)
+        self.assertEqual(a2["updates"]["issues"][0]["id"], "I2")
+
+
 
