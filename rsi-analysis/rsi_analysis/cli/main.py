@@ -310,6 +310,12 @@ class ChatModel:
                     merged_finish = _parse_args_obj(arguments)
                     has_finish = True
                     continue
+                if fname == "calls":
+                    parsed_calls = _parse_args_obj(arguments)
+                    call_list = parsed_calls.get("calls") if isinstance(parsed_calls.get("calls"), list) else None
+                    if call_list is not None:
+                        merged_calls.extend(call_list)
+                        continue
                 raise ValueError(
                     f"Use native investigation tools or investigation_step (unknown tool: {raw_name!r}, type={call_type!r})"
                 )

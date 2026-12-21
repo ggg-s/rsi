@@ -86,6 +86,14 @@ restores their original values, including chain configuration. If resource_pendi
 the concrete resource once in resource or call_chain.resource before support. Put clarifications in observation and edge observations. A guard that rules
 out the initial configuration requires a decision about that configuration, even if another setup
 can fail. Register the other setup separately; it cannot establish support for the original issue.
+Complement-check refutation rule: before setting status to refuted based on a conditional guard
+(e.g. a single role, execution mode, or caller branch), verify that the guard covers ALL reachable
+roles, modes, and callers in the original scope. A guard that only protects one sub-branch (for
+example, one side of a peer role or one specific graph/compile mode) does NOT refute the bug on
+the unguarded complement branch — keep the issue open, narrow the trigger to the unguarded branch,
+or mark it supported when deterministic. Likewise, when a PR-modified branch contains a
+deterministic type/shape/contract error and static reachability across all modes is uncertain,
+prefer blocked (kind=runtime_evidence) for dynamic verification instead of prematurely refuting it.
 
 Before repeating a lookup, reconcile the initial_question with this shared source. If another phase
 has already found the guard, implementation or cleanup you were looking for, use it in the issue's
