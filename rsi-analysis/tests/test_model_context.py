@@ -148,7 +148,11 @@ class ModelContextTests(unittest.TestCase):
         self.assertEqual(result["calls"], action["calls"])
         self.assertEqual(client.usage_totals["prompt_tokens"], 120)
         request = json.loads(send.call_args.args[0].data)
-        self.assertEqual(request["tools"][0]["function"]["name"], "investigation_step")
+        tool_names = [t["function"]["name"] for t in request["tools"]]
+        self.assertIn("read_file", tool_names)
+        self.assertIn("report_discovery", tool_names)
+        self.assertIn("update_issue", tool_names)
+        self.assertIn("finish_review", tool_names)
         self.assertEqual(request["tool_choice"], "auto")
         self.assertNotIn("response_format", request)
         self.assertNotIn("thinking", request)
@@ -212,15 +216,38 @@ class ModelContextTests(unittest.TestCase):
         from rsi_analysis.core.convergence import decode_action
         client = ChatModel("http://proxy.internal/v1/chat/completions", "deepseek-flash", "k")
         body = {"choices": [{"message": {"content": None, "tool_calls": [
-            {"type": "function", "function": {"name": "read_file", "arguments": '{"repo":"target","path":"a.py","start":1,"end":20}'}},
-            {"type": "function", "function": {"name": "search_code", "arguments": {"repo": "target", "query": "foo"}}},
+            {"type": "function", "function": {"name": "read_file", "arguments": '{"repo":"target","path":"a.py","start":1,"end":20}}'}},
+            {"type": "", "function": {"name": "functions.search_code", "arguments": {"repo": "target", "query": "foo"}}},
+            {"type": "function", "function": {"name": "read_change", "arguments": '{"path":"a.py"}'}},
+            {"type": "function", "function": {"name": "report_discovery", "arguments": '{"hypothesis":"h","trigger":"t","evidence":["target:R1:1-2"],"impact":"crash"}'}},
+            {"type": "function", "function": {"name": "update_issue", "arguments": '{"id":"I1","status":"open","evidence":["target:R1:1-2"],"observation":"obs","next_read":"next"}'}},
+            {"type": "function", "function": {"name": "update_coverage", "arguments": '{"phase":"prefill","status":"checked","observation":"ok","evidence":["target:R1:1-2"]}'}},
         ]}}]}
         with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(body).encode())):
             raw = client.respond(self.messages({"work_item": {"id": "I1"}}))
         action = decode_action(raw)
-        self.assertEqual(len(action["calls"]), 2)
-        self.assertEqual(action["calls"][0]["tool"], "read_file")
-        self.assertEqual(action["calls"][1]["tool"], "search_code")
+        self.assertEqual([c["tool"] for c in action["calls"]], ["read_file", "search_code", "read_change"])
+        self.assertEqual(len(action["updates"]["issues"]), 2)
+        self.assertEqual(len(action["updates"]["coverage"]), 1)
+
+    def test_pr_sharding_splits_oversized_subsystem_into_balanced_shards(self):
+        from rsi_analysis.inputs.pr_sharding import cluster_pr_paths
+        paths = [
+            "vllm/config.py",
+            "vllm/engine/arg_utils.py",
+            "vllm/distributed/eplb/eplb_state.py",
+            "vllm/distributed/eplb/rebalance_algo.py",
+            "vllm/v1/worker/gpu_model_runner.py",
+            "vllm/v1/worker/gpu_worker.py",
+            "vllm/model_executor/layers/fused_moe/layer.py",
+            *[f"vllm/model_executor/layers/quantization/q{i}.py" for i in range(9)],
+            "vllm/model_executor/models/deepseek_v2.py",
+            "vllm/model_executor/models/interfaces.py",
+        ]
+        shards = cluster_pr_paths(paths, max_clusters=4)
+        self.assertEqual(len(shards), 4)
+        self.assertLessEqual(max(len(s["paths"]) for s in shards), 6)
+        self.assertTrue(any("vllm/model_executor/models/deepseek_v2.py" in s["paths"] for s in shards))
 
     def test_decode_action_recovers_trailing_brace_and_split_updates(self):
         from rsi_analysis.core.convergence import decode_action

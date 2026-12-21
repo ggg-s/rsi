@@ -45,7 +45,12 @@ from rsi_analysis.core.lifecycle import (
 )
 from rsi_analysis.core.lifecycle_survey import survey_lifecycle
 from rsi_analysis.core.method_library import MethodLibrary
-from rsi_analysis.core.model_context import INVESTIGATION_TOOL, compact_messages
+from rsi_analysis.core.model_context import (
+    INVESTIGATION_TOOL,
+    NATIVE_INVESTIGATION_TOOLS,
+    NATIVE_SOURCE_TOOL_NAMES,
+    compact_messages,
+)
 from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, symptom_leads, topology_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
 from rsi_analysis.core.prompts import build_investigation_prompt
@@ -181,8 +186,8 @@ class ChatModel:
         native = self.native_investigation and "included_source_characters" in self.last_context_stats
         if native:
             messages[0] = {**messages[0], "content": messages[0]["content"] +
-                "\nTransport: invoke investigation_step with the reply object as its JSON arguments. Put source requests inside its calls array; do not invoke source tools as native functions. All original record and evidence checks still apply."}
-            body.update(tools=[INVESTIGATION_TOOL], tool_choice="auto")
+                "\nTransport: use the native tools directly. Call read_file/search_code/list_files/find_references/find_definitions/get_evidence/list_changes/read_change to inspect source (up to 6 source calls per turn), and call report_discovery/update_issue/update_coverage/finish_review to submit findings and state updates in the same turn. All original record and evidence checks still apply."}
+            body.update(tools=NATIVE_INVESTIGATION_TOOLS, tool_choice="auto")
             self.last_context_stats["sent_characters"] = sum(len(message["content"]) for message in messages)
         elif self.json_object:
             body["response_format"] = {"type": "json_object"}
@@ -247,41 +252,83 @@ class ChatModel:
             for key, value in self.last_usage.items():
                 self.usage_totals[key] = self.usage_totals.get(key, 0) + value
         if native and message.get("tool_calls"):
-            actions = []
-            native_source_tools = {
-                "list_files", "read_file", "search_code", "find_references",
-                "find_definitions", "get_evidence", "analyze_static_facts",
-            }
-            for call in items(message["tool_calls"], "native tool calls", minimum=1, maximum=6):
+            raw_actions = []
+            merged_calls = []
+            merged_issues = []
+            merged_coverage = []
+            merged_finish = None
+            has_finish = False
+            decoder = json.JSONDecoder()
+
+            def _parse_args_obj(raw_args):
+                if isinstance(raw_args, dict):
+                    return raw_args
+                if not isinstance(raw_args, str):
+                    raise ValueError("Native function arguments must be a JSON object or string")
+                text = raw_args.strip()
+                if not text:
+                    return {}
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed, end = decoder.raw_decode(text)
+                    tail = text[end:].strip()
+                    if tail and tail.strip("}], \t\r\n"):
+                        raise ValueError("Native function arguments contained invalid trailing JSON")
+                if not isinstance(parsed, dict):
+                    raise ValueError("Native function arguments must be a JSON object or string")
+                return parsed
+
+            for call in items(message["tool_calls"], "native tool calls", minimum=1, maximum=20):
                 if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
                     raise ValueError("Native tool calls need a function object")
+                call_type = call.get("type")
+                if call_type not in ("function", None, ""):
+                    raise ValueError(f"Use native investigation tools or investigation_step (got type={call_type!r})")
                 function = call.get("function", {})
-                fname = function.get("name")
-                if call.get("type") != "function" or (fname != "investigation_step" and fname not in native_source_tools):
-                    raise ValueError("Use investigation_step for native tool calls")
+                raw_name = str(function.get("name") or "").strip()
+                fname = raw_name.split(".")[-1].split(":")[-1]
                 arguments = function.get("arguments")
-                if fname != "investigation_step":
-                    if isinstance(arguments, str):
-                        try:
-                            parsed_args = json.loads(arguments)
-                        except ValueError as error:
-                            raise ValueError("Native function arguments must be a JSON object or string") from error
-                    elif isinstance(arguments, dict):
-                        parsed_args = arguments
-                    else:
+                if fname == "investigation_step":
+                    # Preserve truncated arguments for the same controller repair path as textual replies.
+                    if isinstance(arguments, dict):
+                        arguments = json.dumps(arguments, ensure_ascii=False)
+                    if not isinstance(arguments, str):
                         raise ValueError("Native function arguments must be a JSON object or string")
-                    if not isinstance(parsed_args, dict):
-                        raise ValueError("Native function arguments must be a JSON object or string")
-                    actions.append(json.dumps({"calls": [{"tool": fname, "args": parsed_args}]}, ensure_ascii=False))
+                    raw_actions.append(arguments)
                     continue
-                # The convergence controller owns decoding, recovery and final validation.
-                # Preserve truncated arguments for the same repair path as textual replies.
-                if isinstance(arguments, dict):
-                    arguments = json.dumps(arguments, ensure_ascii=False)
-                if not isinstance(arguments, str):
-                    raise ValueError("Native function arguments must be a JSON object or string")
-                actions.append(arguments)
-            return "\n".join(actions)
+                if fname in NATIVE_SOURCE_TOOL_NAMES:
+                    merged_calls.append({"tool": fname, "args": _parse_args_obj(arguments)})
+                    continue
+                if fname in ("report_discovery", "update_issue"):
+                    merged_issues.append(_parse_args_obj(arguments))
+                    continue
+                if fname == "update_coverage":
+                    merged_coverage.append(_parse_args_obj(arguments))
+                    continue
+                if fname == "finish_review":
+                    merged_finish = _parse_args_obj(arguments)
+                    has_finish = True
+                    continue
+                raise ValueError(
+                    f"Use native investigation tools or investigation_step (unknown tool: {raw_name!r}, type={call_type!r})"
+                )
+
+            envelope = {}
+            updates = {}
+            if merged_issues:
+                updates["issues"] = merged_issues
+            if merged_coverage:
+                updates["coverage"] = merged_coverage
+            if updates:
+                envelope["updates"] = updates
+            if merged_calls:
+                envelope["calls"] = merged_calls
+            if has_finish:
+                envelope["finish"] = merged_finish
+            if envelope:
+                raw_actions.append(json.dumps(envelope, ensure_ascii=False))
+            return "\n".join(raw_actions)
         # JSON-mode providers can return blank content after successful transport.
         # Let the controller handle it with the same bounded retry as malformed JSON.
         if content is None or isinstance(content, str) and not content.strip():

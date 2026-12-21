@@ -177,25 +177,26 @@ def find_untouched_consumers(
 _WRAPPER_DIR_NAMES = frozenset({"python", "src", "srt", "v1"})
 
 
-def _subsystem_key(path: str) -> str:
+def _subsystem_key(path: str, depth: int = 2) -> str:
     parts = PurePosixPath(path).parts
     dirs = list(parts[:-1])
     if not dirs:
         return "root"
     meaningful = [d for d in dirs if d.lower() not in _WRAPPER_DIR_NAMES]
-    if len(meaningful) >= 2:
-        return "/".join(meaningful[:2])
-    if len(meaningful) == 1:
-        return meaningful[0]
-    if len(dirs) >= 2:
-        return "/".join(dirs[:2])
-    return dirs[0]
+    if len(meaningful) >= depth:
+        return "/".join(meaningful[:depth])
+    if meaningful:
+        return "/".join(meaningful)
+    if len(dirs) >= depth:
+        return "/".join(dirs[:depth])
+    return "/".join(dirs)
 
 
 def cluster_pr_paths(
     prod_paths: list[str],
     *,
     max_clusters: int = 4,
+    max_files_per_shard: int = 6,
     deleted_paths: set[str] | list[str] | None = None,
 ) -> list[dict]:
     """Group active (non-deleted) production changed paths into balanced subsystem shards."""
@@ -205,12 +206,33 @@ def cluster_pr_paths(
         active_paths = list(prod_paths)
     grouped: dict[str, list[str]] = defaultdict(list)
     for path in sorted(active_paths):
-        grouped[_subsystem_key(path)].append(path)
+        grouped[_subsystem_key(path, depth=2)].append(path)
 
-    clusters = [
-        {"name": key, "paths": paths}
-        for key, paths in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-    ]
+    # Sub-split oversized subsystem clusters (e.g. vllm/model_executor with 12+ files)
+    # by deeper directory prefix and balanced chunks so no shard starves trailing files.
+    clusters: list[dict] = []
+    cap = max(2, int(max_files_per_shard))
+    for key, paths in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(paths) <= cap:
+            clusters.append({"name": key, "paths": paths})
+            continue
+        subgrouped: dict[str, list[str]] = defaultdict(list)
+        for p in paths:
+            subgrouped[_subsystem_key(p, depth=3)].append(p)
+        for sub_key, sub_paths in sorted(subgrouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(sub_paths) <= cap:
+                clusters.append({"name": sub_key, "paths": sub_paths})
+            else:
+                n_chunks = (len(sub_paths) + cap - 1) // cap
+                chunk_size = (len(sub_paths) + n_chunks - 1) // n_chunks
+                for idx in range(0, len(sub_paths), chunk_size):
+                    part_idx = idx // chunk_size + 1
+                    clusters.append({
+                        "name": f"{sub_key}#{part_idx}",
+                        "paths": sub_paths[idx:idx + chunk_size],
+                    })
+
+    clusters.sort(key=lambda item: (-len(item["paths"]), item["name"]))
     # Merge smallest clusters into a combined shard if there are more than max_clusters
     while len(clusters) > max_clusters:
         smallest = clusters.pop()

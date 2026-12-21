@@ -114,6 +114,175 @@ INVESTIGATION_TOOL = {
     },
 }
 
+NATIVE_SOURCE_TOOL_NAMES = frozenset({
+    "list_files", "read_file", "search_code", "find_references", "find_definitions",
+    "get_evidence", "list_changes", "read_change", "get_analysis_methods",
+    "search_community_fixes", "read_community_fix", "propose_analysis_method",
+    "analyze_static_facts",
+})
+
+_EVIDENCE_LIST_PARAM = {
+    "type": "array",
+    "description": "Pinned source citations, e.g. ['target:R3:20-25'] or [{'read_id':'target:R3','start':20,'end':25}].",
+    "items": {"type": "string"},
+}
+
+
+def _fn_tool(name, description, properties, required=None):
+    schema = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = list(required)
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": schema}}
+
+
+NATIVE_INVESTIGATION_TOOLS = [
+    _fn_tool(
+        "read_file",
+        "Read numbered source lines from a repository file.",
+        {
+            "repo": {"type": "string", "enum": ["target", "upstream"]},
+            "path": {"type": "string"},
+            "start": {"type": "integer", "minimum": 1},
+            "end": {"type": "integer", "minimum": 1},
+            "center": {"type": "integer", "minimum": 1},
+        },
+        required=["repo", "path"],
+    ),
+    _fn_tool(
+        "search_code",
+        "Search literal text across a repository.",
+        {
+            "repo": {"type": "string", "enum": ["target", "upstream", "both"]},
+            "query": {"type": "string"},
+            "prefix": {"type": "string"},
+            "whole_word": {"type": "boolean"},
+            "page": {"type": "integer", "minimum": 1},
+        },
+        required=["repo", "query"],
+    ),
+    _fn_tool(
+        "list_files",
+        "List repository files matching optional prefix or substring.",
+        {
+            "repo": {"type": "string", "enum": ["target", "upstream", "both"]},
+            "prefix": {"type": "string"},
+            "contains": {"type": "string"},
+            "page": {"type": "integer", "minimum": 1},
+        },
+        required=["repo"],
+    ),
+    _fn_tool(
+        "find_references",
+        "Find references to a symbol across a repository.",
+        {
+            "repo": {"type": "string", "enum": ["target", "upstream", "both"]},
+            "symbol": {"type": "string"},
+            "prefix": {"type": "string"},
+            "page": {"type": "integer", "minimum": 1},
+        },
+        required=["repo", "symbol"],
+    ),
+    _fn_tool(
+        "find_definitions",
+        "Find definitions of a symbol (e.g. 'Scheduler.schedule', never 'def schedule').",
+        {
+            "repo": {"type": "string", "enum": ["target", "upstream", "both"]},
+            "symbol": {"type": "string"},
+            "prefix": {"type": "string"},
+            "read_matches": {"type": "integer", "enum": [0, 1, 2]},
+        },
+        required=["repo", "symbol"],
+    ),
+    _fn_tool(
+        "get_evidence",
+        "Recover source lines from an already opened read_id window.",
+        {
+            "read_id": {"type": "string"},
+            "start": {"type": "integer", "minimum": 1},
+            "end": {"type": "integer", "minimum": 1},
+        },
+        required=["read_id", "start", "end"],
+    ),
+    _fn_tool(
+        "list_changes",
+        "List files changed in the PR diff.",
+        {
+            "prefix": {"type": "string"},
+            "page": {"type": "integer", "minimum": 1},
+        },
+    ),
+    _fn_tool(
+        "read_change",
+        "Read unified diff hunks for a changed file.",
+        {
+            "path": {"type": "string"},
+            "offset": {"type": "integer", "minimum": 0},
+        },
+        required=["path"],
+    ),
+    _fn_tool(
+        "report_discovery",
+        "Register a new stability suspicion immediately (controller assigns ID and keeps it open).",
+        {
+            "hypothesis": {"type": "string", "description": "Concrete stability problem naming the affected resource."},
+            "trigger": {"type": "string", "description": "Configuration or runtime trigger condition."},
+            "evidence": _EVIDENCE_LIST_PARAM,
+            "impact": {"type": "string", "description": "User-visible crash, hang, corruption, or leak."},
+            "phase": {"type": "string", "enum": list(ALL_PHASES)},
+            "resource": {"type": "string"},
+        },
+        required=["hypothesis", "trigger", "evidence", "impact"],
+    ),
+    _fn_tool(
+        "update_issue",
+        "Update an existing registered issue status (open, supported, refuted, or blocked).",
+        {
+            "id": {"type": "string"},
+            "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]},
+            "observation": {"type": "string"},
+            "evidence": _EVIDENCE_LIST_PARAM,
+            "decision": {"type": "string", "description": "Required for supported or refuted."},
+            "attribution": {"type": "string", "enum": ["introduced_by_pr", "amplified_by_pr", "pre_existing"]},
+            "next_read": {"type": "string", "description": "Required when keeping status open."},
+            "anchor": {"type": "string", "description": "Exact executable source line refuting the hypothesis (required for refuted)."},
+            "resource": {"type": "string"},
+            "configuration": {"type": "string"},
+            "question": {"type": "string"},
+            "phase": {"type": "string", "enum": list(ALL_PHASES)},
+            "handoff_phase": {"type": "string", "enum": list(ALL_PHASES)},
+            "countercheck": {"type": "object"},
+            "blocker": {"type": "object"},
+            "call_chain": {"type": "object"},
+            "repair": {"type": "string"},
+            "reopen_reason": {"type": "string"},
+            "verification_hint": {"type": "object"},
+        },
+        required=["id", "status", "evidence"],
+    ),
+    _fn_tool(
+        "update_coverage",
+        "Update investigation coverage status for a lifecycle phase.",
+        {
+            "phase": {"type": "string", "enum": list(ALL_PHASES)},
+            "status": {"type": "string", "enum": ["open", "checked", "not_applicable", "blocked"]},
+            "observation": {"type": "string"},
+            "evidence": _EVIDENCE_LIST_PARAM,
+            "next_read": {"type": "string"},
+            "blocker": {"type": "object"},
+            "observed_modes": {"type": "array", "items": {"type": "string"}},
+        },
+        required=["phase", "status", "observation"],
+    ),
+    _fn_tool(
+        "finish_review",
+        "Submit final coverage review once all phases and issues are settled.",
+        {
+            "coverage_review": {"type": "array", "items": {"type": "object"}},
+            "symptom_resolution": {"type": "string"},
+        },
+    ),
+]
+
 
 def compact_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
