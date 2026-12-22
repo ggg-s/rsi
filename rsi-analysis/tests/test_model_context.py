@@ -249,6 +249,21 @@ class ModelContextTests(unittest.TestCase):
         self.assertLessEqual(max(len(s["paths"]) for s in shards), 6)
         self.assertTrue(any("vllm/model_executor/models/deepseek_v2.py" in s["paths"] for s in shards))
 
+    def test_pr_sharding_includes_patch_files_as_production_paths(self):
+        from rsi_analysis.inputs.pr_sharding import is_production_path, split_production_paths
+        self.assertTrue(is_production_path("patches/vllm-v0.30.0-kv-offload.patch"))
+        self.assertTrue(is_production_path("patches/fix.diff"))
+        self.assertFalse(is_production_path("tests/fixtures/sample.patch"))
+        prod, non_prod = split_production_paths([
+            "patches/vllm-v0.30.0-kv-offload.patch",
+            "vllm_ascend/worker/worker.py",
+            "tests/ut/test_worker.py",
+            "README.md",
+        ])
+        self.assertIn("patches/vllm-v0.30.0-kv-offload.patch", prod)
+        self.assertIn("vllm_ascend/worker/worker.py", prod)
+        self.assertEqual(len(non_prod), 2)
+
     def test_decode_action_recovers_trailing_brace_and_split_updates(self):
         from rsi_analysis.core.convergence import decode_action
         extra_brace = '{"calls": [{"tool": "read_file", "args": {"repo": "target", "path": "a.py", "start": 1, "end": 10}}], "updates": {"issues": [{"id": "I1", "status": "open", "observation": "ok"}]}}}'

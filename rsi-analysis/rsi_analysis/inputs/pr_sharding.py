@@ -19,6 +19,7 @@ _NON_PROD_DIRS = frozenset({
     "third_party", "vendor",
 })
 _NON_PROD_SUFFIXES = frozenset({".md", ".rst", ".txt", ".yaml", ".yml", ".json", ".toml", ".ini", ".cfg"})
+_PATCH_SUFFIXES = frozenset({".patch", ".diff"})
 
 _GENERIC_SYMBOLS = frozenset({
     "__init__", "__repr__", "__str__", "__call__", "__enter__", "__exit__",
@@ -64,15 +65,17 @@ def _in_ranges(line: int, ranges: list[tuple[int, int]]) -> bool:
 
 
 def is_production_path(path: str) -> bool:
-    """Return True if `path` is a production source file (excluding tests, docs, configs, CI)."""
+    """Return True if `path` is a production source file or upstream code patch (excluding tests, docs, configs, CI)."""
     p = PurePosixPath(path)
     if p.suffix.lower() in _NON_PROD_SUFFIXES:
-        return False
-    if p.suffix.lstrip(".").lower() not in SOURCE_EXTENSIONS:
         return False
     if _NON_PROD_DIRS.intersection(part.lower() for part in p.parts):
         return False
     if p.name.startswith("test_") or p.name.endswith("_test.py"):
+        return False
+    if p.suffix.lower() in _PATCH_SUFFIXES:
+        return True
+    if p.suffix.lstrip(".").lower() not in SOURCE_EXTENSIONS:
         return False
     return is_source_file(p)
 
