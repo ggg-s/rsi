@@ -47,6 +47,30 @@ def canonical_reference(sources, value, *, field_path="evidence"):
                             break
                         except (ValueError, TypeError, KeyError):
                             continue
+                if rebound is None:
+                    req_span = max(1, end - start + 1)
+                    best_overlap = None
+                    for alt_rid, win in repo.reads.items():
+                        if win["path"] != path:
+                            continue
+                        win_span = win["end"] - win["start"] + 1
+                        lo = max(start, win["start"])
+                        hi = min(end, win["end"])
+                        if lo <= hi:
+                            span = hi - lo + 1
+                            # Clamp only minor boundary overhangs on real multi-line reads (never fabricate small/disjoint ranges).
+                            if win_span >= 20 and span * 4 >= req_span * 3 and (req_span - span) <= 15:
+                                if best_overlap is None or span > best_overlap[0]:
+                                    best_overlap = (span, alt_rid, lo, hi)
+                    if best_overlap is not None:
+                        _, alt_rid, lo, hi = best_overlap
+                        candidate_ref = {**reference, "read_id": alt_rid, "start": lo, "end": hi}
+                        try:
+                            source = sources.cite(candidate_ref)
+                            reference = candidate_ref
+                            rebound = alt_rid
+                        except (ValueError, TypeError, KeyError):
+                            pass
         if rebound is None:
             raise ValueError(f"{field_path}: {exc}") from exc
     for key in ("repo", "path", "commit"):

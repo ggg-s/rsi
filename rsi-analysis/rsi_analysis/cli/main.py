@@ -14,6 +14,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from http.client import HTTPException
 from pathlib import Path
 from rsi_analysis.paths_util import RESOURCES_DIR
 from urllib.error import HTTPError, URLError
@@ -226,13 +227,13 @@ class ChatModel:
                             method="POST",
                         )
                         continue
-                if error.code in (502, 503, 504) and attempt < self.max_retries:
-                    time.sleep(1.0 * (attempt + 1))
+                if error.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    time.sleep(1.5 * (attempt + 1))
                     continue
                 raise ModelServiceError(error.code) from error
-            except (URLError, TimeoutError, socket.timeout) as error:
+            except (URLError, TimeoutError, socket.timeout, HTTPException, ConnectionError) as error:
                 if attempt < self.max_retries:
-                    time.sleep(1.0 * (attempt + 1))
+                    time.sleep(1.5 * (attempt + 1))
                     continue
                 raise ValueError("Model endpoint was unreachable or timed out") from error
         body = resp_body

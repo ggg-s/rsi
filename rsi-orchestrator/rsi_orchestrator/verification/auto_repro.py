@@ -452,6 +452,7 @@ def _build_synthesizer(
             os.getenv("RSI_API_KEY"),
             timeout=call_timeout,
             reasoning_effort=reasoning_effort,
+            max_retries=3,
         )
 
     sys_prompt = (
