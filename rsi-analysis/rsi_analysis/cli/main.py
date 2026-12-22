@@ -71,6 +71,7 @@ from rsi_analysis.inputs.repository import (
     default_upstream_search_roots,
     detect_upstream_version_skew,
     discover_vllm_sources,
+    ensure_git_upstream_for_target,
     open_repository,
     resolve_matching_upstream_ref,
 )
@@ -1407,6 +1408,21 @@ def main():
                 parser.error("--upstream-ref requires an explicit or discovered upstream")
             repo = stack.enter_context(open_repository(target_path, args.ref, kind=target_kind))
             upstream = None
+            if (
+                args.upstream_ref is None
+                and args.source_kind != "directory"
+                and getattr(repo, "commit", None)
+                and (not upstream_path or not ((Path(upstream_path) / ".git").exists() or ((Path(upstream_path) / "HEAD").is_file() and (Path(upstream_path) / "objects").is_dir())))
+            ):
+                upgraded = ensure_git_upstream_for_target(
+                    target_path,
+                    repo.commit,
+                    upstream_path,
+                    search_roots=default_upstream_search_roots(),
+                )
+                if upgraded is not None and str(upgraded) != str(upstream_path):
+                    upstream_path = upgraded
+                    upstream_kind = "auto"
             if upstream_path:
                 up_p = Path(upstream_path)
                 up_is_git_root = (up_p / ".git").exists() or ((up_p / "HEAD").is_file() and (up_p / "objects").is_dir())
@@ -1415,7 +1431,6 @@ def main():
                     eff_upstream_ref is None
                     and upstream_kind != "directory"
                     and up_is_git_root
-                    and (args.ref or args.base or args.previous_release)
                     and getattr(repo, "commit", None)
                 ):
                     eff_upstream_ref = resolve_matching_upstream_ref(target_path, repo.commit, upstream_path)

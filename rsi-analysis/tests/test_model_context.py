@@ -264,6 +264,32 @@ class ModelContextTests(unittest.TestCase):
         self.assertIn("vllm_ascend/worker/worker.py", prod)
         self.assertEqual(len(non_prod), 2)
 
+    def test_ensure_git_upstream_upgrades_non_git_export_to_cached_git_repo(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from rsi_analysis.inputs.repository import ensure_git_upstream_for_target
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugin = root / "vllm-ascend"
+            (plugin / "vllm_ascend").mkdir(parents=True)
+            (plugin / "vllm_ascend" / "__init__.py").write_text("", encoding="utf-8")
+            export_up = root / "export_vllm"
+            (export_up / "vllm").mkdir(parents=True)
+            (export_up / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+            cache_root = root / "cache"
+            git_up = cache_root / "vllm"
+            (git_up / "vllm").mkdir(parents=True)
+            (git_up / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+            subprocess.run(["git", "-C", str(git_up), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(git_up), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(git_up), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"],
+                check=True,
+            )
+            upgraded = ensure_git_upstream_for_target(plugin, None, export_up, search_roots=[cache_root])
+            self.assertEqual(Path(upgraded).resolve(), git_up.resolve())
+
     def test_decode_action_recovers_trailing_brace_and_split_updates(self):
         from rsi_analysis.core.convergence import decode_action
         extra_brace = '{"calls": [{"tool": "read_file", "args": {"repo": "target", "path": "a.py", "start": 1, "end": 10}}], "updates": {"issues": [{"id": "I1", "status": "open", "observation": "ok"}]}}}'

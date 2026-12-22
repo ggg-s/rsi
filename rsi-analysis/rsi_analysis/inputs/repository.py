@@ -249,6 +249,40 @@ def detect_upstream_version_skew(repo, upstream) -> dict:
     return info
 
 
+def _is_git_repo_root(path) -> bool:
+    p = Path(path)
+    return (p / ".git").exists() or ((p / "HEAD").is_file() and (p / "objects").is_dir())
+
+
+def _fetch_pinned_ref_if_needed(upstream_path, pin: str) -> str | None:
+    """Attempt a bounded on-demand fetch of a pinned tag/commit from origin when absent locally."""
+    if os.getenv("RSI_OFFLINE_UPSTREAM", "").strip() == "1" or os.getenv("RSI_AUTO_FETCH_UPSTREAM", "").strip() == "0":
+        return None
+    if not pin or not _is_git_repo_root(upstream_path):
+        return None
+    try:
+        has_origin = subprocess.run(
+            ["git", "-C", str(upstream_path), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if has_origin.returncode != 0 or not has_origin.stdout.strip():
+            return None
+        is_sha = bool(re.fullmatch(r"[0-9a-fA-F]{12,40}", pin))
+        refspecs = [[pin]] if is_sha else [["tag", pin], [pin]]
+        for spec in refspecs:
+            proc = subprocess.run(
+                ["git", "-C", str(upstream_path), "fetch", "--depth", "1", "origin", *spec],
+                capture_output=True, text=True, timeout=25,
+            )
+            if proc.returncode == 0:
+                verified = _verify_commit_in_repo(upstream_path, pin) or _verify_commit_in_repo(upstream_path, "FETCH_HEAD")
+                if verified:
+                    return verified
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
     """Match upstream's pinned or parent-branch commit to target_commit when --upstream-ref is omitted."""
     if not target_commit:
@@ -257,10 +291,16 @@ def resolve_matching_upstream_ref(target_path, target_commit, upstream_path):
     if not default_up:
         return None
     # 1. Prefer an exact commit/tag pinned by the plugin repo itself (Dockerfile / CI workflow) when available locally.
-    for pin in _extract_pinned_upstream_refs(target_path, target_commit):
+    pinned_refs = _extract_pinned_upstream_refs(target_path, target_commit)
+    for pin in pinned_refs:
         verified = _verify_commit_in_repo(upstream_path, pin)
         if verified:
             return verified
+    # 1b. On-demand fetch of the pinned tag/commit from origin if missing in the local upstream Git repo.
+    for pin in pinned_refs[:3]:
+        fetched = _fetch_pinned_ref_if_needed(upstream_path, pin)
+        if fetched:
+            return fetched
     # 2. Match by commit timestamp on upstream default branch, then across `--all` refs (helps bare caches).
     try:
         ts_proc = subprocess.run(
@@ -300,11 +340,12 @@ def default_upstream_search_roots() -> list[Path]:
         if val:
             roots.append(Path(val))
     roots.extend([
+        home_cache / "full_repos",
+        home_cache / "upstream_repos",
+        home_cache / "dev_corpus_repos",
         rsi_workspace_parent,
         Path("/vllm-workspace"),
         Path("/work/rsi-mock/mock-runtime"),
-        home_cache / "full_repos",
-        home_cache / "dev_corpus_repos",
     ])
     out: list[Path] = []
     seen: set[str] = set()
@@ -369,7 +410,8 @@ def discover_vllm_sources(directory, *, search_roots=()):
         )
 
     def find_best_fallback_engine(engine_pkg, exclude_path=None):
-        best_shallow = None
+        best_shallow_git = None
+        best_dir_export = None
         for sr in search_roots:
             sr_path = Path(sr)
             try:
@@ -398,11 +440,14 @@ def discover_vllm_sources(directory, *, search_roots=()):
                         continue
                 except OSError:
                     continue
-                if not is_shallow_git_repo(resolved):
-                    return resolved
-                if best_shallow is None:
-                    best_shallow = resolved
-        return best_shallow
+                if _is_git_repo_root(resolved):
+                    if not is_shallow_git_repo(resolved):
+                        return resolved
+                    if best_shallow_git is None:
+                        best_shallow_git = resolved
+                elif best_dir_export is None:
+                    best_dir_export = resolved
+        return best_shallow_git or best_dir_export
 
     # Support both vLLM-Ascend -> vLLM and SGLang-NPU -> SGLang plugin/engine pairs.
     pairs = (("vllm_ascend", "vllm"), ("sglang_npu", "sglang"))
@@ -437,13 +482,76 @@ def discover_vllm_sources(directory, *, search_roots=()):
                 f"Multiple {label} source trees match; choose the plugin path and pass its matching engine with --upstream"
             )
         chosen_engine = engines[0]
-        # If the sibling engine is a shallow bare cache (e.g. `--depth=2`), upgrade to a full local checkout if one exists.
-        if direct_plugin and search_roots and is_shallow_git_repo(chosen_engine):
+        # If the sibling engine is a shallow bare cache or non-git export, upgrade to a full local Git checkout if one exists.
+        if direct_plugin and search_roots and (is_shallow_git_repo(chosen_engine) or not _is_git_repo_root(chosen_engine)):
             fb_full = find_best_fallback_engine(engine_pkg, exclude_path=plugins[0])
-            if fb_full is not None and not is_shallow_git_repo(fb_full):
+            if fb_full is not None and _is_git_repo_root(fb_full) and not is_shallow_git_repo(fb_full):
                 chosen_engine = fb_full
         return plugins[0], chosen_engine
     return None
+
+
+_DEFAULT_UPSTREAM_URLS = {
+    "vllm": "https://github.com/vllm-project/vllm.git",
+    "sglang": "https://github.com/sgl-project/sglang.git",
+}
+
+
+def ensure_git_upstream_for_target(
+    target_path,
+    target_commit,
+    current_upstream,
+    *,
+    search_roots=(),
+):
+    """Upgrade a missing or non-Git upstream export to a version-matchable Git upstream repo when possible.
+
+    1. Prefer an existing local Git checkout in `search_roots` (e.g. ~/.cache/rsi-analysis/full_repos/vllm).
+    2. If none exists locally and the target pins an explicit upstream ref (e.g. `v0.30.0`),
+       shallow-clone that tag/commit into `~/.cache/rsi-analysis/upstream_repos/<engine>` unless offline.
+    3. Gracefully fall back to `current_upstream` on any failure.
+    """
+    if current_upstream and _is_git_repo_root(current_upstream):
+        return current_upstream
+    roots = list(search_roots) if search_roots else default_upstream_search_roots()
+    pair = discover_vllm_sources(target_path, search_roots=roots)
+    if pair is not None and _is_git_repo_root(pair[1]):
+        return pair[1]
+
+    if os.getenv("RSI_OFFLINE_UPSTREAM", "").strip() == "1" or os.getenv("RSI_AUTO_FETCH_UPSTREAM", "").strip() == "0":
+        return current_upstream
+
+    pinned_refs = _extract_pinned_upstream_refs(target_path, target_commit) if target_commit else []
+    if not pinned_refs:
+        return current_upstream
+
+    root = Path(target_path).resolve()
+    engine_pkg = None
+    if (root / "vllm_ascend" / "__init__.py").is_file() or "vllm-ascend" in root.name.lower() or "vllm_ascend" in root.name.lower():
+        engine_pkg = "vllm"
+    elif (root / "sglang_npu" / "__init__.py").is_file() or "sglang-npu" in root.name.lower():
+        engine_pkg = "sglang"
+    clone_url = _DEFAULT_UPSTREAM_URLS.get(engine_pkg or "")
+    if not engine_pkg or not clone_url:
+        return current_upstream
+
+    dest = Path.home() / ".cache" / "rsi-analysis" / "upstream_repos" / engine_pkg
+    try:
+        if _is_git_repo_root(dest):
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        for pin in pinned_refs[:2]:
+            if re.fullmatch(r"[0-9a-fA-F]{12,40}", pin):
+                continue
+            proc = subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", pin, clone_url, str(dest)],
+                capture_output=True, text=True, timeout=45,
+            )
+            if proc.returncode == 0 and _is_git_repo_root(dest):
+                return dest
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return current_upstream
 
 
 @contextmanager
