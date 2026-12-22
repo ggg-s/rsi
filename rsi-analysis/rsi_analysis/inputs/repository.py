@@ -254,6 +254,24 @@ def _is_git_repo_root(path) -> bool:
     return (p / ".git").exists() or ((p / "HEAD").is_file() and (p / "objects").is_dir())
 
 
+def _is_partial_clone_repo(path) -> bool:
+    """Return True if `path` is a blobless/partial Git clone (remote.origin.promisor=true).
+
+    Partial clones trigger on-demand network blob fetches during concurrent `git grep`,
+    causing timeouts and commit-graph races across parallel shards.
+    """
+    if not _is_git_repo_root(path):
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), "config", "--get", "remote.origin.promisor"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _fetch_pinned_ref_if_needed(upstream_path, pin: str) -> str | None:
     """Attempt a bounded on-demand fetch of a pinned tag/commit from origin when absent locally."""
     if os.getenv("RSI_OFFLINE_UPSTREAM", "").strip() == "1" or os.getenv("RSI_AUTO_FETCH_UPSTREAM", "").strip() == "0":
@@ -269,15 +287,22 @@ def _fetch_pinned_ref_if_needed(upstream_path, pin: str) -> str | None:
             return None
         is_sha = bool(re.fullmatch(r"[0-9a-fA-F]{12,40}", pin))
         refspecs = [[pin]] if is_sha else [["tag", pin], [pin]]
-        for spec in refspecs:
-            proc = subprocess.run(
-                ["git", "-C", str(upstream_path), "fetch", "--depth", "1", "origin", *spec],
-                capture_output=True, text=True, timeout=25,
-            )
-            if proc.returncode == 0:
-                verified = _verify_commit_in_repo(upstream_path, pin) or _verify_commit_in_repo(upstream_path, "FETCH_HEAD")
-                if verified:
-                    return verified
+        remotes = ["origin"]
+        up_name = Path(upstream_path).name.lower()
+        if "vllm" in up_name and "vllm-project/vllm" not in has_origin.stdout:
+            remotes.append("https://github.com/vllm-project/vllm.git")
+        elif "sglang" in up_name and "sgl-project/sglang" not in has_origin.stdout:
+            remotes.append("https://github.com/sgl-project/sglang.git")
+        for remote in remotes:
+            for spec in refspecs:
+                proc = subprocess.run(
+                    ["git", "-C", str(upstream_path), "fetch", "--depth", "1", remote, *spec],
+                    capture_output=True, text=True, timeout=40,
+                )
+                if proc.returncode == 0:
+                    verified = _verify_commit_in_repo(upstream_path, pin) or _verify_commit_in_repo(upstream_path, "FETCH_HEAD")
+                    if verified:
+                        return verified
     except (OSError, subprocess.SubprocessError):
         return None
     return None
@@ -441,6 +466,8 @@ def discover_vllm_sources(directory, *, search_roots=()):
                 except OSError:
                     continue
                 if _is_git_repo_root(resolved):
+                    if _is_partial_clone_repo(resolved):
+                        continue
                     if not is_shallow_git_repo(resolved):
                         return resolved
                     if best_shallow_git is None:
@@ -511,11 +538,11 @@ def ensure_git_upstream_for_target(
        shallow-clone that tag/commit into `~/.cache/rsi-analysis/upstream_repos/<engine>` unless offline.
     3. Gracefully fall back to `current_upstream` on any failure.
     """
-    if current_upstream and _is_git_repo_root(current_upstream):
+    if current_upstream and _is_git_repo_root(current_upstream) and not _is_partial_clone_repo(current_upstream):
         return current_upstream
     roots = list(search_roots) if search_roots else default_upstream_search_roots()
     pair = discover_vllm_sources(target_path, search_roots=roots)
-    if pair is not None and _is_git_repo_root(pair[1]):
+    if pair is not None and _is_git_repo_root(pair[1]) and not _is_partial_clone_repo(pair[1]):
         return pair[1]
 
     if os.getenv("RSI_OFFLINE_UPSTREAM", "").strip() == "1" or os.getenv("RSI_AUTO_FETCH_UPSTREAM", "").strip() == "0":
