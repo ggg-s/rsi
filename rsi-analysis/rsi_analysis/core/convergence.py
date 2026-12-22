@@ -962,15 +962,17 @@ def write_checkpoint(path, value):
                 pass
 
 
-def _validate_swarm_update(task, field, row, raw, previous, target):
+def _validate_swarm_update(task, field, row, raw, previous, target, upstream=None):
     """Confine broad review to the owner and follow-ups to their original issues."""
     if field == "coverage":
         if row["phase"] not in task["required_phases"]:
             raise ValueError("Only the assigned owner may update phase coverage")
         entry = task.get("phase_entries", {}).get(row["phase"])
         if entry and row["status"] in ("checked", "not_applicable"):
-            if not any(read["path"] == entry for read in target.reads.values()):
-                raise ValueError(f"Inspect the assigned entry {entry} before closing {row['phase']}")
+            entry_repo = upstream if task.get("primary_repo") == "upstream" and upstream is not None else target
+            if not any(read["path"] == entry for read in entry_repo.reads.values()):
+                repo_label = "upstream" if entry_repo is upstream else "target"
+                raise ValueError(f"Inspect the assigned {repo_label} entry {entry} before closing {row['phase']}")
         return
     if task["kind"] == "handoff":
         if not previous or row["phase"] != previous["phase"]:
@@ -1591,7 +1593,10 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                             owner = shard["phase_owners"].get(row["phase"])
                             raise ValueError(f"{row['phase']} belongs to {owner}. Only update {active_phases}")
                         if swarm_task:
-                            _validate_swarm_update(swarm_task, field, row, raw, previous, repositories["target"])
+                            _validate_swarm_update(
+                                swarm_task, field, row, raw, previous,
+                                repositories["target"], repositories.get("upstream"),
+                            )
                         if field == "issues":
                             needs_pr_attr = is_pr_diff and (
                                 row["status"] == "supported"

@@ -173,10 +173,12 @@ def assign_pr_phases(clusters):
 def plan_swarm_dispatch(
     repo,
     *,
+    upstream=None,
     scenario: str | None = None,
     symptom: str | None = None,
     symptom_log: Any = None,
     lead_paths: tuple[str, ...] | list[str] = (),
+    upstream_lead_paths: tuple[str, ...] | list[str] = (),
     mode: str = "auto",
     max_shards: int | None = None,
     workers: int | None = None,
@@ -186,12 +188,24 @@ def plan_swarm_dispatch(
         p for p in (getattr(repo, "files", ()) or ())
         if isinstance(p, str) and is_production_path(p)
     ]
+    upstream_prod_paths = [
+        p for p in (getattr(upstream, "files", ()) or ())
+        if isinstance(p, str) and is_production_path(p)
+    ] if upstream is not None else []
     subsystems = sorted({_subsystem_key(p) for p in prod_paths})
+    upstream_subsystems = sorted({_subsystem_key(p) for p in upstream_prod_paths})
     lead_subsystems = sorted({
         _subsystem_key(p)
         for p in lead_paths
         if isinstance(p, str) and is_production_path(p)
     })
+    upstream_lead_subsystems = sorted({
+        f"upstream:{_subsystem_key(p)}"
+        for p in upstream_lead_paths
+        if isinstance(p, str) and is_production_path(p)
+    })
+    combined_lead_subsystems = lead_subsystems + upstream_lead_subsystems
+    total_subsystems = len(subsystems) + len(upstream_subsystems)
 
     if max_shards and max_shards > 0:
         shard_limit = int(max_shards)
@@ -201,8 +215,10 @@ def plan_swarm_dispatch(
         shard_limit = 5
     else:
         shard_limit = 8
-    if subsystems:
-        shard_limit = max(1, min(shard_limit, len(subsystems)))
+    if upstream_subsystems and not (max_shards and max_shards > 0):
+        shard_limit = max(shard_limit, min(6, shard_limit + 1))
+    if total_subsystems:
+        shard_limit = max(1, min(shard_limit, total_subsystems))
 
     if workers and workers > 0:
         worker_limit = int(workers)
@@ -215,12 +231,12 @@ def plan_swarm_dispatch(
     elif norm_mode == "on":
         use_swarm, reason = True, "forced_by_flag"
     elif symptom or symptom_log:
-        if len(lead_subsystems) >= 2:
+        if len(combined_lead_subsystems) >= 2:
             use_swarm, reason = True, "auto_incident_multi_subsystem"
         else:
             use_swarm, reason = False, "auto_incident_focused"
     elif scenario:
-        if len(lead_subsystems) >= 2:
+        if len(combined_lead_subsystems) >= 2:
             use_swarm, reason = True, "auto_scenario_multi_subsystem"
         else:
             use_swarm, reason = False, "auto_scenario_focused"
@@ -236,8 +252,11 @@ def plan_swarm_dispatch(
         "max_shards": shard_limit,
         "workers": worker_limit,
         "prod_files": len(prod_paths),
+        "upstream_prod_files": len(upstream_prod_paths),
         "subsystems": len(subsystems),
+        "upstream_subsystems": len(upstream_subsystems),
         "lead_subsystems": lead_subsystems,
+        "upstream_lead_subsystems": upstream_lead_subsystems,
     }
 
 
@@ -250,8 +269,15 @@ def scout_repo_subsystems(
     scenario: str | None = None,
     symptom: str | None = None,
     lead_paths: tuple[str, ...] | list[str] = (),
+    upstream_lead_paths: tuple[str, ...] | list[str] = (),
 ):
-    """Assign every lifecycle obligation once, even with fewer slots than stages."""
+    """Assign every lifecycle obligation once, even with fewer slots than stages.
+
+    When an upstream engine repository is supplied alongside a plugin target repo,
+    automatically allocates joint upstream engine shard(s) so active upstream
+    subsystems (e.g. scheduler, KV offload/cache) and their plugin boundaries are
+    audited as one unified runtime.
+    """
     grouped = defaultdict(list)
     paths = getattr(repo, "files", ()) or ()
     for path in sorted({p for p in paths if isinstance(p, str)}):
@@ -264,62 +290,195 @@ def scout_repo_subsystems(
     lead_subsystems = {_subsystem_key(p) for p in lead_path_set if is_production_path(p)}
 
     profiles = {}
-    for subsystem, paths in grouped.items():
-        paths.sort(key=lambda p: (p not in lead_path_set, -_path_risk_score(p), len(PurePosixPath(p).parts), p))
-        score, themes = _subsystem_risk_profile(subsystem, paths)
+    for subsystem, sub_paths in grouped.items():
+        sub_paths.sort(key=lambda p: (p not in lead_path_set, -_path_risk_score(p), len(PurePosixPath(p).parts), p))
+        score, themes = _subsystem_risk_profile(subsystem, sub_paths)
         if subsystem in lead_subsystems:
             score += 20
         profiles[subsystem] = (score, themes)
     ranked = sorted(grouped, key=lambda k: (-profiles[k][0], -len(grouped[k]), k))
 
-    # Match the most specific entry points first. Keep the best path for a phase
-    # even if its subsystem falls outside the risk-ranked shortlist.
-    anchors = {}
-    for phase in LIFECYCLE_PHASES:
-        anchors[phase] = max(
-            ((_affinity(phase, path), path) for key in ranked for path in grouped[key]),
-            key=lambda entry: (entry[0], entry[1].endswith(".py"), -len(entry[1])),
-        )
-    limit = min(max(1, max_shards), len(LIFECYCLE_PHASES), len(ranked))
-    anchored = {_subsystem_key(path) for score, path in anchors.values() if score}
-    selected = sorted(ranked, key=lambda k: k not in anchored)[:limit]
-    assigned = {key: [] for key in selected}
-    subsystem_owner = {key: key for key in selected}
-    for phase in sorted(anchors, key=lambda ph: -anchors[ph][0]):
-        score, path = anchors[phase]
-        primary = _subsystem_key(path)
-        if not score or primary not in subsystem_owner:
-            owner = min(selected, key=lambda key: len(assigned[key]))
-            if score:
-                subsystem_owner[primary] = owner
-        else:
-            owner = subsystem_owner[primary]
-        assigned[owner].append(phase)
+    upstream_paths = sorted({
+        p for p in (getattr(upstream, "files", ()) or ())
+        if isinstance(p, str) and is_production_path(p)
+    }) if upstream else []
+    upstream_lead_set = {p for p in upstream_lead_paths if isinstance(p, str)}
+    upstream_lead_subsystems = {_subsystem_key(p) for p in upstream_lead_set if is_production_path(p)}
+    upstream_grouped = defaultdict(list)
+    for path in upstream_paths:
+        upstream_grouped[_subsystem_key(path)].append(path)
+    upstream_profiles = {}
+    for subsystem, sub_paths in upstream_grouped.items():
+        sub_paths.sort(key=lambda p: (p not in upstream_lead_set, -_path_risk_score(p), len(PurePosixPath(p).parts), p))
+        score, themes = _subsystem_risk_profile(subsystem, sub_paths)
+        if subsystem in upstream_lead_subsystems:
+            score += 25
+        upstream_profiles[subsystem] = (score, themes)
+    upstream_ranked = sorted(upstream_grouped, key=lambda k: (-upstream_profiles[k][0], -len(upstream_grouped[k]), k))
 
-    upstream_paths = sorted(p for p in upstream.files if is_production_path(p)) if upstream else []
+    # Match the most specific entry points first in both target and upstream.
+    target_anchors = {}
+    for phase in LIFECYCLE_PHASES:
+        target_anchors[phase] = max(
+            ((_affinity(phase, path), path) for key in ranked for path in grouped[key]),
+            key=lambda entry: (entry[0], entry[1] in lead_path_set, entry[1].endswith(".py"), -len(entry[1])),
+        )
+    upstream_anchors = {}
+    if upstream_paths:
+        for phase in LIFECYCLE_PHASES:
+            upstream_anchors[phase] = max(
+                ((_affinity(phase, path), path) for key in upstream_ranked for path in upstream_grouped[key]),
+                key=lambda entry: (entry[0], entry[1] in upstream_lead_set, entry[1].endswith(".py"), -len(entry[1])),
+            )
+
+    total_candidates = len(ranked) + len(upstream_ranked)
+    limit = min(max(1, max_shards), len(LIFECYCLE_PHASES), total_candidates)
+
+    # Reserve 1-2 dedicated upstream engine shards in joint-runtime mode when
+    # shard budget allows, keeping target shards primary for small budgets.
+    upstream_slots = 0
+    if upstream_ranked and limit >= 2:
+        if limit >= 3:
+            desired = 2 if (limit >= 5 or len(upstream_lead_subsystems) >= 2) else 1
+            upstream_slots = min(desired, len(upstream_ranked), limit - 1)
+        elif upstream_lead_subsystems:
+            upstream_slots = 1
+    target_slots = min(len(ranked), max(1, limit - upstream_slots))
+    upstream_slots = min(len(upstream_ranked), limit - target_slots)
+
+    target_anchored = {_subsystem_key(path) for score, path in target_anchors.values() if score}
+    selected_target = sorted(ranked, key=lambda k: (k not in lead_subsystems, k not in target_anchored))[:target_slots]
+    upstream_anchored = {_subsystem_key(path) for score, path in upstream_anchors.values() if score}
+    selected_upstream = sorted(
+        upstream_ranked,
+        key=lambda k: (k not in upstream_lead_subsystems, k not in upstream_anchored),
+    )[:upstream_slots]
+
+    selected_specs: list[tuple[str, str]] = (
+        [("target", k) for k in selected_target] + [("upstream", k) for k in selected_upstream]
+    )
+    assigned: dict[tuple[str, str], list[str]] = {spec: [] for spec in selected_specs}
+    subsystem_owner: dict[tuple[str, str], tuple[str, str]] = {spec: spec for spec in selected_specs}
+
+    def _phase_candidates(phase: str):
+        cands = []
+        for repo_name, subsys in selected_specs:
+            sub_paths = grouped[subsys] if repo_name == "target" else upstream_grouped[subsys]
+            best_score, best_path = max(
+                ((_affinity(phase, p), p) for p in sub_paths),
+                key=lambda e: (e[0], e[1] in (lead_path_set if repo_name == "target" else upstream_lead_set), e[1].endswith(".py"), -len(e[1])),
+            )
+            lead_bonus = 4 if (
+                (repo_name == "target" and subsys in lead_subsystems)
+                or (repo_name == "upstream" and subsys in upstream_lead_subsystems)
+            ) else 0
+            cands.append((best_score + lead_bonus, best_score, (repo_name, subsys), best_path))
+        return cands
+
+    # Assign phases with strongest affinity first, keeping all phases anchored to
+    # the same (repo, subsystem) on one owner so focus_files never duplicate.
+    phase_order = sorted(
+        LIFECYCLE_PHASES,
+        key=lambda ph: -max(c[0] for c in _phase_candidates(ph)),
+    )
+    remaining_phases = len(phase_order)
+    for phase in phase_order:
+        free_specs = [spec for spec in selected_specs if not assigned[spec]]
+        cands = _phase_candidates(phase)
+        if free_specs and len(free_specs) >= remaining_phases:
+            cands = [c for c in cands if c[2] in free_specs]
+        best = max(
+            cands,
+            key=lambda c: (
+                c[0],
+                -len(assigned[c[2]]),
+                1 if c[2] in free_specs else 0,
+                c[1],
+                -len(c[3]),
+            ),
+        )
+        owner = best[2]
+        if best[1] == 0:
+            # Check if the repo-wide anchor for this phase already has an owner.
+            t_score, t_path = target_anchors[phase]
+            t_key = ("target", _subsystem_key(t_path)) if t_score else None
+            if t_key and t_key in subsystem_owner and not (free_specs and len(free_specs) >= remaining_phases):
+                owner = subsystem_owner[t_key]
+            else:
+                owner = min(selected_specs, key=lambda spec: len(assigned[spec]))
+                if t_key and t_key not in subsystem_owner:
+                    subsystem_owner[t_key] = owner
+        assigned[owner].append(phase)
+        remaining_phases -= 1
+
+    selected_target_set = set(selected_target)
+    selected_upstream_set = set(selected_upstream)
     cards = []
-    for subsystem in selected:
-        phases = assigned[subsystem]
+    for repo_name, subsystem in selected_specs:
+        phases = assigned[(repo_name, subsystem)]
         if not phases:
             continue
-        local = grouped[subsystem]
-        risk, themes = profiles[subsystem]
-        entries = [anchors[ph][1] for ph in phases if anchors[ph][0]]
+        is_upstream = repo_name == "upstream"
+        local = upstream_grouped[subsystem] if is_upstream else grouped[subsystem]
+        risk, themes = upstream_profiles[subsystem] if is_upstream else profiles[subsystem]
+        anchors_for_repo = upstream_anchors if is_upstream else target_anchors
+        selected_for_repo = selected_upstream_set if is_upstream else selected_target_set
+        entries = [
+            anchors_for_repo[ph][1]
+            for ph in phases
+            if ph in anchors_for_repo and anchors_for_repo[ph][0]
+            and (anchors_for_repo[ph][1] in local or _subsystem_key(anchors_for_repo[ph][1]) not in selected_for_repo)
+        ]
+        if not entries:
+            for ph in phases:
+                best_p = max(local, key=lambda p: (_affinity(ph, p), p in (upstream_lead_set if is_upstream else lead_path_set), p.endswith(".py"), -len(p)))
+                if _affinity(ph, best_p):
+                    entries.append(best_p)
         focus = list(dict.fromkeys(entries + local))[:max(1, max_files_per_shard)]
+
         upstream_entries = {}
+        target_entries = {}
         for ph in phases:
             if upstream_paths:
-                best = max(upstream_paths, key=lambda path: _affinity(ph, path))
-                if _affinity(ph, best):
-                    upstream_entries[ph] = best
-        cards.append({
+                best_up = max(
+                    upstream_paths,
+                    key=lambda path: (_affinity(ph, path), path in upstream_lead_set, path.endswith(".py"), -len(path)),
+                )
+                if _affinity(ph, best_up):
+                    upstream_entries[ph] = best_up
+            if is_upstream:
+                t_score, t_path = target_anchors[ph]
+                if t_score:
+                    target_entries[ph] = t_path
+
+        phase_entries = {}
+        for ph in phases:
+            best_local = max(
+                local,
+                key=lambda p: (_affinity(ph, p), p in (upstream_lead_set if is_upstream else lead_path_set), p.endswith(".py"), -len(p)),
+            )
+            if _affinity(ph, best_local) >= 10:
+                phase_entries[ph] = best_local
+            elif not is_upstream and target_anchors[ph][0] >= 10:
+                phase_entries[ph] = target_anchors[ph][1]
+
+        card_subsystem = f"upstream:{subsystem}" if is_upstream else subsystem
+        card = {
+            "primary_repo": repo_name,
             "upstream_entries": upstream_entries,
-            "phase_entries": {ph: anchors[ph][1] for ph in phases if anchors[ph][0] >= 10},
+            "phase_entries": phase_entries,
             "shard_id": f"blind_shard_{len(cards) + 1}",
-            "kind": "initial", "subsystem": subsystem, "risk_score": risk,
-            "total_subsystem_files": len(local), "focus_files": focus, "themes": themes,
+            "kind": "initial",
+            "subsystem": card_subsystem,
+            "risk_score": risk,
+            "total_subsystem_files": len(local),
+            "focus_files": focus,
+            "themes": themes,
             "required_phases": [ph for ph in LIFECYCLE_PHASES if ph in phases],
-        })
+        }
+        if is_upstream and target_entries:
+            card["target_entries"] = target_entries
+        cards.append(card)
 
     # A horizontal check may be suggested by multiple entry points. Assign it
     # once and give its owner the other locations as boundary leads.
@@ -332,7 +491,8 @@ def scout_repo_subsystems(
                     locations[dim].append(path)
     for card in cards:
         paths = card["focus_files"]
-        facts = extract_pr_static_facts(repo, None, paths)
+        facts_repo = upstream if card.get("primary_repo") == "upstream" and upstream is not None else repo
+        facts = extract_pr_static_facts(facts_repo, None, paths)
         card["static_program_facts"] = facts
         dimensions = active_cross_cutting_phases(changed_paths=[*paths, *card["upstream_entries"].values()])
         for key, dim in (("collective_asymmetry_hazards", "cross_replica_sync"),
@@ -365,11 +525,23 @@ def scout_repo_subsystems(
         if symptom:
             user_ctx_parts.append(f"Observed symptom context: {symptom.strip()[:600]}")
         user_ctx = (" " + " | ".join(user_ctx_parts)) if user_ctx_parts else ""
-        card["scenario"] = (
-            f"Audit subsystem {card['subsystem']} for {', '.join(phases)} "
-            f"(perspective={persp_id}: {persp_desc}). "
-            f"Start with {', '.join(card['focus_files'])}.{user_ctx}"
-        )
+        if card.get("primary_repo") == "upstream":
+            raw_subsys = card["subsystem"].removeprefix("upstream:")
+            target_hint = (
+                f" Also cross-check plugin hooks in repo='target': {', '.join(dict.fromkeys(card['target_entries'].values()))}."
+                if card.get("target_entries") else ""
+            )
+            card["scenario"] = (
+                f"Audit upstream framework subsystem {raw_subsys} (repo='upstream') and its plugin boundary for {', '.join(phases)} "
+                f"(perspective={persp_id}: {persp_desc}). "
+                f"Start by reading repo='upstream' files: {', '.join(card['focus_files'])}.{target_hint}{user_ctx}"
+            )
+        else:
+            card["scenario"] = (
+                f"Audit subsystem {card['subsystem']} for {', '.join(phases)} "
+                f"(perspective={persp_id}: {persp_desc}). "
+                f"Start with {', '.join(card['focus_files'])}.{user_ctx}"
+            )
     return cards
 
 
@@ -997,6 +1169,7 @@ def _handoff_cards(report, cards, attempted, round_no, limit):
             destination = next(c for c in cards if c["shard_id"] == owner)
             batches[owner] = {
                 "kind": "handoff", "shard_id": f"followup_{round_no}_{owner}", "owner": owner,
+                "primary_repo": destination.get("primary_repo", "target"),
                 "subsystem": destination["subsystem"], "risk_score": destination["risk_score"],
                 "required_phases": [], "phase_owners": owners, "focus_files": destination["focus_files"],
                 "scenario": "Resolve only the outstanding cross-phase edges using the supplied evidence.",
@@ -1085,6 +1258,7 @@ def run_full_repo_blind_audit(
     symptom: str | None = None,
     symptom_log=None,
     lead_paths: tuple[str, ...] | list[str] = (),
+    upstream_lead_paths: tuple[str, ...] | list[str] = (),
 ) -> dict[str, Any]:
     """Execute the full 3-stage Multi-Agent Audit over a repository (blind, scenario, or incident-guided)."""
     if max_followup_rounds < 0 or max_handoffs_per_round < 0:
@@ -1099,6 +1273,7 @@ def run_full_repo_blind_audit(
         scenario=scenario,
         symptom=symptom,
         lead_paths=lead_paths,
+        upstream_lead_paths=upstream_lead_paths,
     )
     effective_workers = max(1, min(workers if workers and workers > 0 else min(len(cards) or 1, 4), len(cards) or 1))
     print(
@@ -1161,9 +1336,11 @@ def run_full_repo_blind_audit(
             **worker_kwargs,
         )
         sup_cnt = sum(1 for i in (rep.get("issues") or []) if str(i.get("status") or "").lower() == "supported")
+        inspected_srcs = rep.get("inspected_sources") or {}
+        files_read_cnt = sum(len(v) for v in inspected_srcs.values()) if inspected_srcs else len(rep.get("inspected_paths") or [])
         print(
             f"[full_repo_swarm] {card['shard_id']} ({card['subsystem']}) DONE in {time.monotonic() - t0:.1f}s: "
-            f"status={rep.get('investigation_status')}, files_read={len(rep.get('inspected_paths') or [])}, "
+            f"status={rep.get('investigation_status')}, files_read={files_read_cnt}, "
             f"supported={sup_cnt}",
             file=sys.stderr,
             flush=True,

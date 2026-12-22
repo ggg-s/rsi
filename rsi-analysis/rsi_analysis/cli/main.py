@@ -944,11 +944,12 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                 "Explain not_applicable when an assigned dimension is unrelated to the PR."
             )
         if swarm_task:
+            primary_repo = swarm_task.get("primary_repo") or "target"
             converge_prompt += (
                 "\nYou own only swarm_task.required_phases. Cover normal execution, error and cancellation "
                 "and outgoing_edges, including direct prefill to decode without transfer, decode rescheduling "
                 "and cleanup before resource reuse where applicable. Record actual outgoing boundaries with "
-                "their source evidence. Read each assigned target phase_entries file before closing its phase. "
+                f"their source evidence. Read each assigned {primary_repo} phase_entries file before closing its phase. "
                 "Consult peer_issues before opening a hypothesis. Use focus_files, upstream_entries and priority_methods first. "
                 "Read adjacent code for a specific edge only. Other phase owners handle their own broad audits. "
                 "For a missing edge owned by another task, set handoff_phase on a source-backed open issue, "
@@ -958,6 +959,13 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                 "Use the preloaded local citations. Submit no coverage updates and finish with coverage_review=[] "
                 "for handoff tasks."
             )
+            if primary_repo == "upstream":
+                converge_prompt += (
+                    "\nThis is a joint-runtime upstream engine shard: audit repo='upstream' focus_files as "
+                    "first-class runtime code (e.g. scheduler loops, preemption/eviction, KV offload/cache state "
+                    "machines, async handoffs) AND cross-check plugin hooks in repo='target' (target_entries). "
+                    "Report concrete defects in either upstream or the upstream-plugin boundary with exact source evidence."
+                )
         report = investigate(sources, model, converge_prompt,
                              context, lambda call: run_tool(call, sources, extra_tools), call_limit=max_turns,
                              max_seconds=max_seconds, max_stagnant_rounds=max_stagnant_rounds,
@@ -1484,6 +1492,7 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
 
     dispatch_decision = None
     lead_paths: list[str] = []
+    upstream_lead_paths: list[str] = []
     if not args.base and not args.previous_release and not getattr(args, "resume", False):
         if scenario or symptom or symptom_log_path:
             probe_sources = Sources(repo, upstream)
@@ -1491,6 +1500,8 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
                 for entry in scenario_leads(probe_sources, scenario):
                     if entry.get("repo") == "target" and entry.get("path") and entry["path"] not in lead_paths:
                         lead_paths.append(entry["path"])
+                    elif entry.get("repo") == "upstream" and entry.get("path") and entry["path"] not in upstream_lead_paths:
+                        upstream_lead_paths.append(entry["path"])
             if symptom or symptom_log_path:
                 log_snippet = ""
                 if symptom_log_path and Path(symptom_log_path).is_file():
@@ -1503,12 +1514,16 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
                     for entry in symptom_leads(probe_sources, combined_sym):
                         if entry.get("repo") == "target" and entry.get("path") and entry["path"] not in lead_paths:
                             lead_paths.append(entry["path"])
+                        elif entry.get("repo") == "upstream" and entry.get("path") and entry["path"] not in upstream_lead_paths:
+                            upstream_lead_paths.append(entry["path"])
         dispatch_decision = plan_swarm_dispatch(
             repo,
+            upstream=upstream,
             scenario=scenario,
             symptom=symptom,
             symptom_log=symptom_log_path,
             lead_paths=lead_paths,
+            upstream_lead_paths=upstream_lead_paths,
             mode=effective_multi_agent,
             max_shards=explicit_shards or None,
             workers=effective_workers or None,
@@ -1533,6 +1548,7 @@ def run_analysis(args, repo, upstream, pr_metadata=None):
             symptom=symptom,
             symptom_log=symptom_log_path,
             lead_paths=lead_paths,
+            upstream_lead_paths=upstream_lead_paths,
         )
         report["dispatch_decision"] = dispatch_decision
     else:

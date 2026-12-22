@@ -488,6 +488,90 @@ class RepoSwarmTests(unittest.TestCase):
         self.assertEqual(attempts["n"], 2)
         self.assertEqual(out["critic_summary"]["kept"], 1)
 
+    def test_joint_plugin_and_upstream_shards_and_validation(self):
+        from rsi_analysis.core.convergence import _validate_swarm_update
+
+        plugin_repo = SimpleNamespace(
+            files=[
+                "vllm_ascend/worker/model_runner_v1.py",
+                "vllm_ascend/worker/worker_v1.py",
+                "vllm_ascend/distributed/parallel_state.py",
+                "vllm_ascend/attention/mla_v1.py",
+                "vllm_ascend/platform.py",
+                "vllm_ascend/kv_offload/npu_dma.py",
+            ]
+        )
+        upstream_repo = SimpleNamespace(
+            files=[
+                "vllm/v1/core/sched/scheduler.py",
+                "vllm/v1/core/kv_cache_manager.py",
+                "vllm/v1/simple_kv_offload/scheduler.py",
+                "vllm/v1/simple_kv_offload/worker.py",
+                "vllm/v1/engine/output_processor.py",
+            ]
+        )
+        dispatch = plan_swarm_dispatch(
+            plugin_repo,
+            upstream=upstream_repo,
+            scenario="vllm serve --async-scheduling --kv-offloading-size 192",
+            lead_paths=["vllm_ascend/worker/model_runner_v1.py"],
+            upstream_lead_paths=["vllm/v1/core/sched/scheduler.py", "vllm/v1/simple_kv_offload/scheduler.py"],
+            mode="auto",
+        )
+        self.assertTrue(dispatch["use_swarm"])
+        self.assertEqual(dispatch["reason"], "auto_scenario_multi_subsystem")
+        self.assertGreaterEqual(len(dispatch["upstream_lead_subsystems"]), 2)
+
+        cards = scout_repo_subsystems(
+            plugin_repo,
+            upstream=upstream_repo,
+            max_shards=5,
+            max_files_per_shard=4,
+            scenario="vllm serve --async-scheduling --kv-offloading-size 192",
+            lead_paths=["vllm_ascend/worker/model_runner_v1.py"],
+            upstream_lead_paths=["vllm/v1/core/sched/scheduler.py", "vllm/v1/simple_kv_offload/scheduler.py"],
+        )
+        self.assertEqual(len(cards), 5)
+        upstream_cards = [c for c in cards if c.get("primary_repo") == "upstream"]
+        target_cards = [c for c in cards if c.get("primary_repo") == "target"]
+        self.assertEqual(len(upstream_cards), 2)
+        self.assertEqual(len(target_cards), 3)
+        # All 6 lifecycle phases must be uniquely owned across target + upstream shards
+        all_phases = [ph for c in cards for ph in c["required_phases"]]
+        self.assertEqual(len(all_phases), len(set(all_phases)))
+        self.assertTrue(set(LIFECYCLE_PHASES).issubset(all_phases))
+        # Upstream scheduler must be a first-class focus_file on an upstream shard
+        upstream_focus = [p for c in upstream_cards for p in c["focus_files"]]
+        self.assertIn("vllm/v1/core/sched/scheduler.py", upstream_focus)
+        self.assertTrue(all(c["subsystem"].startswith("upstream:") for c in upstream_cards))
+        self.assertTrue(all("repo='upstream'" in c["scenario"] for c in upstream_cards))
+
+        # _validate_swarm_update must enforce phase_entries against upstream.reads for upstream shards
+        sched_card = next(c for c in upstream_cards if "scheduling" in c["required_phases"])
+        self.assertEqual(sched_card["phase_entries"].get("scheduling"), "vllm/v1/core/sched/scheduler.py")
+        empty_target = SimpleNamespace(reads={})
+        empty_upstream = SimpleNamespace(reads={})
+        with self.assertRaisesRegex(ValueError, "Inspect the assigned upstream entry"):
+            _validate_swarm_update(
+                sched_card,
+                "coverage",
+                {"phase": "scheduling", "status": "checked"},
+                {},
+                None,
+                empty_target,
+                empty_upstream,
+            )
+        read_upstream = SimpleNamespace(reads={"R1": {"path": "vllm/v1/core/sched/scheduler.py"}})
+        _validate_swarm_update(
+            sched_card,
+            "coverage",
+            {"phase": "scheduling", "status": "checked"},
+            {},
+            None,
+            empty_target,
+            read_upstream,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,44 +68,77 @@ def extract_scenario_tokens(scenario):
     # 3. Embedded JSON config keys: "enable_xyz": ...
     for match in re.finditer(r'"([a-zA-Z_][a-zA-Z0-9_]{3,})"\s*:', scenario):
         _add(match.group(1))
-    return tokens[:16]
+    return tokens[:32]
 
 
 def scenario_leads(sources, scenario, limit=12):
-    """Locate source files handling explicit flags, env vars, or config keys in scenario."""
+    """Locate production source files handling explicit flags, env vars, or config keys in scenario."""
+    from rsi_analysis.inputs.pr_sharding import is_production_path
+
     tokens = extract_scenario_tokens(scenario)
     if not tokens:
         return []
     escaped = [re.escape(tok) for tok in tokens]
     pattern = "|".join(escaped)
     compiled = [(tok, re.compile(re.escape(tok), re.I)) for tok in tokens]
-    scored = []
+    by_repo = {}
     seen_sites = set()
     for repo_name, repo in sources.repositories.items():
         if repo_name == "baseline":
             continue
+        raw_hits = []
+        token_files: dict[str, set[str]] = {}
         for hit in repo.grep(pattern, ["-E"], SOURCE_GLOBS, per_file=4):
             path = PurePosixPath(hit["path"])
             preview = hit["preview"].strip()
-            if not is_source_file(path) or preview.startswith(("#", "//", "*")):
+            if not is_source_file(path) or not is_production_path(hit["path"]) or preview.startswith(("#", "//", "*")):
                 continue
             matched = [tok for tok, rx in compiled if rx.search(preview)]
             if not matched:
                 continue
-            site_key = (repo_name, hit["path"], matched[0])
+            for tok in matched:
+                token_files.setdefault(tok, set()).add(hit["path"])
+            raw_hits.append((hit, matched, preview))
+        repo_scored = []
+        for hit, matched, preview in raw_hits:
+            # Prefer feature-specific tokens (low document frequency) over ubiquitous
+            # identifiers like block_size/quantization that match hundreds of files.
+            matched_sorted = sorted(matched, key=lambda t: (len(token_files.get(t, ())), t))
+            site_key = (repo_name, hit["path"], matched_sorted[0])
             if site_key in seen_sites:
                 continue
             seen_sites.add(site_key)
-            score = len(matched) * 3 + site_score(hit) + (2 if repo_name == "target" else 1)
-            scored.append((score, {
+            specificity = sum(
+                6 if len(token_files.get(t, ())) <= 12 else (3 if len(token_files.get(t, ())) <= 40 else 1)
+                for t in matched_sorted
+            )
+            score = specificity + site_score(hit) + (2 if repo_name == "target" else 1)
+            repo_scored.append((score, {
                 "repo": repo_name,
                 "path": hit["path"],
                 "line": hit["line"],
-                "matched_tokens": matched[:3],
+                "matched_tokens": matched_sorted[:3],
                 "preview": preview[:160],
             }))
-    scored.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
-    return [entry for _, entry in scored[:limit]]
+        repo_scored.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
+        if repo_scored:
+            by_repo[repo_name] = repo_scored
+    if not by_repo:
+        return []
+    if len(by_repo) == 1:
+        only = next(iter(by_repo.values()))
+        return [entry for _, entry in only[:limit]]
+    # Ensure both target and upstream get fair representation in joint-runtime audits.
+    per_repo_min = max(1, limit // len(by_repo))
+    selected = []
+    remainder = []
+    for repo_scored in by_repo.values():
+        selected.extend(repo_scored[:per_repo_min])
+        remainder.extend(repo_scored[per_repo_min:])
+    remainder.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
+    selected.extend(remainder[:max(0, limit - len(selected))])
+    selected.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
+    return [entry for _, entry in selected[:limit]]
 
 
 _TOPOLOGY_LEAD_PATTERNS = {
