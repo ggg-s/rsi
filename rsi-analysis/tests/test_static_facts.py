@@ -179,6 +179,58 @@ class StaticFactsTest(unittest.TestCase):
         self.assertIn("get_page_indices", methods)
         self.assertIn("transfer_direct", methods)
 
+    def test_changed_attribute_consumers_resolves_cross_boundary_callee_and_peer_buffer(self):
+        host_src = (
+            "from native_ext import transfer_pages_direct\n"
+            "class HostCache:\n"
+            "    def __init__(self, anchor, dev_pool):\n"
+            "        self.dev_pool = dev_pool\n"
+            "        self.page_size = anchor.logical_page_size\n"
+            "        self.host_buf = [0] * self.page_size\n"
+            "        self.packed_dev_bufs = [self.dev_pool.key_buf]\n"
+            "\n"
+            "    def _page_ids(self, host_idx, dev_idx):\n"
+            "        return host_idx // self.page_size, dev_idx // self.page_size\n"
+            "\n"
+            "    def load_layer(self, dev_pool, host_idx, dev_idx):\n"
+            "        hp, dp = self._page_ids(host_idx, dev_idx)\n"
+            "        transfer_pages_direct(self.host_buf, dev_pool.key_buf, hp, dp, page_size=1)\n"
+            "\n"
+            "    def backup_all(self, host_idx, dev_idx):\n"
+            "        hp, dp = self._page_ids(host_idx, dev_idx)\n"
+            "        transfer_pages_direct(self.packed_dev_bufs, self.host_buf, dp, hp, page_size=1)\n"
+        )
+        dev_pool_src = (
+            "class DevPool:\n"
+            "    @property\n"
+            "    def key_buf(self):\n"
+            "        return self.sub_cache.data_buf\n"
+        )
+        sub_cache_src = (
+            "class SubCache:\n"
+            "    def __init__(self, page_size):\n"
+            "        self.data_buf = [0] * page_size\n"
+        )
+        cu_src = "void transfer_pages_direct(void* src, void* dst, int hp, int dp, int page_size) {}\n"
+        diff = "@@ -5,1 +5,1 @@\n-        self.page_size = anchor.page_size\n+        self.page_size = anchor.logical_page_size\n"
+        repo = _FakeRepo({
+            "python/pkg/host_cache.py": host_src,
+            "python/pkg/dev_pool.py": dev_pool_src,
+            "python/pkg/sub_cache.py": sub_cache_src,
+            "csrc/io/transfer.cu": cu_src,
+        })
+        comp = _FakeComparison({"python/pkg/host_cache.py": diff.splitlines()})
+        facts = extract_pr_static_facts(repo, comp, ["python/pkg/host_cache.py"])
+        entry = facts["changed_attribute_consumers"][0]
+        cb = entry.get("cross_boundary_targets") or []
+        cb_paths = {t["path"] for t in cb}
+        self.assertIn("csrc/io/transfer.cu", cb_paths)
+        self.assertIn("python/pkg/dev_pool.py", cb_paths)
+        self.assertIn("python/pkg/sub_cache.py", cb_paths)
+        win_methods = {w["method"] for w in (entry.get("dual_consumer_windows") or [])}
+        self.assertIn("load_layer", win_methods)
+        self.assertIn("backup_all", win_methods)
+
 
 if __name__ == "__main__":
     unittest.main()

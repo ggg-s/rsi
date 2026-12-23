@@ -1293,6 +1293,43 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     "Read the source around each modified hunk/function before finishing (reading a different "
                     "part of the same file does not cover an unread modified function)."
                 )
+        if is_pr_diff:
+            near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
+            if not near_timeout:
+                attr_facts = (context.get("static_program_facts") or {}).get("changed_attribute_consumers") or []
+                target_reads = list(repositories["target"].reads.values()) if "target" in repositories else []
+                unread_cb: list[str] = []
+                for entry in attr_facts:
+                    if not isinstance(entry, dict):
+                        continue
+                    for win in entry.get("dual_consumer_windows") or []:
+                        w_path = win.get("path")
+                        w_start = int(win.get("start_line") or 0)
+                        w_end = int(win.get("end_line") or w_start)
+                        if w_path and not any(
+                            r.get("path") == w_path and int(r.get("start", 0)) <= w_end and int(r.get("end", 0)) >= max(1, w_end - 30)
+                            for r in target_reads
+                        ):
+                            label = f"{w_path}:L{w_start}-{w_end}({win.get('method')})"
+                            if label not in unread_cb:
+                                unread_cb.append(label)
+                    for tgt in entry.get("cross_boundary_targets") or []:
+                        t_path = tgt.get("path")
+                        t_line = int(tgt.get("line") or 1)
+                        if t_path and not any(
+                            r.get("path") == t_path and int(r.get("start", 0)) - 50 <= t_line <= int(r.get("end", 0)) + 50
+                            for r in target_reads
+                        ):
+                            label = f"{t_path}:{t_line}({tgt.get('symbol')})"
+                            if label not in unread_cb:
+                                unread_cb.append(label)
+                if unread_cb:
+                    raise ValueError(
+                        f"Continue PR-diff investigation. Uninspected cross-boundary consumer/callee/peer-buffer "
+                        f"target(s) from changed_attribute_consumers: {unread_cb[:6]}. Read each cited consumer tail, "
+                        "native/external callee (.cu/.cpp/.py), and peer buffer allocation to compare src vs dst "
+                        "stride(0), page_size, index divisor, and copy_size_bytes before finishing."
+                    )
         unverified_cc = [
             phase for phase in required_cc
             if phase in coverage and coverage[phase]["status"] == "not_applicable" and not coverage[phase].get("evidence")

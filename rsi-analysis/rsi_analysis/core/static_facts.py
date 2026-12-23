@@ -644,7 +644,137 @@ def _detect_collective_asymmetry_hazards(
     return findings
 
 
+_BUILTIN_OR_STD_CALLEES = frozenset({
+    "len", "int", "float", "str", "bool", "list", "dict", "set", "tuple", "min", "max",
+    "sum", "any", "all", "zip", "enumerate", "range", "isinstance", "issubclass",
+    "getattr", "setattr", "hasattr", "super", "print", "format", "round", "abs",
+    "ValueError", "RuntimeError", "TypeError", "KeyError", "NotImplementedError",
+    "AssertionError", "IndexError",
+})
+
+_SCALAR_OR_META_ATTRS = frozenset({
+    "device", "dtype", "itemsize", "shape", "ndim", "numel", "is_cuda", "is_cpu",
+    "pin_memory", "layout", "layer_num", "start_layer", "end_layer", "size",
+    "stride", "nbytes", "element_size", "name", "id", "page_size", "logical_page_size",
+})
+_DATA_MOVEMENT_IDENT_RE = re.compile(
+    r"(?:transfer|copy|swap|dma|memcpy|load|backup|store|scatter|gather|send|recv)",
+    re.I,
+)
+
+
+def _resolve_cross_boundary_definitions(
+    repo,
+    read_text,
+    tracked_files: set[str],
+    exclude_path: str,
+    callee_names: list[str],
+    peer_buf_attrs: list[str],
+) -> list[dict[str, Any]]:
+    """Deterministically resolve in-repo C++/CUDA/Python callee definitions and peer buffer allocations."""
+    from rsi_analysis.inputs.pr_sharding import is_production_path
+
+    callee_targets: list[dict[str, Any]] = []
+    peer_targets: list[dict[str, Any]] = []
+    seen_targets: set[tuple[str, int]] = set()
+    has_grep = hasattr(repo, "grep")
+
+    def _add_target(bucket: list[dict[str, Any]], kind: str, symbol: str, path: str, line: int) -> None:
+        if path == exclude_path or not is_production_path(path):
+            return
+        key = (path, line)
+        all_existing = callee_targets + peer_targets
+        if key in seen_targets or any(t["path"] == path and t["symbol"] == symbol for t in all_existing):
+            return
+        seen_targets.add(key)
+        bucket.append({"kind": kind, "symbol": symbol, "path": path, "line": int(line)})
+
+    def _search_pattern(pat: str, globs: list[str]) -> list[dict[str, Any]]:
+        if has_grep:
+            try:
+                return list(repo.grep(pat, ["-E"], globs, per_file=3) or ())
+            except Exception:
+                return []
+        rx = re.compile(pat)
+        hits: list[dict[str, Any]] = []
+        exts = tuple(g.split("*.")[-1] for g in globs if "*." in g)
+        for fp in sorted(tracked_files):
+            if fp == exclude_path or (exts and not fp.endswith(exts)):
+                continue
+            txt = read_text(fp)
+            if not txt:
+                continue
+            for idx, ln in enumerate(txt.splitlines(), 1):
+                if rx.search(ln):
+                    hits.append({"path": fp, "line": idx, "preview": ln.strip()})
+                    if len(hits) >= 20:
+                        return hits
+        return hits
+
+    # 1. Resolve native C++/CUDA/Python callee definitions (POSIX ERE compatible for git grep -E)
+    ordered_callees = sorted(
+        callee_names,
+        key=lambda c: (0 if _DATA_MOVEMENT_IDENT_RE.search(c) else 1),
+    )
+    for cname in ordered_callees[:6]:
+        if len(callee_targets) >= 3:
+            break
+        esc = re.escape(cname)
+        pat = rf"(void|def|fn|auto|int|bool|Tensor)[ \t]+{esc}[ \t]*\("
+        hits = [
+            h for h in _search_pattern(pat, [":(glob)**/*.cu", ":(glob)**/*.cc", ":(glob)**/*.cpp", ":(glob)**/*.py"])
+            if h.get("path") != exclude_path and is_production_path(str(h.get("path", "")))
+        ]
+        # Prefer .cu/.cpp/.cc implementation files first, then .py
+        hits.sort(key=lambda h: (0 if str(h["path"]).endswith((".cu", ".cc", ".cpp")) else 1, str(h["path"])))
+        if hits:
+            best = hits[0]
+            _add_target(callee_targets, "callee", cname, best["path"], int(best.get("line") or 1))
+
+    # 2. Resolve peer buffer attribute / property / allocation definitions (with 1-hop facade chase)
+    for battr in peer_buf_attrs[:3]:
+        if len(peer_targets) >= 2:
+            break
+        esc_b = re.escape(battr)
+        pat = rf"(def[ \t]+{esc_b}[ \t]*\(|self\.{esc_b}[ \t]*=)"
+        hits = [
+            h for h in _search_pattern(pat, [":(glob)**/*.py"])
+            if h.get("path") != exclude_path and is_production_path(str(h.get("path", "")))
+        ]
+        if not hits:
+            continue
+        # Prefer property / allocation definitions
+        hits.sort(key=lambda h: (0 if f"def {battr}" in str(h.get("preview", "")) else 1, str(h["path"])))
+        best = hits[0]
+        bpath, bline = str(best["path"]), int(best.get("line") or 1)
+        _add_target(peer_targets, "peer_buffer", battr, bpath, bline)
+
+        # 1-hop facade chase: if `def <battr>(self): return self.<sub_obj>.<sub_field>`,
+        # also locate the underlying `<SubObjClass>` / `self.<sub_field> =` allocation file!
+        bsrc = read_text(bpath)
+        if bsrc:
+            window = "\n".join(bsrc.splitlines()[max(0, bline - 1) : bline + 10])
+            m_facade = re.search(r"return\s+self\.([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)", window)
+            if m_facade:
+                sub_obj, sub_field = m_facade.group(1), m_facade.group(2)
+                camel = "".join(part.capitalize() for part in sub_obj.split("_") if part)
+                esc_c, esc_f = re.escape(camel), re.escape(sub_field)
+                sub_pat = rf"(class[ \t]+{esc_c}[^a-zA-Z0-9_]|self\.{esc_f}[ \t]*=)"
+                sub_hits = [
+                    h for h in _search_pattern(sub_pat, [":(glob)**/*.py"])
+                    if h.get("path") not in (exclude_path, bpath) and is_production_path(str(h.get("path", "")))
+                ]
+                sub_hits.sort(key=lambda h: (0 if f"class {camel}" in str(h.get("preview", "")) else 1, str(h["path"])))
+                if sub_hits:
+                    sh = sub_hits[0]
+                    _add_target(peer_targets, "peer_buffer_alloc", f"{camel}.{sub_field}", str(sh["path"]), int(sh.get("line") or 1))
+
+    return callee_targets[:3] + peer_targets[:2]
+
+
 def _detect_changed_attribute_consumers(
+    repo,
+    tracked_files: set[str],
     read_text,
     read_diff,
     changed_py: list[str],
@@ -741,9 +871,58 @@ def _detect_changed_attribute_consumers(
             if not untouched_methods:
                 continue
 
+            # Collect imported external/native function names in this module so we can
+            # spot cross-language / cross-module transfer/kernel calls inside consumers.
+            imported_funcs: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_funcs.add(alias.asname or alias.name)
+
+            # Map 1-hop `self.<cached_peer_buf>` aliases assigned from `self.<peer_obj>.<buf_attr>`
+            # (e.g. `self.packed_peer_bufs = [self.peer_pool.buf[i] ...]`).
+            peer_alias_map: dict[str, str] = {}
+            for m_all in methods:
+                for sub in ast.walk(m_all):
+                    if isinstance(sub, (ast.Assign, ast.AnnAssign)) and sub.value is not None:
+                        tgts = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                        call_funcs = {id(c.func) for c in ast.walk(sub.value) if isinstance(c, ast.Call)}
+                        rhs_peer_attrs = [
+                            n.attr
+                            for n in ast.walk(sub.value)
+                            if isinstance(n, ast.Attribute)
+                            and id(n) not in call_funcs
+                            and n.attr not in _SCALAR_OR_META_ATTRS
+                            and isinstance(n.value, ast.Attribute)
+                            and isinstance(n.value.value, ast.Name)
+                            and n.value.value.id == "self"
+                        ]
+                        if rhs_peer_attrs:
+                            for tgt in tgts:
+                                if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                                    peer_alias_map.setdefault(tgt.attr, rhs_peer_attrs[0])
+
             for attr, (def_method, def_line, derived) in changed_defs.items():
                 tracked_attrs = {attr} | derived
+                methods_directly_using_attr = {
+                    hm.name
+                    for hm in methods
+                    if any(
+                        isinstance(n, ast.Attribute)
+                        and isinstance(n.value, ast.Name)
+                        and n.value.id == "self"
+                        and isinstance(n.ctx, ast.Load)
+                        and n.attr in tracked_attrs
+                        for n in ast.walk(hm)
+                    )
+                }
                 consumers: list[dict[str, Any]] = []
+                dual_object_callees: list[str] = []
+                implicit_stride_callees: set[str] = set()
+                peer_buf_attrs: list[str] = []
+                dual_consumer_windows: list[dict[str, Any]] = []
+
                 for m in untouched_methods:
                     use_lines = sorted({
                         getattr(n, "lineno", m.lineno)
@@ -754,24 +933,138 @@ def _detect_changed_attribute_consumers(
                         and isinstance(n.ctx, ast.Load)
                         and n.attr in tracked_attrs
                     })
-                    if not use_lines:
+                    # Transitive 1-hop helper use: method calls `self.<helper>(...)` where `<helper>`
+                    # directly reads `self.<attr>` (e.g. `self._get_page_indices(...)`).
+                    helper_call_lines = sorted({
+                        getattr(n, "lineno", m.lineno)
+                        for n in ast.walk(m)
+                        if isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Attribute)
+                        and isinstance(n.func.value, ast.Name)
+                        and n.func.value.id == "self"
+                        and n.func.attr in methods_directly_using_attr
+                    })
+                    effective_use_lines = sorted(set(use_lines) | set(helper_call_lines))
+                    m_callees: list[str] = []
+                    m_peer_attrs: list[str] = []
+                    param_names = {a.arg for a in m.args.args if a.arg != "self"}
+                    for call_node in ast.walk(m):
+                        if not isinstance(call_node, ast.Call):
+                            continue
+                        cname = None
+                        if isinstance(call_node.func, ast.Name):
+                            cname = call_node.func.id
+                        elif isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
+                            if call_node.func.value.id not in ("self", "torch", "logger", "os", "math"):
+                                cname = call_node.func.attr
+                        if not cname or cname in _BUILTIN_OR_STD_CALLEES:
+                            continue
+                        if cname not in imported_funcs and not _DATA_MOVEMENT_IDENT_RE.search(cname):
+                            continue
+                        arg_nodes = list(call_node.args) + [kw.value for kw in call_node.keywords]
+                        nested_call_funcs = {
+                            id(c.func)
+                            for a in arg_nodes
+                            for c in ast.walk(a)
+                            if isinstance(c, ast.Call)
+                        }
+                        touches_own_self = any(
+                            isinstance(sub, ast.Attribute)
+                            and isinstance(sub.value, ast.Name)
+                            and sub.value.id == "self"
+                            and sub.attr not in peer_alias_map
+                            for a in arg_nodes for sub in ast.walk(a)
+                        )
+                        passes_tracked_attr = any(
+                            isinstance(sub, ast.Attribute)
+                            and isinstance(sub.value, ast.Name)
+                            and sub.value.id == "self"
+                            and sub.attr in tracked_attrs
+                            for a in arg_nodes for sub in ast.walk(a)
+                        )
+                        peer_attrs_in_call: list[str] = []
+                        for a in arg_nodes:
+                            for sub in ast.walk(a):
+                                if not isinstance(sub, ast.Attribute) or id(sub) in nested_call_funcs:
+                                    continue
+                                if (
+                                    isinstance(sub.value, ast.Name)
+                                    and sub.value.id == "self"
+                                    and sub.attr in peer_alias_map
+                                ):
+                                    peer_attrs_in_call.append(peer_alias_map[sub.attr])
+                                elif sub.attr not in _SCALAR_OR_META_ATTRS and (
+                                    (isinstance(sub.value, ast.Name) and sub.value.id in param_names)
+                                    or (
+                                        isinstance(sub.value, ast.Attribute)
+                                        and isinstance(sub.value.value, ast.Name)
+                                        and sub.value.value.id == "self"
+                                        and sub.value.attr not in tracked_attrs
+                                    )
+                                ):
+                                    peer_attrs_in_call.append(sub.attr)
+                        if touches_own_self and peer_attrs_in_call:
+                            if cname not in m_callees:
+                                m_callees.append(cname)
+                            if not passes_tracked_attr:
+                                implicit_stride_callees.add(cname)
+                            for pa in peer_attrs_in_call:
+                                if pa not in m_peer_attrs:
+                                    m_peer_attrs.append(pa)
+
+                    if not effective_use_lines:
                         continue
-                    has_io = bool(_DATA_MOVEMENT_RE.search(m.name))
+                    has_io = bool(_DATA_MOVEMENT_RE.search(m.name)) or bool(m_callees)
+                    c_start = getattr(m, "lineno", 0)
+                    c_end = getattr(m, "end_lineno", c_start)
                     consumers.append({
                         "method": m.name,
-                        "start_line": getattr(m, "lineno", 0),
-                        "end_line": getattr(m, "end_lineno", getattr(m, "lineno", 0)),
-                        "use_lines": use_lines[:4],
-                        "_priority": 0 if has_io else 1,
+                        "start_line": c_start,
+                        "end_line": c_end,
+                        "use_lines": effective_use_lines[:4],
+                        "_priority": 0 if m_callees else (1 if has_io else 2),
                     })
+                    if m_callees:
+                        for c in m_callees:
+                            if c not in dual_object_callees:
+                                dual_object_callees.append(c)
+                        for pa in m_peer_attrs:
+                            if pa not in peer_buf_attrs:
+                                peer_buf_attrs.append(pa)
+                        dual_consumer_windows.append({
+                            "path": path,
+                            "method": m.name,
+                            "start_line": c_start,
+                            "end_line": c_end,
+                        })
                 if not consumers:
                     continue
+                # Prioritize dual-buffer callees that do NOT explicitly receive `self.<tracked_attr>`
+                # (they infer element/page stride implicitly from buffer tensor strides!).
+                dual_object_callees.sort(key=lambda c: (0 if c in implicit_stride_callees else 1))
                 consumers.sort(key=lambda c: (c["_priority"], c["start_line"]))
                 top_consumers = [{k: v for k, v in c.items() if k != "_priority"} for c in consumers[:6]]
                 summary = ", ".join(
                     f"{c['method']}(L{c['start_line']}-{c['end_line']})" for c in top_consumers
                 )
-                findings.append({
+                cb_targets = (
+                    _resolve_cross_boundary_definitions(
+                        repo, read_text, tracked_files, path, dual_object_callees, peer_buf_attrs
+                    )
+                    if dual_object_callees
+                    else []
+                )
+                cb_note = ""
+                if cb_targets:
+                    cb_desc = ", ".join(f"{t['symbol']} -> {t['path']}:{t['line']}" for t in cb_targets)
+                    cb_note = (
+                        f" CRITICAL CROSS-BOUNDARY CHECK: untouched consumer(s) pass `self` alongside peer buffer(s) "
+                        f"{peer_buf_attrs[:3]} into external/native callee(s) {dual_object_callees[:4]}. "
+                        f"Do NOT assume the peer object's buffer `page_size` or `stride(0)` changed with `self.{attr}`! "
+                        f"You MUST read both the peer buffer allocation and the native/callee implementation "
+                        f"({cb_desc}) and compare `src` vs `dst` `stride(0)`, index divisor, `page_size`, and `copy_size_bytes`."
+                    )
+                entry_dict: dict[str, Any] = {
                     "kind": "changed_attribute_consumers",
                     "path": path,
                     "class": cls.name,
@@ -783,11 +1076,13 @@ def _detect_changed_attribute_consumers(
                     "detail": (
                         f"`{cls.name}.{def_method}` (line {def_line}) modifies `self.{attr}`, "
                         f"while {len(consumers)} untouched method(s) in `{cls.name}` still consume "
-                        f"`self.{attr}` (or derived attrs): {summary}. Read these untouched methods "
-                        f"and any underlying C++/CUDA/Triton/helper calls they invoke to verify "
-                        f"that buffer shapes, strides, page sizes, index divisors, and types still match."
+                        f"`self.{attr}` (or derived attrs): {summary}.{cb_note}"
                     ),
-                })
+                }
+                if cb_targets:
+                    entry_dict["cross_boundary_targets"] = cb_targets
+                    entry_dict["dual_consumer_windows"] = dual_consumer_windows[:4]
+                findings.append(entry_dict)
                 if len(findings) >= max_findings:
                     break
             if len(findings) >= max_findings:
@@ -844,7 +1139,7 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
     triton_hazards = _detect_triton_kernel_hazards(_read_text, changed_py)
     ctx_hazards = _detect_context_guard_hazards(_read_text, _read_diff, changed_py)
     coll_hazards = _detect_collective_asymmetry_hazards(_read_text, _read_diff, changed_py)
-    attr_consumers = _detect_changed_attribute_consumers(_read_text, _read_diff, changed_py)
+    attr_consumers = _detect_changed_attribute_consumers(repo, tracked, _read_text, _read_diff, changed_py)
 
     facts: dict[str, Any] = {}
     if import_cycles:
