@@ -64,6 +64,7 @@ from rsi_analysis.inputs.pr_sharding import (
     IssueClaims,
     cluster_pr_paths,
     merge_shard_reports,
+    prune_scenario_disabled_pr_paths,
     split_production_paths,
 )
 from rsi_analysis.inputs.repository import (
@@ -619,6 +620,18 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         deleted_paths = list(getattr(comparison, "deleted_paths", ()) or ()) if comparison else []
         deleted_set = set(deleted_paths)
         active_prod_paths = [p for p in prod_paths if p not in deleted_set]
+        scenario_pruned_paths: list[str] = []
+        if comparison is not None and scenario and _shard_scope is None:
+            active_prod_paths, scenario_pruned_paths = prune_scenario_disabled_pr_paths(
+                repo, active_prod_paths, comparison, scenario
+            )
+            if scenario_pruned_paths:
+                print(
+                    f"[pr_sharding] Pruned {len(scenario_pruned_paths)} scenario-disabled newly-added PR file(s); "
+                    f"{len(active_prod_paths)} active production file(s) remain.",
+                    file=sys.stderr,
+                    flush=True,
+                )
         if (
             investigation_mode == "pr_diff"
             and multi_agent != "off"

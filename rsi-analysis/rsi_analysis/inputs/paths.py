@@ -53,6 +53,38 @@ _NON_BRANCH_VALUE_FLAGS = frozenset({
 _DISABLED_ENV_VALUES = frozenset({"0", "false", "off", "no", "none", ""})
 
 
+def extract_disabled_scenario_envs(scenario):
+    """Extract environment variable names explicitly disabled (=0/false/off/no) in a scenario."""
+    if not scenario:
+        return []
+    disabled = []
+    seen = set()
+    for match in re.finditer(r"\b([A-Z][A-Z0-9_]{3,})\s*=\s*([^\s\\;]+)", scenario):
+        env_name, env_val = match.group(1), match.group(2).strip("\"'")
+        if env_name.startswith(("OMP_", "LD_", "PATH", "NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY")):
+            continue
+        if env_val.lower() in _DISABLED_ENV_VALUES and env_name not in seen:
+            seen.add(env_name)
+            disabled.append(env_name)
+    return disabled
+
+
+def extract_enabled_scenario_envs(scenario):
+    """Extract environment variable names explicitly enabled (non-zero/non-false) in a scenario."""
+    if not scenario:
+        return []
+    enabled = []
+    seen = set()
+    for match in re.finditer(r"\b([A-Z][A-Z0-9_]{3,})\s*=\s*([^\s\\;]+)", scenario):
+        env_name, env_val = match.group(1), match.group(2).strip("\"'")
+        if env_name.startswith(("OMP_", "LD_", "PATH", "NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY")):
+            continue
+        if env_val.lower() not in _DISABLED_ENV_VALUES and env_name not in seen:
+            seen.add(env_name)
+            enabled.append(env_name)
+    return enabled
+
+
 def extract_scenario_tokens(scenario):
     """Extract active config identifiers and mode/enum values from a deployment command.
 

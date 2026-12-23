@@ -594,6 +594,47 @@ class RepoSwarmTests(unittest.TestCase):
         # Mode values must rank ahead of flag/env names
         self.assertLess(tokens.index("page_first_direct"), tokens.index("ENABLE_FAST_PATH"))
 
+    def test_prune_scenario_disabled_pr_paths_prunes_dead_subpackage_only(self):
+        from rsi_analysis.inputs.pr_sharding import prune_scenario_disabled_pr_paths
+
+        files_content = {
+            "pkg/core/active_mod.py": "from pkg.extra.live_helper import run\n",
+            "pkg/extra/live_helper.py": "import os\ndef run(): return os.environ.get('ENABLE_LIVE', '0')\n",
+            "pkg/diag/shadow_gate.py": (
+                "import os\n"
+                "ENABLED = os.environ.get('ENABLE_DIAG_SHADOW', '0') == '1'\n"
+                "from pkg.diag.vendored import kernel\n"
+            ),
+            "pkg/diag/vendored/__init__.py": "from pkg.diag.vendored.kernel import run\n",
+            "pkg/diag/vendored/kernel.py": "def run(): return 1\n",
+        }
+        fake_repo = SimpleNamespace(
+            files=sorted(files_content),
+            _source_text=lambda p: files_content[p],
+        )
+        comp = SimpleNamespace(
+            path_statuses={
+                "pkg/core/active_mod.py": "modified",
+                "pkg/extra/live_helper.py": "added",
+                "pkg/diag/shadow_gate.py": "added",
+                "pkg/diag/vendored/__init__.py": "added",
+                "pkg/diag/vendored/kernel.py": "added",
+            }
+        )
+        scenario = "export ENABLE_LIVE=1\nexport ENABLE_DIAG_SHADOW=0\nserve --port 8000\n"
+        kept, pruned = prune_scenario_disabled_pr_paths(
+            fake_repo, sorted(files_content), comp, scenario
+        )
+        self.assertEqual(kept, ["pkg/core/active_mod.py", "pkg/extra/live_helper.py"])
+        self.assertEqual(
+            pruned,
+            [
+                "pkg/diag/shadow_gate.py",
+                "pkg/diag/vendored/__init__.py",
+                "pkg/diag/vendored/kernel.py",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

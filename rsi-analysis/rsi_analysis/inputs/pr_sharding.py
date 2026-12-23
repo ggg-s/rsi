@@ -195,6 +195,197 @@ def _subsystem_key(path: str, depth: int = 2) -> str:
     return "/".join(dirs)
 
 
+def prune_scenario_disabled_pr_paths(
+    repo,
+    active_prod_paths: list[str],
+    comparison,
+    scenario: str | None,
+) -> tuple[list[str], list[str]]:
+    """Prune newly-added PR files exclusively gated by env switches disabled (=0/false) in scenario.
+
+    Modified existing files are NEVER pruned. Newly-added files that reference any
+    enabled env var are NEVER pruned. Newly-added helper modules/subpackages only
+    imported by already-disabled newly-added files (or unreferenced by any active
+    PR file) are transitively pruned so PR shards focus on the active deployment path.
+    """
+    if not scenario or not active_prod_paths or comparison is None:
+        return list(active_prod_paths), []
+
+    from rsi_analysis.inputs.paths import (
+        extract_disabled_scenario_envs,
+        extract_enabled_scenario_envs,
+    )
+
+    disabled_envs = set(extract_disabled_scenario_envs(scenario))
+    if not disabled_envs:
+        return list(active_prod_paths), []
+    enabled_envs = set(extract_enabled_scenario_envs(scenario))
+
+    statuses = getattr(comparison, "path_statuses", None) or {}
+    added_paths = [p for p in active_prod_paths if statuses.get(p) in ("A", "added")]
+    if not added_paths:
+        return list(active_prod_paths), []
+
+    def _read_text(path: str) -> str:
+        try:
+            if hasattr(repo, "_source_text"):
+                return repo._source_text(path) or ""
+            read = repo.read_file(path, 1, 400)
+            return "\n".join(str(ln.get("text", "")) for ln in (read.get("lines") or []))
+        except Exception:
+            return ""
+
+    texts = {p: _read_text(p) for p in active_prod_paths}
+
+    def _env_gate_matches(txt: str, env_set: set[str], *, ignore_asserts: bool = False) -> set[str]:
+        found = set()
+        for raw_line in txt.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ignore_asserts and line.startswith("assert "):
+                continue
+            for env in env_set:
+                if env not in line:
+                    continue
+                if (
+                    f'"{env}"' in line
+                    or f"'{env}'" in line
+                    or f"envs.{env}" in line
+                    or f"environ[{env}" in line
+                ):
+                    found.add(env)
+        return found
+
+    # Step 1: Identify newly-added files directly gated by disabled env var(s).
+    # A file is considered disabled if it has a non-assert gate reading a disabled
+    # env var AND (either reads no enabled env var outside asserts, or has a
+    # module-level gate assigning a flag from a disabled env var).
+    disabled_set: set[str] = set()
+    enabled_added: set[str] = set()
+    for p in added_paths:
+        txt = texts[p]
+        if not txt:
+            continue
+        read_disabled = _env_gate_matches(txt, disabled_envs, ignore_asserts=True)
+        read_enabled = _env_gate_matches(txt, enabled_envs, ignore_asserts=True)
+        has_module_disabled_gate = any(
+            not ln.startswith((" ", "\t", "#"))
+            and "=" in ln
+            and any((f'"{e}"' in ln or f"'{e}'" in ln or f"envs.{e}" in ln) for e in disabled_envs)
+            for ln in txt.splitlines()[:60]
+        )
+        if has_module_disabled_gate or (read_disabled and not read_enabled):
+            disabled_set.add(p)
+        elif read_enabled:
+            enabled_added.add(p)
+
+    if not disabled_set:
+        return list(active_prod_paths), []
+
+    # Step 2: AST-based import mark-and-sweep from live roots (all modified existing
+    # files + newly-added files reading enabled envs). Any newly-added Python module
+    # or vendored subpackage unreachable via actual imports from live roots without
+    # crossing disabled_set is pruned as inactive under this deployment scenario.
+    import ast as _ast
+
+    added_set = set(added_paths)
+    live: set[str] = {p for p in active_prod_paths if p not in added_set} | enabled_added
+
+    # Map dotted suffixes -> file paths for fast, exact import resolution.
+    # e.g. "python/sglang/srt/layers/dcp/q_multimem.py" ->
+    #   "q_multimem", "dcp.q_multimem", "layers.dcp.q_multimem", ...
+    suffix_to_paths: dict[str, set[str]] = defaultdict(set)
+    pkg_dir_to_init: dict[str, str] = {}
+    for p in added_paths:
+        if p in disabled_set or not p.endswith(".py"):
+            continue
+        pp = PurePosixPath(p)
+        parts = list(pp.with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            parts = parts[:-1]
+            if parts:
+                pkg_dir_to_init["/".join(parts)] = p
+        for i in range(len(parts)):
+            suffix = ".".join(parts[i:])
+            if suffix:
+                suffix_to_paths[suffix].add(p)
+
+    def _imported_added_targets(src_path: str, src_text: str) -> set[str]:
+        targets: set[str] = set()
+        if not src_path.endswith(".py") or not src_text:
+            return targets
+        try:
+            tree = _ast.parse(src_text)
+        except SyntaxError:
+            return targets
+        src_parts = list(PurePosixPath(src_path).parent.parts)
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for alias in node.names:
+                    name = alias.name
+                    if name in suffix_to_paths:
+                        targets.update(suffix_to_paths[name])
+                    # Also check sub-suffixes for roots like python/sglang/...
+                    segs = name.split(".")
+                    for i in range(len(segs)):
+                        sub = ".".join(segs[i:])
+                        if sub in suffix_to_paths and len(segs) - i >= 2:
+                            targets.update(suffix_to_paths[sub])
+            elif isinstance(node, _ast.ImportFrom):
+                mod = node.module or ""
+                if node.level and node.level > 0:
+                    up = node.level - 1
+                    base_parts = src_parts[:-up] if up > 0 else list(src_parts)
+                    rel_parts = base_parts + ([p for p in mod.split(".") if p] if mod else [])
+                    cand_bases = [".".join(rel_parts)]
+                    for alias in node.names:
+                        if alias.name != "*":
+                            cand_bases.append(".".join(rel_parts + [alias.name]))
+                    for cb in cand_bases:
+                        if cb in suffix_to_paths:
+                            targets.update(suffix_to_paths[cb])
+                else:
+                    cands = [mod] if mod else []
+                    for alias in node.names:
+                        if alias.name != "*" and mod:
+                            cands.append(f"{mod}.{alias.name}")
+                    for cand in cands:
+                        segs = cand.split(".")
+                        for i in range(len(segs)):
+                            sub = ".".join(segs[i:])
+                            if sub in suffix_to_paths and (len(segs) - i >= 2 or len(segs) == 1):
+                                targets.update(suffix_to_paths[sub])
+        return targets
+
+    frontier = list(live)
+    while frontier:
+        cur = frontier.pop()
+        for target_p in _imported_added_targets(cur, texts.get(cur, "")):
+            if target_p not in live and target_p not in disabled_set:
+                live.add(target_p)
+                frontier.append(target_p)
+
+    # Keep non-Python newly-added files (e.g. .json configs/artifacts) unless they
+    # live inside a newly-added subpackage whose __init__.py was pruned.
+    for p in added_paths:
+        if p in live or p in disabled_set or p.endswith(".py"):
+            continue
+        pp = PurePosixPath(p)
+        in_dead_pkg = any(
+            "/".join(pp.parts[:i]) in pkg_dir_to_init and pkg_dir_to_init["/".join(pp.parts[:i])] not in live
+            for i in range(1, len(pp.parts))
+        )
+        if not in_dead_pkg:
+            live.add(p)
+
+    kept = [p for p in active_prod_paths if p in live]
+    if not kept:
+        return list(active_prod_paths), []
+    pruned = [p for p in active_prod_paths if p not in live]
+    return kept, pruned
+
+
 def cluster_pr_paths(
     prod_paths: list[str],
     *,
