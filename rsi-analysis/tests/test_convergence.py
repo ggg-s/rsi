@@ -1247,3 +1247,71 @@ class ConvergenceTests(unittest.TestCase):
             self.assertEqual(norm["evidence"], [{"read_id": "target:R2", "start": 2, "end": 4}])
             cited = citations(sources, [{"read_id": "target:R1", "start": 2, "end": 4}], required=True)
             self.assertEqual(cited[0]["read_id"], "target:R2")
+
+    def test_pr_diff_cross_boundary_gate_requires_exact_line_and_keeps_investigate_mode(self):
+        from rsi_analysis.core.convergence import investigate
+        from rsi_analysis.inputs.repository import Sources
+
+        checked = [
+            {
+                "phase": phase,
+                "status": "checked",
+                "boundaries": ["fixture route"],
+                "observation": "Read normal and cancelled paths",
+                "evidence": [{"read_id": "target:R1", "start": 1, "end": 2}],
+            }
+            for phase in LIFECYCLE_PHASES
+        ]
+        finish = {
+            "coverage_review": [{"phase": phase, "observation": "Rechecked fixture"} for phase in LIFECYCLE_PHASES]
+        }
+        ctx = {
+            "scenario": None,
+            "scope": "target_snapshot",
+            "investigation_mode": "pr_diff",
+            "comparison": "base..head",
+            "changed_paths": ["engine.py"],
+            "static_program_facts": {
+                "changed_attribute_consumers": [
+                    {
+                        "path": "engine.py",
+                        "class": "Engine",
+                        "attribute": "self.page_size",
+                        "cross_boundary_targets": [
+                            {"kind": "callee", "symbol": "transfer_direct", "path": "engine.py", "line": 4}
+                        ],
+                    }
+                ]
+            },
+        }
+        replies = iter([
+            # Turn 1: read lines 1..2 only (within 50 lines of line 4, but does NOT cover line 4!)
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 2}}]},
+            {"updates": {"coverage": checked}},
+            # Turn 3 (coverage_review): try premature finish -> must be blocked by cross_boundary_targets!
+            {"finish": finish},
+            # Turn 4: must NOT be mode='repair'! Now read lines 1..4 covering line 4 and converge.
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            {"finish": finish},
+        ])
+        prompts = []
+
+        class Replay:
+            def respond(self, messages):
+                prompts.append(json.loads(messages[-1]["content"]))
+                return json.dumps(next(replies))
+
+        with open_repository(self.source, kind="directory") as repo:
+            sources = Sources(repo)
+            report = investigate(
+                sources,
+                Replay(),
+                "test prompt",
+                ctx,
+                lambda call: repo.read_file(call["args"]["path"], call["args"]["start"], call["args"]["end"]),
+                call_limit=8,
+            )
+        self.assertIn("Uninspected cross-boundary", prompts[3]["feedback"]["error"])
+        self.assertNotEqual(prompts[3]["work_item"].get("mode"), "repair")
+        self.assertNotIn("do not replace a failed decision with a new suspicion", prompts[3]["work_item"]["instruction"])
+        self.assertEqual(report["investigation_status"], "converged")

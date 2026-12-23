@@ -19,7 +19,7 @@ LIFECYCLE_HINTS = {
     "configuration": ("platform", "config", "patch", "setup.py", "pyproject.toml"),
     "scheduling": ("scheduler", "engine/core.py", "request", "block_pool"),
     "execution": ("model_runner", "worker", "executor", "attention"),
-    "data_transfer": ("connector", "kv_transfer", "kv_cache", "offload"),
+    "data_transfer": ("connector", "kv_transfer", "kv_cache", "offload", "mem_cache", "pool_host", "host_cache", "hicache", "swap"),
     "completion_and_cleanup": ("output_processor", "stream", "finish", "abort", "cleanup", "block_pool"),
 }
 

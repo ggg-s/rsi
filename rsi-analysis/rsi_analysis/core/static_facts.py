@@ -747,16 +747,23 @@ def _resolve_cross_boundary_definitions(
         hits.sort(key=lambda h: (0 if f"def {battr}" in str(h.get("preview", "")) else 1, str(h["path"])))
         best = hits[0]
         bpath, bline = str(best["path"]), int(best.get("line") or 1)
-        _add_target(peer_targets, "peer_buffer", battr, bpath, bline)
 
         # 1-hop facade chase: if `def <battr>(self): return self.<sub_obj>.<sub_field>`,
-        # also locate the underlying `<SubObjClass>` / `self.<sub_field> =` allocation file!
+        # anchor `peer_buffer` at `self.<sub_obj> =` in `__init__` (so its sizing/geometry
+        # calculation is in the read window!) and also locate `<SubObjClass>` / `self.<sub_field> =`.
         bsrc = read_text(bpath)
+        sub_alloc_target: tuple[str, str, int] | None = None
         if bsrc:
-            window = "\n".join(bsrc.splitlines()[max(0, bline - 1) : bline + 10])
+            bs_lines = bsrc.splitlines()
+            window = "\n".join(bs_lines[max(0, bline - 1) : bline + 10])
             m_facade = re.search(r"return\s+self\.([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)", window)
             if m_facade:
                 sub_obj, sub_field = m_facade.group(1), m_facade.group(2)
+                assign_rx = re.compile(rf"\bself\.{re.escape(sub_obj)}[ \t]*=")
+                for idx_ln, raw_ln in enumerate(bs_lines, 1):
+                    if assign_rx.search(raw_ln):
+                        bline = max(1, idx_ln - 25)
+                        break
                 camel = "".join(part.capitalize() for part in sub_obj.split("_") if part)
                 esc_c, esc_f = re.escape(camel), re.escape(sub_field)
                 sub_pat = rf"(class[ \t]+{esc_c}[^a-zA-Z0-9_]|self\.{esc_f}[ \t]*=)"
@@ -767,7 +774,11 @@ def _resolve_cross_boundary_definitions(
                 sub_hits.sort(key=lambda h: (0 if f"class {camel}" in str(h.get("preview", "")) else 1, str(h["path"])))
                 if sub_hits:
                     sh = sub_hits[0]
-                    _add_target(peer_targets, "peer_buffer_alloc", f"{camel}.{sub_field}", str(sh["path"]), int(sh.get("line") or 1))
+                    sub_alloc_target = (f"{camel}.{sub_field}", str(sh["path"]), int(sh.get("line") or 1))
+
+        _add_target(peer_targets, "peer_buffer", battr, bpath, bline)
+        if sub_alloc_target is not None:
+            _add_target(peer_targets, "peer_buffer_alloc", sub_alloc_target[0], sub_alloc_target[1], sub_alloc_target[2])
 
     return callee_targets[:3] + peer_targets[:2]
 

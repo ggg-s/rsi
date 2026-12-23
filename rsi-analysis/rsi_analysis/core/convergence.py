@@ -1317,7 +1317,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         t_path = tgt.get("path")
                         t_line = int(tgt.get("line") or 1)
                         if t_path and not any(
-                            r.get("path") == t_path and int(r.get("start", 0)) - 50 <= t_line <= int(r.get("end", 0)) + 50
+                            r.get("path") == t_path and int(r.get("start", 0)) <= t_line <= int(r.get("end", 0))
                             for r in target_reads
                         ):
                             label = f"{t_path}:{t_line}({tgt.get('symbol')})"
@@ -1851,8 +1851,21 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         work_entry["read_ids"] = [rid for repo in repositories.values() for rid in repo.reads if rid not in known_reads]
         # Old rejections remain available for correction but do not consume
         # another repair turn every time their owner is scheduled.
-        has_validation_error = (errors > previous_errors or
-                                (focus.get("mode") == "repair" and bool(feedback.get("update_errors"))))
+        # An incomplete-coverage gate during `coverage_review` ("Continue PR-diff investigation...")
+        # requires further exploration and allows registering new issues — it must NOT force
+        # `mode="repair"` ("do not replace a failed decision with a new suspicion").
+        is_coverage_continue_gate = (
+            focus["kind"] == "coverage_review"
+            and not feedback.get("update_errors")
+            and str(feedback.get("error", "")).startswith("Continue ")
+        )
+        has_validation_error = (
+            not is_coverage_continue_gate
+            and (
+                errors > previous_errors
+                or (focus.get("mode") == "repair" and bool(feedback.get("update_errors")))
+            )
+        )
         if focus["kind"] == "issue" and not has_validation_error:
             advanced_now = issue_advanced or fresh_reads or bool(work_entry.get("new_observations"))
             work_entry["issue_advanced"] = advanced_now
