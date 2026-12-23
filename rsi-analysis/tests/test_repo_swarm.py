@@ -572,6 +572,28 @@ class RepoSwarmTests(unittest.TestCase):
             read_upstream,
         )
 
+    def test_extract_scenario_tokens_keeps_mode_values_and_drops_disabled_envs(self):
+        from rsi_analysis.inputs.paths import extract_scenario_tokens
+
+        cmd = (
+            "export ENABLE_FAST_PATH=1\n"
+            "export DISABLED_DIAG_HOOK=0\n"
+            "export OTHER_OFF=false\n"
+            "sglang serve --hicache-io-backend direct --hicache-mem-layout page_first_direct "
+            "--hicache-write-policy write_through --speculative-algorithm DFLASH "
+            "--port 30000 --host 0.0.0.0\n"
+        )
+        tokens = extract_scenario_tokens(cmd)
+        self.assertIn("page_first_direct", tokens)
+        self.assertIn("write_through", tokens)
+        self.assertIn("direct", tokens)
+        self.assertIn("DFLASH", tokens)
+        self.assertIn("ENABLE_FAST_PATH", tokens)
+        self.assertNotIn("DISABLED_DIAG_HOOK", tokens)
+        self.assertNotIn("OTHER_OFF", tokens)
+        # Mode values must rank ahead of flag/env names
+        self.assertLess(tokens.index("page_first_direct"), tokens.index("ENABLE_FAST_PATH"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,51 +38,109 @@ METHOD_SIGNALS = {
 _GENERIC_STOP_TOKENS = frozenset({
     "host", "port", "model", "path", "true", "false", "none", "null", "auto",
     "export", "serve", "bash", "http", "https", "method", "policy", "size",
+    "info", "debug", "warn", "error", "exec", "nohup", "sleep", "until",
+    "echo", "done", "root", "work", "local", "default", "file", "json",
+    "served_model_name", "model_path", "trust_remote_code", "random_seed",
+    "log_level", "enable_metrics", "worker_urls", "health_check_endpoint",
 })
+
+_NON_BRANCH_VALUE_FLAGS = frozenset({
+    "host", "port", "model_path", "served_model_name", "speculative_draft_model_path",
+    "prometheus_host", "prometheus_port", "data_parallel_address", "data_parallel_rpc_port",
+    "log_level", "random_seed", "health_check_endpoint", "worker_urls",
+})
+
+_DISABLED_ENV_VALUES = frozenset({"0", "false", "off", "no", "none", ""})
 
 
 def extract_scenario_tokens(scenario):
-    """Extract domain-agnostic config identifiers (CLI flags, ENV vars, JSON keys) from scenario text."""
+    """Extract active config identifiers and mode/enum values from a deployment command.
+
+    Returns enabled mode/enum values (e.g. ``page_first_direct``, ``write_through``,
+    ``flashmla_kv``, ``DFLASH``) ahead of flag/env names, while ignoring explicitly
+    disabled ``VAR=0`` / ``"key": false`` switches so dead code does not dilute leads.
+    """
     if not scenario:
         return []
-    tokens = []
+    value_tokens = []
+    flag_tokens = []
     seen = set()
 
-    def _add(tok):
-        norm = tok.strip().strip("-")
-        if len(norm) < 4 or norm.lower() in _GENERIC_STOP_TOKENS or norm.isdigit():
+    def _add(target_list, tok):
+        norm = tok.strip().strip("-").strip("\"'`,;:")
+        if len(norm) < 4 or norm.lower() in _GENERIC_STOP_TOKENS:
+            return
+        if re.fullmatch(r"[0-9.]+", norm) or "/" in norm or ":" in norm:
             return
         if norm not in seen:
             seen.add(norm)
-            tokens.append(norm)
+            target_list.append(norm)
 
-    # 1. Environment variables: FOO_BAR=...
-    for match in re.finditer(r"\b([A-Z][A-Z0-9_]{3,})\s*=", scenario):
-        env_name = match.group(1)
-        if not env_name.startswith(("OMP_", "LD_", "PATH")):
-            _add(env_name)
-    # 2. CLI long flags: --some-feature-flag -> some_feature_flag
-    for match in re.finditer(r"--([a-zA-Z][a-zA-Z0-9_-]{3,})", scenario):
-        flag = match.group(1)
-        _add(flag.replace("-", "_"))
-    # 3. Embedded JSON config keys: "enable_xyz": ...
-    for match in re.finditer(r'"([a-zA-Z_][a-zA-Z0-9_]{3,})"\s*:', scenario):
-        _add(match.group(1))
-    return tokens[:32]
+    # 1. Environment variables: FOO_BAR=val (skip explicitly disabled =0 / =false)
+    for match in re.finditer(r"\b([A-Z][A-Z0-9_]{3,})\s*=\s*([^\s\\;]+)", scenario):
+        env_name, env_val = match.group(1), match.group(2).strip("\"'")
+        if env_name.startswith(("OMP_", "LD_", "PATH", "NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY")):
+            continue
+        if env_val.lower() in _DISABLED_ENV_VALUES:
+            continue
+        _add(flag_tokens, env_name)
+        if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{3,}", env_val):
+            _add(value_tokens, env_val)
+
+    # 2. CLI long flags AND their enum/mode values: --some-flag value / --some-flag=value
+    for match in re.finditer(
+        r"--([a-zA-Z][a-zA-Z0-9_-]{2,})(?:(?:[ \t]+|=)([^\s\\'\"]+))?",
+        scenario,
+    ):
+        raw_flag = match.group(1)
+        norm_flag = raw_flag.replace("-", "_")
+        raw_val = match.group(2)
+        if len(norm_flag) >= 4:
+            _add(flag_tokens, norm_flag)
+        if (
+            raw_val
+            and not raw_val.startswith(("-", "$", "{", "["))
+            and norm_flag.lower() not in _NON_BRANCH_VALUE_FLAGS
+            and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{3,}", raw_val)
+        ):
+            _add(value_tokens, raw_val)
+
+    # 3. Embedded JSON config keys and non-trivial string values (skip false/0)
+    for match in re.finditer(
+        r'"([a-zA-Z_][a-zA-Z0-9_]{3,})"\s*:\s*(?:"([^"]{3,})"|(true|false|[0-9.]+))',
+        scenario,
+        re.I,
+    ):
+        key, str_val, prim_val = match.group(1), match.group(2), match.group(3)
+        if prim_val and prim_val.lower() in ("false", "0"):
+            continue
+        _add(flag_tokens, key)
+        if str_val and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{3,}", str_val):
+            _add(value_tokens, str_val)
+
+    return (value_tokens + flag_tokens)[:36]
 
 
-def scenario_leads(sources, scenario, limit=12):
-    """Locate production source files handling explicit flags, env vars, or config keys in scenario."""
+def scenario_leads(sources, scenario, limit=16):
+    """Locate production runtime branches handling explicit flags, mode values, and enabled envs."""
     from rsi_analysis.inputs.pr_sharding import is_production_path
 
     tokens = extract_scenario_tokens(scenario)
     if not tokens:
         return []
+    # Distinguish mode/enum values (no uppercase-only ENV, often match literal branch checks)
     escaped = [re.escape(tok) for tok in tokens]
     pattern = "|".join(escaped)
     compiled = [(tok, re.compile(re.escape(tok), re.I)) for tok in tokens]
+    # Tokens earlier in the list are mode/enum values (more specific to runtime branches)
+    value_cutoff = 0
+    for idx, tok in enumerate(tokens):
+        if tok.isupper() or "_" in tok:
+            # Heuristic: keep boost for literal string values matched in quotes in source
+            pass
     by_repo = {}
     seen_sites = set()
+    _ARG_BOILERPLATE = ("server_args.py", "arg_utils.py", "environ.py", "cli_args.py")
     for repo_name, repo in sources.repositories.items():
         if repo_name == "baseline":
             continue
@@ -94,6 +152,12 @@ def scenario_leads(sources, scenario, limit=12):
             if not is_source_file(path) or not is_production_path(hit["path"]) or preview.startswith(("#", "//", "*")):
                 continue
             matched = [tok for tok, rx in compiled if rx.search(preview)]
+            # Drop tokens that are strict substrings of a more specific matched token
+            # on the same line (e.g. "direct" inside "page_first_direct").
+            matched = [
+                t for t in matched
+                if not any(t != o and t.lower() in o.lower() for o in matched)
+            ]
             if not matched:
                 continue
             for tok in matched:
@@ -112,7 +176,12 @@ def scenario_leads(sources, scenario, limit=12):
                 6 if len(token_files.get(t, ())) <= 12 else (3 if len(token_files.get(t, ())) <= 40 else 1)
                 for t in matched_sorted
             )
-            score = specificity + site_score(hit) + (2 if repo_name == "target" else 1)
+            # Boost literal branch comparisons like `== "page_first_direct"` / `in ["page_first", ...]`
+            branch_bonus = 4 if any(
+                f'"{t}"' in preview or f"'{t}'" in preview for t in matched_sorted
+            ) else 0
+            boilerplate_penalty = -4 if hit["path"].endswith(_ARG_BOILERPLATE) else 0
+            score = specificity + branch_bonus + boilerplate_penalty + site_score(hit) + (2 if repo_name == "target" else 1)
             repo_scored.append((score, {
                 "repo": repo_name,
                 "path": hit["path"],
@@ -123,18 +192,36 @@ def scenario_leads(sources, scenario, limit=12):
         repo_scored.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
         if repo_scored:
             by_repo[repo_name] = repo_scored
+    def _diversify(repo_scored, cap):
+        picked = []
+        overflow = []
+        tok_counts: dict[str, int] = {}
+        for item in repo_scored:
+            primary_tok = item[1]["matched_tokens"][0]
+            if tok_counts.get(primary_tok, 0) < 3:
+                tok_counts[primary_tok] = tok_counts.get(primary_tok, 0) + 1
+                picked.append(item)
+                if len(picked) >= cap:
+                    break
+            else:
+                overflow.append(item)
+        if len(picked) < cap:
+            picked.extend(overflow[:cap - len(picked)])
+        return picked
+
     if not by_repo:
         return []
     if len(by_repo) == 1:
         only = next(iter(by_repo.values()))
-        return [entry for _, entry in only[:limit]]
+        return [entry for _, entry in _diversify(only, limit)]
     # Ensure both target and upstream get fair representation in joint-runtime audits.
     per_repo_min = max(1, limit // len(by_repo))
     selected = []
     remainder = []
     for repo_scored in by_repo.values():
-        selected.extend(repo_scored[:per_repo_min])
-        remainder.extend(repo_scored[per_repo_min:])
+        div = _diversify(repo_scored, limit)
+        selected.extend(div[:per_repo_min])
+        remainder.extend(div[per_repo_min:])
     remainder.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))
     selected.extend(remainder[:max(0, limit - len(selected))])
     selected.sort(key=lambda item: (-item[0], item[1]["repo"], item[1]["path"], item[1]["line"]))

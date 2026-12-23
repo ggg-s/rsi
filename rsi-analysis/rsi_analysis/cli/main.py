@@ -795,7 +795,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             sources,
             "\n".join(x for x in (symptom or "", symptom_log_text) if x),
         ) if (symptom or symptom_log_text) else []
-        scen_leads = scenario_leads(sources, scenario) if scenario and not swarm_task else []
+        scen_leads = scenario_leads(sources, scenario) if (scenario and (not swarm_task or swarm_task.get("has_user_scenario"))) else []
         topo_leads = topology_leads(sources, active_cc) if active_cc else {}
 
         # In non-PR modes (full branch, repo snapshot, deployment scenario, or log/symptom analysis),
@@ -927,7 +927,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         converge_prompt = build_investigation_prompt(
             (RESOURCES_DIR / "converge.md").read_text(encoding="utf-8"),
             investigation_mode=effective_mode,
-            scenario=None if swarm_task else scenario,
+            scenario=scenario if (not swarm_task or swarm_task.get("has_user_scenario")) else None,
             symptom=effective_symptom,
             active_cross_cutting=required_cc if enforce_cc else (),
             runtime_facts_block=format_runtime_facts_block(runtime_facts),

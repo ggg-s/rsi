@@ -294,7 +294,7 @@ def scout_repo_subsystems(
         sub_paths.sort(key=lambda p: (p not in lead_path_set, -_path_risk_score(p), len(PurePosixPath(p).parts), p))
         score, themes = _subsystem_risk_profile(subsystem, sub_paths)
         if subsystem in lead_subsystems:
-            score += 20
+            score += 40 if scenario else 20
         profiles[subsystem] = (score, themes)
     ranked = sorted(grouped, key=lambda k: (-profiles[k][0], -len(grouped[k]), k))
 
@@ -465,6 +465,7 @@ def scout_repo_subsystems(
         card_subsystem = f"upstream:{subsystem}" if is_upstream else subsystem
         card = {
             "primary_repo": repo_name,
+            "has_user_scenario": bool(scenario),
             "upstream_entries": upstream_entries,
             "phase_entries": phase_entries,
             "shard_id": f"blind_shard_{len(cards) + 1}",
