@@ -644,6 +644,157 @@ def _detect_collective_asymmetry_hazards(
     return findings
 
 
+def _detect_changed_attribute_consumers(
+    read_text,
+    read_diff,
+    changed_py: list[str],
+    *,
+    max_findings: int = 8,
+) -> list[dict[str, Any]]:
+    """Def-Use impact check: when a PR modifies `self.<attr>` assignment in an existing class,
+    list untouched methods in the same class that still read `self.<attr>` (or attributes
+    directly derived from it) so reviewers inspect downstream consumers beyond the diff hunk.
+    """
+    findings: list[dict[str, Any]] = []
+    _DATA_MOVEMENT_RE = re.compile(r"(?:transfer|copy|swap|dma|memcpy|load|backup|alloc|free|index|stride|page)", re.I)
+
+    for path in changed_py:
+        if len(findings) >= max_findings:
+            break
+        diff_text = read_diff(path)
+        if not diff_text:
+            continue
+        changed_lines = _extract_changed_line_numbers(diff_text)
+        if not changed_lines:
+            continue
+        src = read_text(path)
+        if not src:
+            continue
+        total_lines = len(src.splitlines())
+        # Skip brand-new files where nearly all lines are added (not partial modifications).
+        if total_lines > 0 and len(changed_lines) >= int(0.85 * total_lines):
+            continue
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+
+        for cls in ast.walk(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            methods = [
+                m for m in cls.body
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+            if len(methods) < 2:
+                continue
+
+            # 1. Find `self.<attr>` assignments on PR-changed lines, plus any sibling
+            #    `self.<derived>` in the same method whose RHS reads `self.<attr>`.
+            changed_defs: dict[str, tuple[str, int, set[str]]] = {}
+            for m in methods:
+                m_start = getattr(m, "lineno", 0)
+                m_end = getattr(m, "end_lineno", m_start)
+                if not any(m_start <= ln <= m_end for ln in changed_lines):
+                    continue
+                direct_attrs: list[tuple[str, int]] = []
+                for sub in ast.walk(m):
+                    if isinstance(sub, ast.Assign) and getattr(sub, "lineno", 0) in changed_lines:
+                        for tgt in sub.targets:
+                            if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                                direct_attrs.append((tgt.attr, sub.lineno))
+                    elif isinstance(sub, ast.AnnAssign) and getattr(sub, "lineno", 0) in changed_lines:
+                        tgt = sub.target
+                        if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                            direct_attrs.append((tgt.attr, sub.lineno))
+                if not direct_attrs:
+                    continue
+                direct_set = {a for a, _ in direct_attrs}
+                derived_by_root: dict[str, set[str]] = {a: set() for a in direct_set}
+                # One-hop derived attributes in the same method (e.g. self.stride = fn(self.page_size))
+                for sub in ast.walk(m):
+                    if isinstance(sub, (ast.Assign, ast.AnnAssign)) and sub.value is not None:
+                        tgts = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                        rhs_self_attrs = {
+                            n.attr for n in ast.walk(sub.value)
+                            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self"
+                        }
+                        hit_roots = rhs_self_attrs & direct_set
+                        if hit_roots:
+                            for tgt in tgts:
+                                if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                                    if tgt.attr not in direct_set:
+                                        for r in hit_roots:
+                                            derived_by_root[r].add(tgt.attr)
+                for attr, ln in direct_attrs:
+                    if attr not in changed_defs:
+                        changed_defs[attr] = (m.name, ln, derived_by_root.get(attr, set()))
+
+            if not changed_defs:
+                continue
+
+            # 2. Find untouched methods in the same class that read `self.<attr>` or derived attrs.
+            untouched_methods = [
+                m for m in methods
+                if not any(getattr(m, "lineno", 0) <= ln <= getattr(m, "end_lineno", getattr(m, "lineno", 0)) for ln in changed_lines)
+            ]
+            if not untouched_methods:
+                continue
+
+            for attr, (def_method, def_line, derived) in changed_defs.items():
+                tracked_attrs = {attr} | derived
+                consumers: list[dict[str, Any]] = []
+                for m in untouched_methods:
+                    use_lines = sorted({
+                        getattr(n, "lineno", m.lineno)
+                        for n in ast.walk(m)
+                        if isinstance(n, ast.Attribute)
+                        and isinstance(n.value, ast.Name)
+                        and n.value.id == "self"
+                        and isinstance(n.ctx, ast.Load)
+                        and n.attr in tracked_attrs
+                    })
+                    if not use_lines:
+                        continue
+                    has_io = bool(_DATA_MOVEMENT_RE.search(m.name))
+                    consumers.append({
+                        "method": m.name,
+                        "start_line": getattr(m, "lineno", 0),
+                        "end_line": getattr(m, "end_lineno", getattr(m, "lineno", 0)),
+                        "use_lines": use_lines[:4],
+                        "_priority": 0 if has_io else 1,
+                    })
+                if not consumers:
+                    continue
+                consumers.sort(key=lambda c: (c["_priority"], c["start_line"]))
+                top_consumers = [{k: v for k, v in c.items() if k != "_priority"} for c in consumers[:6]]
+                summary = ", ".join(
+                    f"{c['method']}(L{c['start_line']}-{c['end_line']})" for c in top_consumers
+                )
+                findings.append({
+                    "kind": "changed_attribute_consumers",
+                    "path": path,
+                    "class": cls.name,
+                    "attribute": f"self.{attr}",
+                    "derived_attributes": sorted(f"self.{d}" for d in derived)[:4],
+                    "def_method": def_method,
+                    "def_line": def_line,
+                    "untouched_consumers": top_consumers,
+                    "detail": (
+                        f"`{cls.name}.{def_method}` (line {def_line}) modifies `self.{attr}`, "
+                        f"while {len(consumers)} untouched method(s) in `{cls.name}` still consume "
+                        f"`self.{attr}` (or derived attrs): {summary}. Read these untouched methods "
+                        f"and any underlying C++/CUDA/Triton/helper calls they invoke to verify "
+                        f"that buffer shapes, strides, page sizes, index divisors, and types still match."
+                    ),
+                })
+                if len(findings) >= max_findings:
+                    break
+            if len(findings) >= max_findings:
+                break
+    return findings
+
+
 def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[str, Any]:
     """Extract deterministic AST static program facts for a PR diff (zero LLM cost)."""
     changed_py = [p for p in changed_paths if p.endswith(".py")][:40]
@@ -693,6 +844,7 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
     triton_hazards = _detect_triton_kernel_hazards(_read_text, changed_py)
     ctx_hazards = _detect_context_guard_hazards(_read_text, _read_diff, changed_py)
     coll_hazards = _detect_collective_asymmetry_hazards(_read_text, _read_diff, changed_py)
+    attr_consumers = _detect_changed_attribute_consumers(_read_text, _read_diff, changed_py)
 
     facts: dict[str, Any] = {}
     if import_cycles:
@@ -705,4 +857,6 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
         facts["context_guard_hazards"] = ctx_hazards
     if coll_hazards:
         facts["collective_asymmetry_hazards"] = coll_hazards
+    if attr_consumers:
+        facts["changed_attribute_consumers"] = attr_consumers
     return facts

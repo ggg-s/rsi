@@ -153,6 +153,32 @@ class StaticFactsTest(unittest.TestCase):
         self.assertEqual(facts_bad["triton_kernel_hazards"][0]["dropped_kwargs"], ["BLOCK_SIZE"])
         self.assertNotIn("triton_kernel_hazards", facts_good)
 
+    def test_changed_attribute_consumers_finds_untouched_methods_and_derived_attrs(self):
+        src = (
+            "class PoolHost:\n"
+            "    def __init__(self, anchor):\n"
+            "        self.page_size = anchor.logical_page_size\n"
+            "        self.stride_bytes = self.page_size * 128\n"
+            "\n"
+            "    def get_page_indices(self, idx):\n"
+            "        return idx // self.page_size\n"
+            "\n"
+            "    def transfer_direct(self, src, dst):\n"
+            "        return (src, dst, self.stride_bytes)\n"
+        )
+        diff = "@@ -3,1 +3,1 @@\n-        self.page_size = anchor.page_size\n+        self.page_size = anchor.logical_page_size\n"
+        repo = _FakeRepo({"pkg/pool.py": src})
+        comp = _FakeComparison({"pkg/pool.py": diff.splitlines()})
+        facts = extract_pr_static_facts(repo, comp, ["pkg/pool.py"])
+        self.assertIn("changed_attribute_consumers", facts)
+        entry = facts["changed_attribute_consumers"][0]
+        self.assertEqual(entry["class"], "PoolHost")
+        self.assertEqual(entry["attribute"], "self.page_size")
+        self.assertIn("self.stride_bytes", entry["derived_attributes"])
+        methods = [c["method"] for c in entry["untouched_consumers"]]
+        self.assertIn("get_page_indices", methods)
+        self.assertIn("transfer_direct", methods)
+
 
 if __name__ == "__main__":
     unittest.main()
