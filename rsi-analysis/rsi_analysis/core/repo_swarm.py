@@ -434,7 +434,12 @@ def scout_repo_subsystems(
                 best_p = max(local, key=lambda p: (_affinity(ph, p), p in (upstream_lead_set if is_upstream else lead_path_set), p.endswith(".py"), -len(p)))
                 if _affinity(ph, best_p):
                     entries.append(best_p)
-        focus = list(dict.fromkeys(entries + local))[:max(1, max_files_per_shard)]
+        active_lead_set = upstream_lead_set if is_upstream else lead_path_set
+        if scenario and any(p in active_lead_set for p in local):
+            scenario_local = [p for p in local if p in active_lead_set]
+            focus = list(dict.fromkeys(scenario_local + entries + local))[:max(1, max_files_per_shard)]
+        else:
+            focus = list(dict.fromkeys(entries + local))[:max(1, max_files_per_shard)]
 
         upstream_entries = {}
         target_entries = {}

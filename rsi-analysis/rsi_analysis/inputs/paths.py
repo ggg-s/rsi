@@ -138,6 +138,15 @@ def scenario_leads(sources, scenario, limit=16):
         if tok.isupper() or "_" in tok:
             # Heuristic: keep boost for literal string values matched in quotes in source
             pass
+    # Extract short domain stems (e.g. "dsa", "dcp", "mla", "hicache", "dflash")
+    # from the active scenario tokens so files implementing multiple enabled
+    # features naturally outrank incidental single-keyword matches.
+    scenario_words = set()
+    for tok in tokens:
+        for part in re.split(r"[^a-zA-Z0-9]+", tok.lower()):
+            if len(part) >= 3 and part not in _GENERIC_STOP_TOKENS and not part.isdigit():
+                scenario_words.add(part)
+
     by_repo = {}
     seen_sites = set()
     _ARG_BOILERPLATE = ("server_args.py", "arg_utils.py", "environ.py", "cli_args.py")
@@ -146,10 +155,15 @@ def scenario_leads(sources, scenario, limit=16):
             continue
         raw_hits = []
         token_files: dict[str, set[str]] = {}
-        for hit in repo.grep(pattern, ["-E"], SOURCE_GLOBS, per_file=4):
+        file_tokens: dict[str, set[str]] = {}
+        for hit in repo.grep(pattern, ["-E"], SOURCE_GLOBS, per_file=12):
             path = PurePosixPath(hit["path"])
             preview = hit["preview"].strip()
-            if not is_source_file(path) or not is_production_path(hit["path"]) or preview.startswith(("#", "//", "*")):
+            if (
+                not is_source_file(path)
+                or not is_production_path(hit["path"])
+                or preview.startswith(("#", "//", "*", "import ", "from "))
+            ):
                 continue
             matched = [tok for tok, rx in compiled if rx.search(preview)]
             # Drop tokens that are strict substrings of a more specific matched token
@@ -162,6 +176,7 @@ def scenario_leads(sources, scenario, limit=16):
                 continue
             for tok in matched:
                 token_files.setdefault(tok, set()).add(hit["path"])
+                file_tokens.setdefault(hit["path"], set()).add(tok)
             raw_hits.append((hit, matched, preview))
         repo_scored = []
         for hit, matched, preview in raw_hits:
@@ -176,12 +191,29 @@ def scenario_leads(sources, scenario, limit=16):
                 6 if len(token_files.get(t, ())) <= 12 else (3 if len(token_files.get(t, ())) <= 40 else 1)
                 for t in matched_sorted
             )
+            # Multi-feature file co-occurrence bonus: files matching multiple active
+            # scenario tokens or whose filename stem matches an active feature word
+            # rank ahead of single-keyword incidental hits.
+            co_tokens = len(file_tokens.get(hit["path"], ()))
+            cooccurrence_bonus = min(12, 3 * max(0, co_tokens - 1))
+            stem_parts = {
+                p for p in re.split(r"[^a-zA-Z0-9]+", PurePosixPath(hit["path"]).stem.lower())
+                if len(p) >= 3
+            }
+            stem_bonus = 5 if (stem_parts & scenario_words) else 0
             # Boost literal branch comparisons like `== "page_first_direct"` / `in ["page_first", ...]`
             branch_bonus = 4 if any(
                 f'"{t}"' in preview or f"'{t}'" in preview for t in matched_sorted
             ) else 0
-            boilerplate_penalty = -4 if hit["path"].endswith(_ARG_BOILERPLATE) else 0
-            score = specificity + branch_bonus + boilerplate_penalty + site_score(hit) + (2 if repo_name == "target" else 1)
+            boilerplate_penalty = -6 if (
+                hit["path"].endswith(_ARG_BOILERPLATE)
+                or any(part in ("generated", "fields") for part in path.parts)
+                or path.name in ("field_order.py", "config.py")
+            ) else 0
+            score = (
+                specificity + cooccurrence_bonus + stem_bonus + branch_bonus
+                + boilerplate_penalty + site_score(hit) + (2 if repo_name == "target" else 1)
+            )
             repo_scored.append((score, {
                 "repo": repo_name,
                 "path": hit["path"],
@@ -196,7 +228,16 @@ def scenario_leads(sources, scenario, limit=16):
         picked = []
         overflow = []
         tok_counts: dict[str, int] = {}
+        seen_entries: dict[str, dict] = {}
         for item in repo_scored:
+            path_key = item[1]["path"]
+            existing = seen_entries.get(path_key)
+            if existing is not None:
+                for tok in item[1]["matched_tokens"]:
+                    if tok not in existing["matched_tokens"] and len(existing["matched_tokens"]) < 6:
+                        existing["matched_tokens"].append(tok)
+                continue
+            seen_entries[path_key] = item[1]
             primary_tok = item[1]["matched_tokens"][0]
             if tok_counts.get(primary_tok, 0) < 3:
                 tok_counts[primary_tok] = tok_counts.get(primary_tok, 0) + 1
