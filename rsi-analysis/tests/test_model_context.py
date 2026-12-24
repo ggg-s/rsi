@@ -302,5 +302,41 @@ class ModelContextTests(unittest.TestCase):
         self.assertEqual(len(a2["calls"]), 1)
         self.assertEqual(a2["updates"]["issues"][0]["id"], "I2")
 
+    def test_custom_gateway_forces_required_tool_choice_and_two_stage_400_fallback(self):
+        from urllib.error import HTTPError
+        from rsi_analysis.core.convergence import decode_action
+
+        client = ChatModel("http://newapi.internal/v1/chat/completions", "deepseek-flash", "k", reasoning_effort="high")
+        self.assertEqual(client.native_tool_choice, "required")
+        err400 = HTTPError(client.url, 400, "tool_choice required unsupported in thinking mode", {}, None)
+        # Stage 1 fallback: HTTP 400 downgrades tool_choice required -> auto WITHOUT disabling native tools!
+        tool_reply = {
+            "choices": [{
+                "message": {
+                    "content": None,
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": "update_issue",
+                            # Include unescaped inner quotes + raw newline inside native tool arguments!
+                            "arguments": '{"id":"I1","status":"open","observation":"注释写了 "todo: need cann update in 8.5.0"\n且继续执行","evidence":[{"read_id":"target:R1","start":1,"end":4}],"next_read":"check caller"}',
+                        },
+                    }],
+                }
+            }]
+        }
+        with patch.object(client.opener, "open", side_effect=[err400, io.BytesIO(json.dumps(tool_reply).encode())]) as send:
+            raw = client.respond(self.messages({"work_item": {"id": "I1"}}))
+        self.assertEqual(send.call_count, 2)
+        first_req = json.loads(send.call_args_list[0].args[0].data)
+        second_req = json.loads(send.call_args_list[1].args[0].data)
+        self.assertEqual(first_req["tool_choice"], "required")
+        self.assertEqual(second_req["tool_choice"], "auto")
+        self.assertIn("tools", second_req)
+        self.assertTrue(client.native_investigation)
+        parsed = decode_action(raw)
+        self.assertIn('todo: need cann update in 8.5.0', parsed["updates"]["issues"][0]["observation"])
+
+
 
 

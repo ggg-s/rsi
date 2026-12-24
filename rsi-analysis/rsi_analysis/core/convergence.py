@@ -122,8 +122,200 @@ class WorkRotation:
 
 _THINK_BLOCK_RE = re.compile(r"^(?:\s*<think>.*?</think>\s*)+", re.DOTALL | re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:[a-zA-Z0-9_-]*)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
-_COMMENTARY_KEYS = frozenset({"thought", "thinking", "reasoning", "analysis", "note", "notes"})
-_PROTOCOL_KEYS = frozenset({"updates", "calls", "finish", "issues", "coverage", "tool", "args"})
+_COMMENTARY_KEYS = frozenset({"thought", "thinking", "reasoning", "analysis", "note", "notes", "comment", "coverage_note"})
+_NATIVE_SOURCE_TOOLS_SET = frozenset({
+    "list_files", "read_file", "search_code", "find_references", "find_definitions",
+    "get_evidence", "list_changes", "read_change", "get_analysis_methods",
+    "search_community_fixes", "read_community_fix", "propose_analysis_method",
+    "analyze_static_facts",
+})
+_PROTOCOL_KEYS = frozenset({
+    "updates", "calls", "finish", "finish_review", "issues", "issue", "discoveries", "discovery",
+    "report_discovery", "update_issue", "coverage", "coverage_update", "update_coverage",
+    "tool", "args", "name", "arguments", *_NATIVE_SOURCE_TOOLS_SET,
+})
+_KEY_COLON_RE = re.compile(r'"([A-Za-z0-9_.-]{1,64})"[ \t\r\n]*:')
+
+
+def _skip_json_ws(text: str, idx: int) -> int:
+    n = len(text)
+    while idx < n and text[idx] in " \t\r\n":
+        idx += 1
+    return idx
+
+
+def _looks_like_key_colon(text: str, idx: int) -> bool:
+    return _KEY_COLON_RE.match(text, idx) is not None
+
+
+def _repair_malformed_json_text(text: str) -> str:
+    """Deterministically repair interior unescaped quotes, raw control chars, trailing commas,
+    and mismatched/extra interior brackets in complete (non-EOF-truncated) JSON envelopes."""
+    stripped = (text or "").strip()
+    if not stripped or stripped[0] not in ("{", "[") or stripped[-1] not in ("}", "]"):
+        return text
+    n = len(stripped)
+    out: list[str] = []
+    stack: list[str] = []
+    expecting_key: list[bool] = []
+    in_string = False
+    in_key = False
+    escape = False
+    i = 0
+    while i < n:
+        ch = stripped[i]
+        if in_string:
+            if escape:
+                out.append(ch)
+                escape = False
+            elif ch == "\\":
+                out.append(ch)
+                escape = True
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(f"\\u{ord(ch):04x}")
+            elif ch == '"':
+                nxt = _skip_json_ws(stripped, i + 1)
+                if in_key:
+                    valid_close = nxt < n and stripped[nxt] in (":", "}")
+                else:
+                    expected_close = "}" if (stack and stack[-1] == "{") else "]"
+                    if nxt >= n or stripped[nxt] == expected_close:
+                        valid_close = True
+                    elif stripped[nxt] == ",":
+                        ac = _skip_json_ws(stripped, nxt + 1)
+                        if stack and stack[-1] == "{":
+                            valid_close = ac < n and (
+                                stripped[ac] == "}" or _looks_like_key_colon(stripped, ac)
+                            )
+                        else:
+                            valid_close = ac < n and (
+                                stripped[ac] in ('"', "{", "[", "]", "-")
+                                or stripped[ac].isdigit()
+                                or stripped.startswith(("true", "false", "null"), ac)
+                            )
+                    elif stripped[nxt] == '"' and _looks_like_key_colon(stripped, nxt):
+                        # Preserve missing-comma-before-key error without eating subsequent keys.
+                        valid_close = True
+                    else:
+                        valid_close = False
+                if valid_close:
+                    out.append('"')
+                    in_string = False
+                    in_key = False
+                else:
+                    out.append('\\"')
+            else:
+                out.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_key = bool(stack and stack[-1] == "{" and expecting_key[-1])
+            in_string = True
+            out.append('"')
+        elif ch == "{":
+            if stack and stack[-1] == "{":
+                expecting_key[-1] = False
+            stack.append("{")
+            expecting_key.append(True)
+            out.append("{")
+        elif ch == "[":
+            if stack and stack[-1] == "{":
+                expecting_key[-1] = False
+            stack.append("[")
+            expecting_key.append(False)
+            out.append("[")
+        elif ch == ":":
+            if stack and stack[-1] == "{":
+                expecting_key[-1] = False
+            out.append(":")
+        elif ch == ",":
+            nxt = _skip_json_ws(stripped, i + 1)
+            if nxt < n and stripped[nxt] in ("}", "]"):
+                i += 1
+                continue
+            if stack and stack[-1] == "[" and nxt < n and _looks_like_key_colon(stripped, nxt):
+                stack.pop()
+                expecting_key.pop()
+                out.append("]")
+            if stack and stack[-1] == "{":
+                expecting_key[-1] = True
+            out.append(",")
+        elif ch == "}":
+            nxt = _skip_json_ws(stripped, i + 1)
+            if (
+                len(stack) >= 2
+                and stack[-1] == "{"
+                and stack[-2] == "["
+                and nxt < n
+                and stripped[nxt] == ","
+            ):
+                ac = _skip_json_ws(stripped, nxt + 1)
+                m_key = _KEY_COLON_RE.match(stripped, ac)
+                if m_key and m_key.group(1) not in (
+                    "updates", "calls", "finish", "finish_review", "issues", "coverage"
+                ):
+                    i += 1
+                    continue
+            if stack and stack[-1] == "{":
+                stack.pop()
+                expecting_key.pop()
+                out.append("}")
+            elif stack and stack[-1] == "[":
+                probe = nxt
+                while probe < n and stripped[probe] in " \t\r\n}":
+                    probe += 1
+                ac = _skip_json_ws(stripped, probe + 1) if (probe < n and stripped[probe] == ",") else -1
+                if ac >= 0 and not _looks_like_key_colon(stripped, ac):
+                    # Redundant duplicate `}`(s) before next array element (e.g. `}}}}},{"id":...}`).
+                    i += 1
+                    continue
+                if "{" in stack:
+                    while stack and stack[-1] == "[":
+                        stack.pop()
+                        expecting_key.pop()
+                        out.append("]")
+                    if stack and stack[-1] == "{":
+                        stack.pop()
+                        expecting_key.pop()
+                        out.append("}")
+        elif ch == "]":
+            nxt = _skip_json_ws(stripped, i + 1)
+            if stack and stack[-1] == "[":
+                stack.pop()
+                expecting_key.pop()
+                out.append("]")
+            elif stack and stack[-1] == "{":
+                ac = _skip_json_ws(stripped, nxt + 1) if (nxt < n and stripped[nxt] == ",") else -1
+                if ac >= 0 and _looks_like_key_colon(stripped, ac):
+                    i += 1
+                    continue
+                if "[" in stack:
+                    while stack and stack[-1] == "{":
+                        stack.pop()
+                        expecting_key.pop()
+                        out.append("}")
+                    if stack and stack[-1] == "[":
+                        stack.pop()
+                        expecting_key.pop()
+                        out.append("]")
+        else:
+            out.append(ch)
+        i += 1
+
+    if in_string:
+        return text
+    while stack:
+        top = stack.pop()
+        expecting_key.pop()
+        out.append("}" if top == "{" else "]")
+    return "".join(out)
 
 
 def _unwrap_json_envelope(text):
@@ -203,6 +395,95 @@ def _decode_xml_tool_calls(text: str):
     return {"updates": {}, "calls": calls[:6]}
 
 
+def _normalize_decoded_part(part):
+    """Unify native-tool envelopes, legacy investigation_step envelopes, and common top-level aliases."""
+    if isinstance(part, list) and part and all(isinstance(x, dict) and set(x) == {"tool", "args"} for x in part):
+        return {"calls": part}
+    if not isinstance(part, dict):
+        return part
+    if part.keys() & _PROTOCOL_KEYS:
+        part = {key: value for key, value in part.items() if key not in _COMMENTARY_KEYS}
+    # Handle `{"name": "<tool>", "arguments": {...}}` wrapper from gateways
+    if set(part.keys()) <= {"name", "arguments", "type", "id"} and isinstance(part.get("name"), str):
+        tname = part["name"].split(".")[-1].split(":")[-1].strip()
+        targs = part.get("arguments", {})
+        if isinstance(targs, str):
+            targs = json.loads(_repair_malformed_json_text(targs)) if targs.strip() else {}
+        part = {tname: targs}
+    # Handle top-level native tool names emitted in plain-text JSON
+    if "finish_review" in part and "finish" not in part:
+        part = {**{k: v for k, v in part.items() if k != "finish_review"}, "finish": part["finish_review"]}
+    for iss_alias in ("report_discovery", "update_issue", "discovery", "discoveries", "issue"):
+        if iss_alias in part and set(part.keys()) <= {
+            iss_alias, "updates", "calls", "finish", "issues", "coverage"
+        }:
+            val = part[iss_alias]
+            items_list = val if isinstance(val, list) else [val]
+            upd = dict(part.get("updates") or {})
+            upd["issues"] = list(upd.get("issues") or []) + items_list
+            part = {**{k: v for k, v in part.items() if k != iss_alias}, "updates": upd}
+    for cov_alias in ("update_coverage", "coverage_update"):
+        if cov_alias in part and set(part.keys()) <= {
+            cov_alias, "updates", "calls", "finish", "issues", "coverage"
+        }:
+            val = part[cov_alias]
+            items_list = val if isinstance(val, list) else [val]
+            upd = dict(part.get("updates") or {})
+            upd["coverage"] = list(upd.get("coverage") or []) + items_list
+            part = {**{k: v for k, v in part.items() if k != cov_alias}, "updates": upd}
+    # Handle `{"read_file": {...}}` / `{"search_code": {...}}` top-level native source tool dicts
+    src_tool_keys = [k for k in part if k in _NATIVE_SOURCE_TOOLS_SET and isinstance(part[k], dict)]
+    if src_tool_keys and set(part.keys()) <= set(src_tool_keys) | {"updates", "calls", "finish"}:
+        extra_calls = [{"tool": k, "args": part[k]} for k in src_tool_keys]
+        part = {
+            **{k: v for k, v in part.items() if k not in src_tool_keys},
+            "calls": list(part.get("calls") or []) + extra_calls,
+        }
+    if "hypothesis" in part:
+        part = {"updates": {"issues": [part]}}
+    elif "id" in part and ("status" in part or "observation" in part or "decision" in part) and not (
+        part.keys() & {"updates", "calls", "finish"}
+    ):
+        part = {"updates": {"issues": [part]}}
+    elif "phase" in part and ("status" in part or "observation" in part) and "id" not in part and not (
+        part.keys() & {"updates", "calls", "finish"}
+    ):
+        part = {"updates": {"coverage": [part]}}
+    elif set(part) == {"tool", "args"}:
+        part = {"calls": [part]}
+    elif ("issues" in part or "coverage" in part) and set(part) <= {"issues", "coverage", "calls", "finish", "updates"}:
+        raw_upd = part.get("updates")
+        upd = dict(raw_upd) if isinstance(raw_upd, dict) else {}
+        for key in ("issues", "coverage"):
+            if key in part:
+                existing = upd.get(key)
+                incoming = part[key] if isinstance(part[key], list) else [part[key]]
+                upd[key] = (list(existing) if existing else []) + incoming
+        part = {
+            **{key: part[key] for key in ("calls", "finish") if key in part},
+            "updates": upd,
+        }
+    return part
+
+
+def _classify_is_issue_record(rec: dict) -> bool:
+    if any(k in rec for k in ("id", "hypothesis", "question", "title", "attribution", "call_chain", "anchor")):
+        return True
+    if rec.get("status") in ("supported", "refuted"):
+        return True
+    if "phase" in rec and rec.get("phase") not in ALL_PHASES:
+        return True
+    return False
+
+
+def _classify_is_coverage_record(rec: dict) -> bool:
+    return (
+        rec.get("phase") in ALL_PHASES
+        and rec.get("status") in ("checked", "not_applicable")
+        and not any(k in rec for k in ("id", "hypothesis", "question", "title", "decision", "anchor", "call_chain"))
+    )
+
+
 def decode_action(reply):
     """Accept concatenated protocol objects without discarding their updates or reads."""
     decoder = json.JSONDecoder()
@@ -215,39 +496,70 @@ def decode_action(reply):
         if xml_decoded is not None:
             return xml_decoded
     decoded_any = False
+    repaired_attempted = False
     while rest:
-        part, end = decoder.raw_decode(rest)
+        try:
+            part, end = decoder.raw_decode(rest)
+        except ValueError:
+            if not repaired_attempted:
+                repaired_attempted = True
+                repaired = _repair_malformed_json_text(rest)
+                if repaired != rest:
+                    rest = repaired
+                    continue
+            raise
         decoded_any = True
-        if isinstance(part, list) and part and all(isinstance(x, dict) and set(x) == {"tool", "args"} for x in part):
-            part = {"calls": part}
-        if isinstance(part, dict):
-            # Ignore harmless model commentary keys only when a real protocol key is also present.
-            if part.keys() & _PROTOCOL_KEYS:
-                part = {key: value for key, value in part.items() if key not in _COMMENTARY_KEYS}
-            # Accept the other public tool/record envelopes without guessing contents.
-            if "hypothesis" in part:
-                part = {"updates": {"issues": [part]}}
-            elif set(part) == {"tool", "args"}:
-                part = {"calls": [part]}
-            elif part and set(part) <= {"issues", "coverage", "calls", "finish"}:
-                part = {**{key: part[key] for key in ("calls", "finish") if key in part},
-                        "updates": {key: part[key] for key in ("issues", "coverage") if key in part}}
+        part = _normalize_decoded_part(part)
         if not isinstance(part, dict) or part.keys() - {"updates", "calls", "finish"}:
-            raise ValueError("Use only updates, calls and finish")
+            bad_top = sorted(part.keys() - {"updates", "calls", "finish"}) if isinstance(part, dict) else type(part).__name__
+            raise ValueError(f"Use only updates, calls and finish (got unexpected top-level: {bad_top})")
         updates = part.get("updates", {})
         if isinstance(updates, list) and all(isinstance(x, dict) for x in updates):
-            cov_items = [x for x in updates if "phase" in x and "id" not in x and "hypothesis" not in x]
+            cov_items = [x for x in updates if not _classify_is_issue_record(x) and "phase" in x]
             iss_items = [x for x in updates if x not in cov_items]
             updates = {
                 **({"issues": iss_items} if iss_items else {}),
                 **({"coverage": cov_items} if cov_items else {}),
             }
+        elif isinstance(updates, dict):
+            updates = {k: v for k, v in updates.items() if k not in _COMMENTARY_KEYS}
+            # Hoist misplaced `calls` or `finish` / `finish_review` out of `updates`
+            if "calls" in updates and "calls" not in part:
+                part = {**part, "calls": updates.pop("calls")}
+            elif "calls" in updates:
+                updates.pop("calls")
+            for fkey in ("finish", "finish_review"):
+                if fkey in updates and "finish" not in part:
+                    part = {**part, "finish": updates.pop(fkey)}
+                elif fkey in updates:
+                    updates.pop(fkey)
+            for iss_syn in ("discoveries", "discovery", "issue"):
+                if iss_syn in updates:
+                    syn_val = updates.pop(iss_syn)
+                    syn_list = syn_val if isinstance(syn_val, list) else [syn_val]
+                    updates["issues"] = list(updates.get("issues") or []) + syn_list
         if not isinstance(updates, dict) or updates.keys() - {"issues", "coverage"}:
-            raise ValueError("updates must contain issue and coverage lists")
+            bad_upd = sorted(updates.keys() - {"issues", "coverage"}) if isinstance(updates, dict) else type(updates).__name__
+            raise ValueError(f"updates must contain only 'issues' and 'coverage' lists (got unexpected: {bad_upd})")
+        routed_issues: list = []
+        routed_coverage: list = []
         for field, rows in updates.items():
+            result["updates"].setdefault(field, [])
             if isinstance(rows, dict):
                 rows = [rows]
-            result["updates"].setdefault(field, []).extend(items(rows, field, maximum=16))
+            for entry in items(rows, field, maximum=16):
+                if field == "coverage" and isinstance(entry, dict) and _classify_is_issue_record(entry):
+                    routed_issues.append(entry)
+                elif field == "issues" and isinstance(entry, dict) and _classify_is_coverage_record(entry):
+                    routed_coverage.append(entry)
+                elif field == "issues":
+                    routed_issues.append(entry)
+                else:
+                    routed_coverage.append(entry)
+        if routed_issues:
+            result["updates"].setdefault("issues", []).extend(routed_issues)
+        if routed_coverage:
+            result["updates"].setdefault("coverage", []).extend(routed_coverage)
         raw_calls = part.get("calls", [])
         if isinstance(raw_calls, dict) and "tool" in raw_calls:
             raw_calls = [raw_calls]
@@ -358,7 +670,7 @@ def prepare_issue(raw, focus, issues, active_phases):
     unbound = bool(previous.get("resource_pending"))
     phase = (focus["id"] if focus["kind"] == "phase" else
              issues.get(focus.get("id"), {}).get("phase"))
-    if not phase and len(active_phases) == 1:
+    if not phase and active_phases:
         phase = active_phases[0]
     if "hypothesis" in raw:
         allowed_discovery_keys = {
@@ -397,6 +709,11 @@ def prepare_issue(raw, focus, issues, active_phases):
             elif alias in raw and raw.get(target) not in (None, ""):
                 raw.pop(alias, None)
         _lift_or_inherit_evidence(raw, previous)
+        if raw.get("status") in (None, ""):
+            if isinstance(raw.get("blocker"), dict):
+                raw["status"] = "blocked"
+            elif previous:
+                raw["status"] = previous.get("status", "open")
         if not previous:
             if raw.get("phase") in (None, "") and phase:
                 raw["phase"] = phase
@@ -404,8 +721,18 @@ def prepare_issue(raw, focus, issues, active_phases):
                 raw["configuration"] = "default"
             if raw.get("observation") in (None, "") and isinstance(raw.get("decision"), str) and raw["decision"].strip():
                 raw["observation"] = raw["decision"]
+            # When `update_issue` is called for a new/reply ID (e.g. D59_reply or newly minted ID)
+            # and omits `question` (not explicitly `question=""`), derive a concise question from
+            # resource / observation / decision so schema differences between `update_issue` and
+            # `report_discovery` never drop a valid submission.
+            if "question" not in raw and isinstance(raw.get("id"), str) and raw["id"].strip():
+                for q_cand in (raw.get("resource"), raw.get("observation"), raw.get("decision")):
+                    if isinstance(q_cand, str) and q_cand.strip():
+                        first_clause = q_cand.strip().splitlines()[0][:240]
+                        raw["question"] = first_clause
+                        break
             if raw.get("resource") in (None, "") and isinstance(raw.get("question"), str) and raw["question"].strip():
-                if raw.get("status") in ("open", "blocked", "refuted"):
+                if raw.get("status") in ("open", "blocked", "refuted", "supported"):
                     raw["resource"] = raw["question"][:120]
                     unbound = raw.get("status") == "open"
     if previous:
@@ -1808,10 +2135,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         and not focus.get("assessment") and assessment_focus is None):
                     assessment_focus = {key: value for key, value in focus.items()
                                         if key in ("kind", "id")}
-            if (errors == previous_errors and focus.get("mode") == "repair"
-                    and registered_discovery and feedback.get("update_errors")):
-                # Clear synthetic no-id discovery placeholders (D<round>_<idx>) once the repair
-                # turn validly registers a discovery; keep D<round>_reply until explicitly resubmitted.
+            if (errors == previous_errors and registered_discovery and feedback.get("update_errors")):
+                # Clear synthetic no-id discovery placeholders (D<round>_<idx>) once a subsequent
+                # turn validly registers a discovery.
                 feedback["update_errors"] = [
                     entry for entry in feedback["update_errors"]
                     if not re.fullmatch(r"D\d+_\d+", str(entry.get("id") or ""))
@@ -1827,6 +2153,26 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         "without calls once all items are decided."
                     )
                 else:
+                    near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
+                    has_remaining_budget = (call_limit is None or calls < call_limit) and not near_timeout
+                    unresolved_pending = [
+                        entry for entry in pending_issues()
+                        if entry.get("id") and entry.get("id") not in issues
+                    ]
+                    if (
+                        focus["kind"] == "coverage_review"
+                        and unresolved_pending
+                        and has_remaining_budget
+                        and item_repair_counts["coverage_review:pending_gate"] < 1
+                    ):
+                        item_repair_counts["coverage_review:pending_gate"] += 1
+                        pend_ids = [entry["id"] for entry in unresolved_pending]
+                        raise ValueError(
+                            f"Continue investigation. Unresolved pending_corrections {pend_ids} must be flushed "
+                            f"before finishing: resubmit each valid finding using id={pend_ids[0]!r} (including "
+                            "phase, question, status, observation, and evidence), or mark a discarded draft as "
+                            "status='refuted' with source anchor and evidence."
+                        )
                     review = complete(action["finish"])
                     persist(action["finish"])
                     return result("converged", review=review)
@@ -1840,7 +2186,19 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 content = _unwrap_json_envelope(reply)
                 # A broken envelope never authorizes actions or a decision.
                 if re.search(r"""\b(?:hypothesis|question|issues?)\b["']?\s*:\s*(?!\s*\[\s*\])""", content, re.I):
-                    identifier = f"D{total_calls}_reply"
+                    # If the broken payload explicitly updates an ALREADY-REGISTERED issue ID
+                    # (e.g. `"id": "Dc234c6e55c56"`), bind the correction directly to that real ID
+                    # rather than minting an orphaned `D<round>_reply` zombie ID!
+                    matched_ids = [
+                        m.group(1)
+                        for m in re.finditer(r'"id"\s*:\s*"([A-Za-z][A-Za-z0-9_-]{0,31})"', content)
+                        if m.group(1) in issues
+                    ]
+                    identifier = matched_ids[0] if matched_ids else f"D{total_calls}_reply"
+                    feedback["update_errors"] = [
+                        e for e in feedback["update_errors"]
+                        if not (e.get("kind") == "issues" and e.get("id") == identifier)
+                    ]
                     entry = {"id": identifier, "kind": "issues", "record": content,
                              "error": f"{error}. Resubmit the affected issue with id {identifier}."}
                     feedback["update_errors"].append(entry)

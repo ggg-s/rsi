@@ -122,9 +122,15 @@ NATIVE_SOURCE_TOOL_NAMES = frozenset({
 })
 
 _EVIDENCE_LIST_PARAM = {
-    "type": "array",
-    "description": "Pinned source citations, e.g. ['target:R3:20-25'] or [{'read_id':'target:R3','start':20,'end':25}].",
-    "items": {"type": "string"},
+    "anyOf": [
+        {
+            "type": "array",
+            "description": "Pinned source citations, e.g. ['target:R3:20-25'] or [{'read_id':'target:R3','start':20,'end':25}].",
+            "items": CITATION_ITEM_SCHEMA,
+        },
+        CITATION_SCHEMA,
+        {"type": "string"},
+    ],
 }
 
 
@@ -221,6 +227,15 @@ NATIVE_INVESTIGATION_TOOLS = [
         required=["path"],
     ),
     _fn_tool(
+        "analyze_static_facts",
+        "Run deterministic AST static program analysis on 1-20 repository Python paths.",
+        {
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "repo_name": {"type": "string", "enum": ["target", "upstream"]},
+        },
+        required=["paths"],
+    ),
+    _fn_tool(
         "report_discovery",
         "Register a new stability suspicion immediately (controller assigns ID and keeps it open).",
         {
@@ -243,6 +258,7 @@ NATIVE_INVESTIGATION_TOOLS = [
             "evidence": _EVIDENCE_LIST_PARAM,
             "decision": {"type": "string", "description": "Required for supported or refuted."},
             "attribution": {"type": "string", "enum": ["introduced_by_pr", "amplified_by_pr", "pre_existing"]},
+            "explains_symptom": {"type": "string"},
             "next_read": {"type": "string", "description": "Required when keeping status open."},
             "anchor": {"type": "string", "description": "Exact executable source line refuting the hypothesis (required for refuted)."},
             "resource": {"type": "string"},
@@ -269,6 +285,7 @@ NATIVE_INVESTIGATION_TOOLS = [
             "evidence": _EVIDENCE_LIST_PARAM,
             "next_read": {"type": "string"},
             "blocker": {"type": "object"},
+            "boundaries": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
             "observed_modes": {"type": "array", "items": {"type": "string"}},
         },
         required=["phase", "status", "observation"],

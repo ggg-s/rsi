@@ -140,11 +140,18 @@ def _parse_compact_citation(ref):
 def _expand_compact_citations(entries, repairs, *, kind="compact_citation"):
     if not isinstance(entries, list):
         return
+    allowed_keys = set(REFERENCE_KEYS) | DISPLAY_KEYS
     for index, ref in enumerate(entries):
         expanded = _parse_compact_citation(ref)
         if expanded is not None:
             entries[index] = expanded
             repairs.append({"kind": kind, "evidence": expanded})
+        elif isinstance(ref, dict) and set(REFERENCE_KEYS) <= ref.keys():
+            stray = ref.keys() - allowed_keys
+            if stray:
+                cleaned = {k: v for k, v in ref.items() if k in allowed_keys}
+                entries[index] = cleaned
+                repairs.append({"kind": "stripped_stray_citation_keys", "dropped": sorted(stray)})
 
 
 def normalize_record(sources, value):

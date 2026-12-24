@@ -1315,3 +1315,95 @@ class ConvergenceTests(unittest.TestCase):
         self.assertNotEqual(prompts[3]["work_item"].get("mode"), "repair")
         self.assertNotIn("do not replace a failed decision with a new suspicion", prompts[3]["work_item"]["instruction"])
         self.assertEqual(report["investigation_status"], "converged")
+
+    def test_malformed_long_json_quotes_newlines_brackets_and_tool_envelopes_self_heal(self):
+        # 1. PRDIFF-04 / PRDIFF-05: 4KB+ Chinese observation with unescaped quotes, raw newline/tab,
+        #    trailing comma, and extra `}` inside issues array (`}}}}},{"id":...`).
+        long_prose = "长文本分析：" + ("代码路径核对；" * 260)
+        malformed_mega = (
+            '{"updates":{"coverage_note":"benign note","discoveries":[{"hypothesis":"h1","trigger":"t1","impact":"i1","evidence":["target:R1:1-2"]}],'
+            '"issues":[{"id":"I1","status":"open","observation":"' + long_prose + ' 源码注释 "todo: need cann update in 8.5.0" 以及 d["k"], "v" 两个字段\n\t下一行",}'
+            '}},{"id":"I2","status":"refuted","observation":"ok",}]}}'
+        )
+        act = decode_action(malformed_mega)
+        self.assertEqual([x.get("id") or x.get("hypothesis") for x in act["updates"]["issues"]], ["I1", "I2", "h1"])
+        self.assertIn('todo: need cann update in 8.5.0', act["updates"]["issues"][0]["observation"])
+
+        # 2. Premature `}` closing array-element before `,"evidence":` and missing `]` before `,"calls":`
+        premature_close = (
+            '{"updates":{"coverage":[{"phase":"ingress","status":"open","observation":"obs","next_read":"a.py"}'
+            ',"evidence":["target:R1:1-2"]},"calls":[{"tool":"read_file","args":{"repo":"target","path":"a.py","start":1,"end":10}}]}'
+        )
+        act2 = decode_action(premature_close)
+        self.assertEqual(act2["updates"]["coverage"][0]["evidence"], ["target:R1:1-2"])
+        self.assertEqual(len(act2["calls"]), 1)
+
+        # 3. PRDIFF-20 / RL-23: Top-level `issue`, `finish_review`, and misplaced issue inside `coverage`
+        act3 = decode_action('{"issue":{"id":"I9","status":"open","observation":"top"}}')
+        self.assertEqual(act3["updates"]["issues"][0]["id"], "I9")
+        act4 = decode_action('{"finish_review":{"coverage_review":[{"phase":"ingress","observation":"done"}]}}')
+        self.assertIn("finish", act4)
+        act5 = decode_action('{"updates":{"coverage":[{"id":"I7","phase":"bad_phase","status":"refuted","observation":"misplaced"}]}}')
+        self.assertEqual(act5["updates"]["issues"][0]["id"], "I7")
+
+    def test_schema_alignment_omitted_status_question_phase_and_real_id_pending_flush(self):
+        checked = [
+            {
+                "phase": phase,
+                "status": "checked",
+                "boundaries": ["fixture route"],
+                "observation": "Read normal and cancelled paths",
+                "evidence": [self.citation],
+            }
+            for phase in LIFECYCLE_PHASES
+        ]
+        finish = {"coverage_review": [{"phase": ph, "observation": "ok"} for ph in LIFECYCLE_PHASES]}
+        # Truncated JSON for EXISTING issue I1 must bind pending error to "I1" (not zombie D3_reply),
+        # while a separate truncated discovery without ID mints D4_reply and finish gates once to flush it!
+        truncated_i1 = '{"updates":{"issues":[{"id":"I1","status":"refuted","observation":"cut off'
+        truncated_no_id = '{"updates":{"issues":[{"hypothesis":"unclosed new finding","trigger":"cancel"'
+        replies = [
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            # Register I1
+            {"updates": {"issues": [self.issue("I1", "ingress", "open")], "coverage": checked}},
+            # Turn 3: PRDIFF-05 D88 — omit `status` on existing open issue I1 + stray DSML key `"false"` on citation!
+            {
+                "updates": {
+                    "issues": [{
+                        "id": "I1",
+                        "observation": "Progress update omitting status",
+                        "evidence": [{"read_id": "target:R1", "start": 2, "end": 4, "false": ""}],
+                        "next_read": "check caller",
+                    }]
+                }
+            },
+            # Turn 4: truncated update to existing I1 -> binds to I1, NOT D4_reply!
+            truncated_i1,
+            # Turn 5: valid refutation of I1 -> clears I1 pending error! Also emit truncated_no_id -> Wait, separate turn:
+            {"updates": {"issues": [self.issue("I1", "ingress", "refuted")]}},
+            # Turn 6 (coverage_review): truncated discovery with no ID -> creates D6_reply
+            truncated_no_id,
+            # Turn 7 (coverage_review): attempt premature finish without flushing D6_reply -> gated once!
+            {"finish": finish},
+            # Turn 8 (coverage_review): flush D6_reply via update_issue OMITTING `question` and `phase` (PRDIFF-20 / RL-62/63)!
+            {
+                "updates": {
+                    "issues": [{
+                        "id": "D6_reply",
+                        "status": "refuted",
+                        "resource": "request.key cancellation guard",
+                        "observation": "入口直接执行 return reject(request.key)",
+                        "evidence": [self.citation],
+                    }]
+                },
+                "finish": finish,
+            },
+        ]
+        report, prompts = self.run_agent(iter(replies), 12)
+        self.assertEqual(report["investigation_status"], "converged")
+        self.assertEqual(report["review_status"], "complete")
+        self.assertEqual(report["pending_corrections"], [])
+        by_id = {row["id"]: row for row in report["issues"]}
+        self.assertEqual(by_id["I1"]["status"], "refuted")
+        self.assertEqual(by_id["D6_reply"]["status"], "refuted")
+        self.assertEqual(by_id["D6_reply"]["question"], "request.key cancellation guard")

@@ -166,12 +166,21 @@ class ChatModel:
         self.reasoning_effort = eff
         self._json_mode = json_mode
         is_deepseek_model = "deepseek" in model.lower()
+        is_official_deepseek = urlsplit(url).hostname == "api.deepseek.com"
         self.json_object = json_mode == "on" or (
-            json_mode == "auto" and (urlsplit(url).hostname == "api.deepseek.com" or is_deepseek_model)
+            json_mode == "auto" and (is_official_deepseek or is_deepseek_model)
         )
         self.native_investigation = self.json_object and (
-            urlsplit(url).hostname == "api.deepseek.com" or is_deepseek_model
+            is_official_deepseek or is_deepseek_model
         )
+        env_tc = os.getenv("RSI_TOOL_CHOICE", "").strip().lower()
+        if env_tc in ("required", "auto"):
+            self.native_tool_choice = env_tc
+        else:
+            # Official api.deepseek.com thinking mode only accepts "auto"; custom OpenAI/NewAPI
+            # gateways try "required" first and auto-downgrade to "auto" on HTTP 400 while
+            # keeping native tools enabled!
+            self.native_tool_choice = "auto" if is_official_deepseek else "required"
         self.headers = {"Content-Type": "application/json"}
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
@@ -189,21 +198,36 @@ class ChatModel:
         native = self.native_investigation and "included_source_characters" in self.last_context_stats
         if native:
             messages[0] = {**messages[0], "content": messages[0]["content"] +
-                "\nTransport: use the native tools directly. Call read_file/search_code/list_files/find_references/find_definitions/get_evidence/list_changes/read_change to inspect source (up to 6 source calls per turn), and call report_discovery/update_issue/update_coverage/finish_review to submit findings and state updates in the same turn. All original record and evidence checks still apply."}
-            body.update(tools=NATIVE_INVESTIGATION_TOOLS, tool_choice="auto")
+                "\nTransport: use the native tools directly via tool_calls (never emit raw JSON prose in message content). Call read_file/search_code/list_files/find_references/find_definitions/get_evidence/list_changes/read_change/analyze_static_facts to inspect source (up to 6 source calls per turn), and call report_discovery/update_issue/update_coverage/finish_review to submit findings and state updates in the same turn. All original record and evidence checks still apply."}
+            body.update(tools=NATIVE_INVESTIGATION_TOOLS, tool_choice=self.native_tool_choice)
             self.last_context_stats["sent_characters"] = sum(len(message["content"]) for message in messages)
         elif self.json_object:
             body["response_format"] = {"type": "json_object"}
         payload = json.dumps(body).encode("utf-8")
         request = Request(self.url, data=payload, headers=self.headers, method="POST")
         resp_body = b""
-        for attempt in range(self.max_retries + 1):
+        # Allow extra attempt slots for 2-stage HTTP 400 protocol negotiation (required -> auto -> json_object -> plain).
+        max_attempts = self.max_retries + 4
+        net_failures = 0
+        for _ in range(max_attempts):
             try:
                 with self.opener.open(request, timeout=self.timeout) as response:
                     resp_body = response.read(2 * 1024 * 1024 + 1)
                 break
             except HTTPError as error:
                 if error.code == 400 and self._json_mode == "auto":
+                    if native and self.native_tool_choice != "auto":
+                        # Stage 1 fallback: gateway rejected tool_choice="required" (e.g. reasoning mode);
+                        # downgrade to tool_choice="auto" WITHOUT disabling native tools!
+                        self.native_tool_choice = "auto"
+                        body["tool_choice"] = "auto"
+                        request = Request(
+                            self.url,
+                            data=json.dumps(body).encode("utf-8"),
+                            headers=self.headers,
+                            method="POST",
+                        )
+                        continue
                     if native:
                         native = False
                         self.native_investigation = False
@@ -228,13 +252,15 @@ class ChatModel:
                             method="POST",
                         )
                         continue
-                if error.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                    time.sleep(1.5 * (attempt + 1))
+                if error.code in (429, 500, 502, 503, 504) and net_failures < self.max_retries:
+                    net_failures += 1
+                    time.sleep(1.5 * net_failures)
                     continue
                 raise ModelServiceError(error.code) from error
             except (URLError, TimeoutError, socket.timeout, HTTPException, ConnectionError) as error:
-                if attempt < self.max_retries:
-                    time.sleep(1.5 * (attempt + 1))
+                if net_failures < self.max_retries:
+                    net_failures += 1
+                    time.sleep(1.5 * net_failures)
                     continue
                 raise ValueError("Model endpoint was unreachable or timed out") from error
         body = resp_body
@@ -274,10 +300,17 @@ class ChatModel:
                 try:
                     parsed = json.loads(text)
                 except ValueError:
-                    parsed, end = decoder.raw_decode(text)
-                    tail = text[end:].strip()
-                    if tail and tail.strip("}], \t\r\n"):
-                        raise ValueError("Native function arguments contained invalid trailing JSON")
+                    try:
+                        parsed, end = decoder.raw_decode(text)
+                        tail = text[end:].strip()
+                        if tail and tail.strip("}], \t\r\n"):
+                            raise ValueError("Native function arguments contained invalid trailing JSON")
+                    except ValueError:
+                        from rsi_analysis.core.convergence import _repair_malformed_json_text
+                        repaired = _repair_malformed_json_text(text)
+                        if repaired == text:
+                            raise
+                        parsed = json.loads(repaired)
                 if not isinstance(parsed, dict):
                     raise ValueError("Native function arguments must be a JSON object or string")
                 return parsed
