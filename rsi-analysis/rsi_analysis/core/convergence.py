@@ -1741,8 +1741,9 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                       if phase not in coverage or coverage[phase]["status"] == "open"]
         if pending or unexamined:
             raise ValueError(f"Continue investigation. Open issues: {pending}. Open or unexamined phases: {unexamined}")
-        if is_pr_diff and 0 < len(changed_runtime_paths) <= 24:
-            unread_changed = _unread_changed_runtime_paths()
+        if is_pr_diff and changed_runtime_paths:
+            gated_runtime_set = set(changed_runtime_paths[:32])
+            unread_changed = [p for p in _unread_changed_runtime_paths() if p in gated_runtime_set]
             near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
             if unread_changed and not near_timeout:
                 raise ValueError(
@@ -1794,6 +1795,28 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         f"target(s) from changed_attribute_consumers: {unread_cb[:6]}. Read each cited consumer tail, "
                         "native/external callee (.cu/.cpp/.py), and peer buffer allocation to compare src vs dst "
                         "stride(0), page_size, index divisor, and copy_size_bytes before finishing."
+                    )
+                static_facts_map = context.get("static_program_facts") or {}
+                unread_hazards: list[str] = []
+                for h_key in ("thread_lock_asymmetry", "teardown_pairing_asymmetry", "exception_resource_leaks"):
+                    for entry in static_facts_map.get(h_key) or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        h_path = entry.get("path")
+                        h_line = int(entry.get("line") or 1)
+                        if h_path and not any(
+                            r.get("path") == h_path and int(r.get("start", 0)) <= h_line <= int(r.get("end", 0))
+                            for r in target_reads
+                        ):
+                            fn_lbl = entry.get("method") or entry.get("function") or h_key
+                            lbl = f"{h_path}:{h_line}({fn_lbl})"
+                            if lbl not in unread_hazards:
+                                unread_hazards.append(lbl)
+                if unread_hazards:
+                    raise ValueError(
+                        f"Continue PR-diff investigation. Uninspected static concurrency/resource hazard site(s): "
+                        f"{unread_hazards[:6]}. Read the cited line(s) and verify lock symmetry, abort/clear "
+                        "teardown pairing, and exception-path handle cleanup before finishing."
                     )
         unverified_cc = [
             phase for phase in required_cc

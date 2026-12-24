@@ -231,6 +231,92 @@ class StaticFactsTest(unittest.TestCase):
         self.assertIn("load_layer", win_methods)
         self.assertIn("backup_all", win_methods)
 
+    def test_thread_lock_asymmetry_teardown_pairing_and_exception_fd_leaks(self):
+        base_conn_src = (
+            "class BaseHandle:\n"
+            "    def clear(self):\n"
+            "        with self._state_lock:\n"
+            "            self.mgr.active_items.pop(self.key, None)\n"
+        )
+        worker_conn_src = (
+            "from pkg.base_conn import BaseHandle\n"
+            "class SubManager:\n"
+            "    def worker_loop(self, key):\n"
+            "        rows = self.active_items[key].values() if key in self.active_items else []\n"
+            "        for _ in rows:\n"
+            "            pass\n"
+            "        if key in self.active_items:\n"
+            "            self.active_items.pop(key)\n"
+        )
+        sched_src = (
+            "from pkg.fd_helper import exchange_handles\n"
+            "class SchedulerMixin:\n"
+            "    def finish_normal(self, item):\n"
+            "        item.transfer_sender.clear()\n"
+            "\n"
+            "    def release_aborted_waiting(self, item):\n"
+            "        sender = getattr(item, 'transfer_sender', None)\n"
+            "        if sender is not None:\n"
+            "            sender.abort()\n"
+        )
+        fd_helper_src = (
+            "import os\n"
+            "def exchange_handles(peers, errors):\n"
+            "    received_fds = {}\n"
+            "    for p in peers:\n"
+            "        received_fds[p] = 42\n"
+            "    if errors:\n"
+            "        raise RuntimeError('receive failed')\n"
+            "    if len(received_fds) < 2:\n"
+            "        for fd in received_fds.values():\n"
+            "            os.close(fd)\n"
+            "        raise RuntimeError('missing')\n"
+            "    return received_fds\n"
+        )
+        safe_fd_src = (
+            "import os\n"
+            "def safe_exchange(peers, errors):\n"
+            "    received_fds = {}\n"
+            "    ok = False\n"
+            "    try:\n"
+            "        for p in peers:\n"
+            "            received_fds[p] = 42\n"
+            "        if errors:\n"
+            "            raise RuntimeError('receive failed')\n"
+            "        ok = True\n"
+            "        return received_fds\n"
+            "    finally:\n"
+            "        if not ok:\n"
+            "            for fd in received_fds.values():\n"
+            "                os.close(fd)\n"
+        )
+        repo = _FakeRepo({
+            "pkg/base_conn.py": base_conn_src,
+            "pkg/worker_conn.py": worker_conn_src,
+            "pkg/sched.py": sched_src,
+            "pkg/fd_helper.py": fd_helper_src,
+            "pkg/safe_fd.py": safe_fd_src,
+        })
+        comp = _FakeComparison({})
+        facts = extract_pr_static_facts(repo, comp, ["pkg/worker_conn.py", "pkg/sched.py"])
+        self.assertIn("thread_lock_asymmetry", facts)
+        lock_lines = {h["line"] for h in facts["thread_lock_asymmetry"]}
+        self.assertIn(4, lock_lines)
+        self.assertIn(8, lock_lines)
+
+        self.assertIn("teardown_pairing_asymmetry", facts)
+        td = facts["teardown_pairing_asymmetry"][0]
+        self.assertEqual(td["method"], "release_aborted_waiting")
+        self.assertEqual(td["handle_field"], "transfer_sender")
+
+        self.assertIn("exception_resource_leaks", facts)
+        leak = facts["exception_resource_leaks"][0]
+        self.assertEqual(leak["path"], "pkg/fd_helper.py")
+        self.assertEqual(leak["container"], "received_fds")
+
+        safe_facts = extract_pr_static_facts(repo, comp, ["pkg/safe_fd.py"])
+        self.assertNotIn("exception_resource_leaks", safe_facts)
+
 
 if __name__ == "__main__":
     unittest.main()

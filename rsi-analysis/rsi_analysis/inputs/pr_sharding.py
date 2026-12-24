@@ -275,7 +275,13 @@ def prune_scenario_disabled_pr_paths(
             and any((f'"{e}"' in ln or f"'{e}'" in ln or f"envs.{e}" in ln) for e in disabled_envs)
             for ln in txt.splitlines()[:60]
         )
-        if has_module_disabled_gate or (read_disabled and not read_enabled):
+        has_module_enabled_gate = any(
+            not ln.startswith((" ", "\t", "#"))
+            and "=" in ln
+            and any((f'"{e}"' in ln or f"'{e}'" in ln or f"envs.{e}" in ln) for e in enabled_envs)
+            for ln in txt.splitlines()[:60]
+        )
+        if (has_module_disabled_gate and not has_module_enabled_gate) or (read_disabled and not read_enabled):
             disabled_set.add(p)
         elif read_enabled:
             enabled_added.add(p)
@@ -393,7 +399,7 @@ def cluster_pr_paths(
     max_files_per_shard: int = 6,
     deleted_paths: set[str] | list[str] | None = None,
 ) -> list[dict]:
-    """Group active (non-deleted) production changed paths into balanced subsystem shards."""
+    """Group active (non-deleted) production changed paths into balanced, subsystem-cohesive shards."""
     deleted_set = set(deleted_paths or ())
     active_paths = [p for p in prod_paths if p not in deleted_set]
     if not active_paths:
@@ -402,20 +408,23 @@ def cluster_pr_paths(
     for path in sorted(active_paths):
         grouped[_subsystem_key(path, depth=2)].append(path)
 
-    # Sub-split oversized subsystem clusters (e.g. vllm/model_executor with 12+ files)
-    # by deeper directory prefix and balanced chunks so no shard starves trailing files.
+    # Scale per-cluster split threshold with total PR size so medium/cohesive subsystems
+    # (e.g. a 12-file transport package in a 200-file PR) stay together instead of being
+    # shattered into 1-file subpackages and merged into unrelated shards.
+    target_avg = (len(active_paths) + max(1, int(max_clusters)) - 1) // max(1, int(max_clusters))
+    cap = max(2, int(max_files_per_shard), min(16, max(int(max_files_per_shard), (target_avg * 2) // 3)))
+
     clusters: list[dict] = []
-    cap = max(2, int(max_files_per_shard))
     for key, paths in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         if len(paths) <= cap:
-            clusters.append({"name": key, "paths": paths})
+            clusters.append({"name": key, "paths": paths, "roots": {key}})
             continue
         subgrouped: dict[str, list[str]] = defaultdict(list)
         for p in paths:
             subgrouped[_subsystem_key(p, depth=3)].append(p)
         for sub_key, sub_paths in sorted(subgrouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             if len(sub_paths) <= cap:
-                clusters.append({"name": sub_key, "paths": sub_paths})
+                clusters.append({"name": sub_key, "paths": sub_paths, "roots": {key}})
             else:
                 n_chunks = (len(sub_paths) + cap - 1) // cap
                 chunk_size = (len(sub_paths) + n_chunks - 1) // n_chunks
@@ -424,15 +433,26 @@ def cluster_pr_paths(
                     clusters.append({
                         "name": f"{sub_key}#{part_idx}",
                         "paths": sub_paths[idx:idx + chunk_size],
+                        "roots": {key},
                     })
 
     clusters.sort(key=lambda item: (-len(item["paths"]), item["name"]))
-    # Merge smallest clusters into a combined shard if there are more than max_clusters
+    soft_cap = max(cap + 4, target_avg + 6)
+    # Consolidate into max_clusters, preferring sibling clusters sharing the same
+    # depth-2 subsystem root before falling back to the globally smallest cluster.
     while len(clusters) > max_clusters:
         smallest = clusters.pop()
-        target = clusters[-1]
+        sibling_candidates = [
+            c for c in clusters
+            if (c["roots"] & smallest["roots"]) and len(c["paths"]) + len(smallest["paths"]) <= soft_cap
+        ]
+        if sibling_candidates:
+            target = min(sibling_candidates, key=lambda c: (len(c["paths"]), c["name"]))
+        else:
+            target = clusters[-1]
         target["name"] = f"{target['name']}+{smallest['name']}"
         target["paths"] = sorted(target["paths"] + smallest["paths"])
+        target["roots"] = target["roots"] | smallest["roots"]
         clusters.sort(key=lambda item: (-len(item["paths"]), item["name"]))
 
     return [

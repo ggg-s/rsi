@@ -97,7 +97,12 @@ _DIFF_EXEC_MODE_RE = re.compile(
 
 
 def _extract_changed_hunks(cpath: str, raw_diff: str, max_per_file: int = 6) -> list[dict]:
-    """Extract compact merged modified-line hunk ranges + enclosing function headers from a unified diff."""
+    """Extract compact merged modified-line hunk ranges + enclosing function headers from a unified diff.
+
+    When a large file contains more than ``max_per_file`` modified regions, selects the
+    largest modified spans (including deep/tail methods past line 2000+) and returns
+    them in ascending line order so top-of-file import edits do not starve body hunks.
+    """
     if not raw_diff or not _is_runtime_changed_path(cpath):
         return []
     raw_hunks: list[dict] = []
@@ -117,7 +122,14 @@ def _extract_changed_hunks(cpath: str, raw_diff: str, max_per_file: int = 6) -> 
             raw_hunks[-1]["end"] = max(raw_hunks[-1]["end"], end)
         else:
             raw_hunks.append({"path": cpath, "start": start, "end": end, "func": func})
-    return raw_hunks[:max_per_file]
+    if len(raw_hunks) <= max_per_file:
+        return raw_hunks
+    ranked = sorted(
+        raw_hunks,
+        key=lambda h: (-(h["end"] - h["start"] + 1), -int(bool(h["func"])), h["start"]),
+    )[:max_per_file]
+    ranked.sort(key=lambda h: h["start"])
+    return ranked
 
 
 def _detect_diff_cross_cutting_phases(pr_diff_excerpt: str) -> list[str]:
@@ -730,11 +742,15 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             and len(active_prod_paths) >= 5
             and model_factory is not None
         ):
-            # One wave per PR. Consolidate small subsystems before assigning ownership
-            # instead of halving every worker's budget for a single queued shard.
+            # Scale shard count adaptively up to len(ALL_PHASES) (9) for large PRs so
+            # per-shard file counts stay bounded (~22 files/shard) while keeping worker
+            # thread concurrency capped at target_workers.
             env_workers = os.environ.get("RSI_MAX_SHARD_WORKERS", "")
-            target_workers = int(workers or 0) or (int(env_workers) if env_workers.isdigit() else 0) or 4
-            clusters = cluster_pr_paths(active_prod_paths, max_clusters=max(1, min(6, target_workers)),
+            explicit_w = int(workers or 0) or (int(env_workers) if env_workers.isdigit() else 0)
+            target_workers = explicit_w or 4
+            adaptive_clusters = max(target_workers, (len(active_prod_paths) + 21) // 22)
+            max_pr_clusters = max(1, min(len(ALL_PHASES), adaptive_clusters))
+            clusters = cluster_pr_paths(active_prod_paths, max_clusters=max_pr_clusters,
                                         deleted_paths=deleted_set)
             if len(clusters) >= 2:
                 assign_pr_phases(clusters)
@@ -800,7 +816,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                         )
                         return {**cluster, "report": s_rep}
 
-                max_shard_workers = len(clusters)
+                max_shard_workers = min(len(clusters), explicit_w if explicit_w > 0 else max(4, min(6, len(clusters))))
                 per_shard_seconds = max_seconds
                 if max_seconds and max_seconds > 0 and enable_critic:
                     per_shard_seconds = max_seconds - min(180, max_seconds // 5)
@@ -848,41 +864,76 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         changed_hunks: list[dict] = []
         static_program_facts: dict = {}
         if investigation_mode == "pr_diff" and comparison is not None and active_changed:
+            from rsi_analysis.inputs.paths import extract_scenario_tokens, site_score
+
+            scen_tokens = [t.lower() for t in extract_scenario_tokens(scenario)] if scenario else []
+            statuses_map = getattr(comparison, "path_statuses", None) or {}
+            full_diffs: dict[str, str] = {}
+            file_diff_Weight: dict[str, tuple[int, int, int, int]] = {}
+            for cpath in active_changed:
+                is_rt = int(_is_runtime_changed_path(cpath))
+                raw_diff = ""
+                changed_line_cnt = 0
+                if is_rt:
+                    try:
+                        diff_lines: list[str] = []
+                        offset = 0
+                        for _ in range(45):  # up to 2,700 diff lines so tail hunks in 5K-line files are seen
+                            ch = comparison.read_change(cpath, offset=offset)
+                            if not isinstance(ch, dict):
+                                break
+                            if isinstance(ch.get("diff"), str):
+                                diff_lines = ch["diff"].splitlines()
+                                break
+                            chunk_lines = ch.get("lines")
+                            if isinstance(chunk_lines, list):
+                                diff_lines.extend(str(x) for x in chunk_lines)
+                            nxt = ch.get("next_offset")
+                            if not isinstance(nxt, int) or nxt <= offset:
+                                break
+                            offset = nxt
+                        raw_diff = "\n".join(diff_lines)
+                        changed_line_cnt = sum(
+                            1 for ln in diff_lines
+                            if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))
+                        )
+                    except Exception:
+                        raw_diff = ""
+                full_diffs[cpath] = raw_diff
+                low_blob = (cpath + "\n" + raw_diff[:12000]).lower() if scen_tokens else ""
+                scen_hits = sum(1 for tok in scen_tokens if tok in low_blob) if scen_tokens else 0
+                is_mod_existing = int(statuses_map.get(cpath, "modified") == "modified")
+                s_score = int(site_score({"path": cpath, "preview": cpath}))
+                file_diff_Weight[cpath] = (is_rt, scen_hits, is_mod_existing * 2 + min(20, changed_line_cnt // 40), s_score)
+
+            active_changed = sorted(
+                active_changed,
+                key=lambda p: tuple(-x for x in file_diff_Weight[p]) + (p,),
+            )
+
             diff_chunks: list[str] = []
             diff_budget = 14000
             used_chars = 0
-            for cpath in active_changed[:20]:
-                if used_chars >= diff_budget:
-                    break
-                try:
-                    diff_lines: list[str] = []
-                    offset = 0
-                    for _ in range(3):  # up to 180 diff lines per file
-                        ch = comparison.read_change(cpath, offset=offset)
-                        if not isinstance(ch, dict):
-                            break
-                        if isinstance(ch.get("diff"), str):
-                            diff_lines = ch["diff"].splitlines()
-                            break
-                        chunk_lines = ch.get("lines")
-                        if isinstance(chunk_lines, list):
-                            diff_lines.extend(str(x) for x in chunk_lines)
-                        nxt = ch.get("next_offset")
-                        if not isinstance(nxt, int) or nxt <= offset:
-                            break
-                        offset = nxt
-                    raw_diff = "\n".join(diff_lines)
-                except Exception:
-                    raw_diff = ""
+            per_file_hunks: list[list[dict]] = []
+            for cpath in active_changed[:32]:
+                raw_diff = full_diffs.get(cpath) or ""
                 if not raw_diff:
                     continue
-                if len(changed_hunks) < 24:
-                    changed_hunks.extend(_extract_changed_hunks(cpath, raw_diff))
-                remaining = diff_budget - used_chars
-                snippet = raw_diff[:remaining]
-                diff_chunks.append(f"### {cpath}\n{snippet}")
-                used_chars += len(snippet)
-            changed_hunks = changed_hunks[:24]
+                fh = _extract_changed_hunks(cpath, raw_diff, max_per_file=6)
+                if fh:
+                    per_file_hunks.append(fh)
+                if used_chars < diff_budget:
+                    remaining = diff_budget - used_chars
+                    snippet = raw_diff[: min(remaining, 2200)]
+                    diff_chunks.append(f"### {cpath}\n{snippet}")
+                    used_chars += len(snippet)
+            # Round-robin interleave hunks across prioritized files so no single file
+            # starves trailing core runtime files out of the 32-hunk coverage gate.
+            max_hunk_depth = max((len(fh) for fh in per_file_hunks), default=0)
+            for depth_idx in range(max_hunk_depth):
+                for fh in per_file_hunks:
+                    if depth_idx < len(fh) and len(changed_hunks) < 32:
+                        changed_hunks.append(fh[depth_idx])
             pr_diff_excerpt = "\n\n".join(diff_chunks)
             try:
                 static_program_facts = extract_pr_static_facts(repo, comparison, active_changed)
@@ -935,7 +986,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             fact_driven_cc.append("cross_replica_sync")
         if static_program_facts.get("triton_kernel_hazards"):
             fact_driven_cc.append("execution_mode_parity")
-        if static_program_facts.get("attribute_type_splits"):
+        if static_program_facts.get("attribute_type_splits") or static_program_facts.get("thread_lock_asymmetry"):
             fact_driven_cc.append("async_step_handoff")
         if investigation_mode == "pr_diff" and pr_diff_excerpt:
             for dim in _detect_diff_cross_cutting_phases(pr_diff_excerpt):

@@ -600,6 +600,11 @@ class RepoSwarmTests(unittest.TestCase):
         files_content = {
             "pkg/core/active_mod.py": "from pkg.extra.live_helper import run\n",
             "pkg/extra/live_helper.py": "import os\ndef run(): return os.environ.get('ENABLE_LIVE', '0')\n",
+            "pkg/extra/live_with_profile_off.py": (
+                "ENV_MAIN = 'ENABLE_LIVE'\n"
+                "ENV_PROFILE = 'ENABLE_LIVE_PROFILE'\n"
+                "def run(): return 1\n"
+            ),
             "pkg/diag/shadow_gate.py": (
                 "import os\n"
                 "ENABLED = os.environ.get('ENABLE_DIAG_SHADOW', '0') == '1'\n"
@@ -616,16 +621,24 @@ class RepoSwarmTests(unittest.TestCase):
             path_statuses={
                 "pkg/core/active_mod.py": "modified",
                 "pkg/extra/live_helper.py": "added",
+                "pkg/extra/live_with_profile_off.py": "added",
                 "pkg/diag/shadow_gate.py": "added",
                 "pkg/diag/vendored/__init__.py": "added",
                 "pkg/diag/vendored/kernel.py": "added",
             }
         )
-        scenario = "export ENABLE_LIVE=1\nexport ENABLE_DIAG_SHADOW=0\nserve --port 8000\n"
+        scenario = "export ENABLE_LIVE=1\nexport ENABLE_LIVE_PROFILE=0\nexport ENABLE_DIAG_SHADOW=0\nserve --port 8000\n"
         kept, pruned = prune_scenario_disabled_pr_paths(
             fake_repo, sorted(files_content), comp, scenario
         )
-        self.assertEqual(kept, ["pkg/core/active_mod.py", "pkg/extra/live_helper.py"])
+        self.assertEqual(
+            kept,
+            [
+                "pkg/core/active_mod.py",
+                "pkg/extra/live_helper.py",
+                "pkg/extra/live_with_profile_off.py",
+            ],
+        )
         self.assertEqual(
             pruned,
             [

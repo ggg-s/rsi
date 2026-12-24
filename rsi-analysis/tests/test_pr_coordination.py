@@ -25,12 +25,33 @@ def issue(status="open", **kw):
 
 class CoordinationTest(unittest.TestCase):
     def test_no_empty_or_overlapping_rotations(self):
-        for n in range(2, 7):
-            clusters = cluster_pr_paths([f"pkg/part{i}/worker.py" for i in range(n)], max_clusters=6)
+        for n in range(2, 10):
+            clusters = cluster_pr_paths([f"pkg/part{i}/worker.py" for i in range(n)], max_clusters=9)
             assign_pr_phases(clusters)
             self.assertTrue(all(card["required_phases"] for card in clusters))
             self.assertCountEqual([p for c in clusters for p in c["required_phases"]], list(ALL_PHASES))
             self.assertTrue(all(c["phase_owners"] == clusters[0]["phase_owners"] for c in clusters))
+
+    def test_sibling_subpackages_stay_colocated_on_large_pr(self):
+        paths = (
+            [f"python/engine/kernels/ops/op_{i}.py" for i in range(60)]
+            + [
+                "python/engine/srt/disaggregation/base/conn.py",
+                "python/engine/srt/disaggregation/common/conn.py",
+                "python/engine/srt/disaggregation/mooncake/conn.py",
+                "python/engine/srt/disaggregation/prefill.py",
+                "python/engine/srt/disaggregation/decode.py",
+            ]
+            + [f"python/engine/srt/layers/layer_{i}.py" for i in range(30)]
+        )
+        clusters = cluster_pr_paths(paths, max_clusters=9)
+        assign_pr_phases(clusters)
+        disagg_shards = [
+            c for c in clusters
+            if any("disaggregation/" in p for p in c["paths"])
+        ]
+        self.assertEqual(len(disagg_shards), 1)
+        self.assertIn("kv_transfer", disagg_shards[0]["required_phases"])
 
     def test_parallel_claims_are_run_local_and_preserve_new_evidence(self):
         claims = IssueClaims()

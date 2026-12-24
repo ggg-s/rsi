@@ -120,7 +120,7 @@ _ENTRY_STEMS = {
     "ingress": ("api_server", "serving", "tokenizer", "input_processor", "async_llm", "platform"),
     "scheduling": ("scheduler", "recompute_scheduler", "async_scheduler"),
     "prefill": ("prefill", "prefill_worker", "prefill_scheduler", "attention"),
-    "kv_transfer": ("kv_transfer", "mooncake_connector", "kv_connector", "kv_cache_manager"),
+    "kv_transfer": ("kv_transfer", "mooncake_connector", "kv_connector", "kv_cache_manager", "transfer_engine", "conn"),
     "decode": ("decode", "gpu_model_runner", "model_runner", "model_runner_v1", "sampler"),
     "response_cleanup": ("output_processor", "cleanup", "abort", "block_pool", "output"),
 }
@@ -134,8 +134,22 @@ def _affinity(phase, path):
     stem = source.stem
     if stem in _ENTRY_STEMS[phase]:
         return 20 - _ENTRY_STEMS[phase].index(stem)
+    tokens = {tok for part in source.with_suffix("").parts for tok in part.split("_") if tok}
+    stem_tokens = {tok for tok in stem.split("_") if tok}
     terms = _PHASE_HINTS[phase]
-    return sum(3 if term in stem else 1 for term in terms if term in path)
+    score = 0
+    for term in terms:
+        if "_" in term:
+            if term in stem:
+                score += 3
+            elif term in path:
+                score += 2
+        else:
+            if any(tok == term or tok.startswith(term) and len(term) >= 5 for tok in stem_tokens):
+                score += 3
+            elif any(tok == term or tok.startswith(term) and len(term) >= 5 for tok in tokens):
+                score += 2
+    return score
 
 
 def assign_pr_phases(clusters):
@@ -152,10 +166,11 @@ def assign_pr_phases(clusters):
     for card in clusters:
         signals = active_cross_cutting_phases(changed_paths=card["paths"])
         for phase in phases:
-            scores[phase, card["shard_id"]] = (
-                max((_affinity(phase, path) for path in card["paths"]), default=0)
-                if phase in LIFECYCLE_PHASES else int(phase in signals)
-            )
+            if phase in LIFECYCLE_PHASES:
+                affs = sorted((_affinity(phase, path) for path in card["paths"]), reverse=True)
+                scores[phase, card["shard_id"]] = (affs[0] * 3 + sum(affs[1:4])) if affs else 0
+            else:
+                scores[phase, card["shard_id"]] = int(phase in signals)
     priority = sorted(phases, key=lambda p: -max(scores[p, c["shard_id"]] for c in clusters))
     for phase in priority:
         free = [c for c in clusters if not c["required_phases"]]

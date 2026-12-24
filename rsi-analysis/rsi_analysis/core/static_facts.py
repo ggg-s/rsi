@@ -1101,9 +1101,625 @@ def _detect_changed_attribute_consumers(
     return findings
 
 
+def _is_lock_context_expr(expr: ast.AST) -> str | None:
+    """Return lock expression label if ``with <expr>:`` acquires a lock/mutex/condition."""
+    _LOCK_HINT_RE = re.compile(r"(?:lock|mutex|sem|cond|guard|latch)", re.I)
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Name) and _LOCK_HINT_RE.search(sub.id):
+            return sub.id
+        if isinstance(sub, ast.Attribute) and _LOCK_HINT_RE.search(sub.attr):
+            return sub.attr
+    return None
+
+
+def _self_or_delegate_attr(node: ast.AST) -> str | None:
+    """Extract `<attr>` from `self.<attr>` or `self.<mgr>.<attr>`."""
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id == "self":
+            return node.attr
+        if (
+            isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id == "self"
+        ):
+            return node.attr
+    return None
+
+
+_SRC_LAYOUT_PREFIXES = ("python.", "src.", "lib.")
+
+
+def _index_repo_modules(tracked_files: set[str]) -> dict[str, str]:
+    """Map dotted module names (both full repo path and stripped `python.`/`src.` layout) to paths."""
+    mod_to_path: dict[str, str] = {}
+    for p in tracked_files:
+        m = _path_to_module(p)
+        if not m:
+            continue
+        mod_to_path[m] = p
+        for pref in _SRC_LAYOUT_PREFIXES:
+            if m.startswith(pref) and len(m) > len(pref):
+                mod_to_path.setdefault(m[len(pref):], p)
+    return mod_to_path
+
+
+def _extract_all_imports_in_tree(tree: ast.AST, current_module: str | None) -> list[str]:
+    """Extract all imported module/symbol dotted targets anywhere in an AST (including lazy method imports)."""
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                out.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and current_module:
+                parts = current_module.split(".")
+                prefix = parts[: max(0, len(parts) - node.level)]
+                base = ".".join(prefix + ([node.module] if node.module else []))
+            else:
+                base = node.module or ""
+            if base:
+                out.append(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        out.append(f"{base}.{alias.name}")
+    return out
+
+
+def _detect_thread_lock_asymmetry(
+    tracked_files: set[str],
+    read_text,
+    read_diff,
+    changed_py: list[str],
+    *,
+    max_findings: int = 8,
+) -> list[dict[str, Any]]:
+    """Detect shared `self.<attr>` containers mutated under `with <lock>:` in one method
+    (or resolved in-repo base/companion class) but accessed via non-atomic TOCTOU
+    (`if k in self.<attr>: self.<attr>.pop(k)`) or unlocked live-view iteration/mutation
+    in another method/thread worker.
+    """
+    raw_findings: list[tuple[int, dict[str, Any]]] = []
+    mod_to_path = _index_repo_modules(tracked_files)
+
+    def _resolve_mod(mod_name: str) -> str | None:
+        if mod_name in mod_to_path:
+            return mod_to_path[mod_name]
+        parts = mod_name.split(".")
+        for cut in range(len(parts) - 1, 0, -1):
+            cand = ".".join(parts[:cut])
+            if cand in mod_to_path:
+                return mod_to_path[cand]
+        return None
+
+    tree_cache: dict[str, ast.AST | None] = {}
+
+    def _get_tree(p: str) -> ast.AST | None:
+        if p not in tree_cache:
+            s = read_text(p)
+            try:
+                tree_cache[p] = ast.parse(s) if s else None
+            except SyntaxError:
+                tree_cache[p] = None
+        return tree_cache[p]
+
+    _MUTATING_METHODS = frozenset({"pop", "popitem", "clear", "update", "setdefault", "discard", "remove", "add", "append"})
+    _VIEW_METHODS = frozenset({"values", "items", "keys"})
+    _CONCURRENT_FN_RE = re.compile(r"(?:worker|thread|loop|bg|background|async|listener|daemon|dispatch)", re.I)
+
+    def _collect_locked_attrs_in_tree(tree: ast.AST, file_path: str) -> dict[str, tuple[str, str, int]]:
+        """Map `<attr>` -> `(QualName, lock_name, line)` for container mutations inside `with <lock>:`."""
+        locked: dict[str, tuple[str, str, int]] = {}
+        for cls_node in ast.walk(tree):
+            if not isinstance(cls_node, ast.ClassDef):
+                continue
+            for m in cls_node.body:
+                if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if m.name in ("__init__", "__new__", "__post_init__"):
+                    continue
+
+                def _walk_stmts(stmts: list[ast.stmt], active_lock: str | None) -> None:
+                    for st in stmts:
+                        cur_lock = active_lock
+                        if isinstance(st, (ast.With, ast.AsyncWith)):
+                            for item in st.items:
+                                lk = _is_lock_context_expr(item.context_expr)
+                                if lk:
+                                    cur_lock = lk
+                                    break
+                        if cur_lock:
+                            for sub in ast.walk(st):
+                                attr = None
+                                if (
+                                    isinstance(sub, ast.Call)
+                                    and isinstance(sub.func, ast.Attribute)
+                                    and sub.func.attr in _MUTATING_METHODS
+                                ):
+                                    attr = _self_or_delegate_attr(sub.func.value)
+                                elif isinstance(sub, ast.Delete):
+                                    for t in sub.targets:
+                                        if isinstance(t, ast.Subscript):
+                                            attr = _self_or_delegate_attr(t.value)
+                                elif isinstance(sub, ast.Assign):
+                                    for t in sub.targets:
+                                        if isinstance(t, ast.Subscript):
+                                            attr = _self_or_delegate_attr(t.value)
+                                if attr and not attr.startswith("__") and attr not in locked:
+                                    locked[attr] = (
+                                        f"{file_path}:{cls_node.name}.{m.name}",
+                                        cur_lock,
+                                        getattr(sub, "lineno", m.lineno),
+                                    )
+                        for child_field in ("body", "orelse", "finalbody"):
+                            child = getattr(st, child_field, None)
+                            if isinstance(child, list) and child and isinstance(child[0], ast.stmt):
+                                _walk_stmts(child, cur_lock if isinstance(st, (ast.With, ast.AsyncWith)) and child_field == "body" else active_lock)
+                        if isinstance(st, ast.Try):
+                            for h in st.handlers:
+                                _walk_stmts(h.body, active_lock)
+                        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st is not m:
+                            _walk_stmts(st.body, active_lock)
+
+                _walk_stmts(m.body, None)
+        return locked
+
+    for path in changed_py:
+        tree = _get_tree(path)
+        if tree is None:
+            continue
+        diff_text = read_diff(path)
+        changed_lines = _extract_changed_line_numbers(diff_text) if diff_text else set()
+
+        # Gather locked container attributes from this file + any imported base/companion modules.
+        locked_attrs = _collect_locked_attrs_in_tree(tree, path)
+        cur_mod = _path_to_module(path)
+        for imp_mod in _extract_all_imports_in_tree(tree, cur_mod):
+            imp_path = _resolve_mod(imp_mod)
+            if imp_path and imp_path != path:
+                imp_tree = _get_tree(imp_path)
+                if imp_tree is not None:
+                    for k, v in _collect_locked_attrs_in_tree(imp_tree, imp_path).items():
+                        locked_attrs.setdefault(k, v)
+        if not locked_attrs:
+            continue
+
+        for cls in ast.walk(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for m in cls.body:
+                if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if m.name in ("__init__", "__new__", "__post_init__"):
+                    continue
+                is_worker_fn = bool(_CONCURRENT_FN_RE.search(m.name)) or any(
+                    isinstance(c, ast.Call)
+                    and isinstance(c.func, ast.Attribute)
+                    and c.func.attr == "Thread"
+                    for c in ast.walk(m)
+                )
+                seen_method_attrs: set[tuple[str, str]] = set()
+
+                def _scan_unlocked(stmts: list[ast.stmt], under_lock: bool, fn_concurrent: bool) -> None:
+                    for st in stmts:
+                        now_locked = under_lock
+                        if isinstance(st, (ast.With, ast.AsyncWith)):
+                            if any(_is_lock_context_expr(it.context_expr) for it in st.items):
+                                now_locked = True
+                        if not now_locked:
+                            # Check 1 (Priority 0): Non-atomic `if k in self.<attr>: self.<attr>.pop(k)` TOCTOU
+                            if isinstance(st, ast.If):
+                                tested_attrs: set[str] = set()
+                                for cmp in ast.walk(st.test):
+                                    if isinstance(cmp, ast.Compare) and any(
+                                        isinstance(op, (ast.In, ast.NotIn)) for op in cmp.ops
+                                    ):
+                                        for comp_val in cmp.comparators:
+                                            a = _self_or_delegate_attr(comp_val)
+                                            if a in locked_attrs:
+                                                tested_attrs.add(a)
+                                if tested_attrs:
+                                    for sub in ast.walk(st):
+                                        if (
+                                            isinstance(sub, ast.Call)
+                                            and isinstance(sub.func, ast.Attribute)
+                                            and sub.func.attr == "pop"
+                                            and len(sub.args) == 1
+                                        ):
+                                            a = _self_or_delegate_attr(sub.func.value)
+                                            ln = getattr(sub, "lineno", st.lineno)
+                                            if (
+                                                a in tested_attrs
+                                                and (a, "toctou_pop") not in seen_method_attrs
+                                                and (not changed_lines or any(abs(ln - cl) <= 40 for cl in changed_lines) or is_worker_fn)
+                                            ):
+                                                seen_method_attrs.add((a, "toctou_pop"))
+                                                lock_owner, lock_name, lock_ln = locked_attrs[a]
+                                                raw_findings.append((0, {
+                                                    "kind": "thread_lock_asymmetry",
+                                                    "path": path,
+                                                    "class": cls.name,
+                                                    "method": m.name,
+                                                    "line": ln,
+                                                    "attribute": f"self.{a}",
+                                                    "lock_name": lock_name,
+                                                    "locked_peer": f"{lock_owner}:L{lock_ln}",
+                                                    "detail": (
+                                                        f"`{cls.name}.{m.name}` (line {ln}) performs unlocked non-atomic "
+                                                        f"`if k in self.{a}: self.{a}.pop(k)` (no default `None` and no `{lock_name}`), "
+                                                        f"while `{lock_owner}` (line {lock_ln}) mutates `self.{a}` under `with {lock_name}:` "
+                                                        "— concurrent clear/pop raises unhandled `KeyError`!"
+                                                    ),
+                                                }))
+                            # Check 2 (Priority 1 bare view / Priority 2 snapshot-copied view): unlocked view access in worker
+                            if fn_concurrent:
+                                snapshot_copied_calls = {
+                                    id(c.args[0])
+                                    for c in ast.walk(st)
+                                    if isinstance(c, ast.Call)
+                                    and isinstance(c.func, ast.Name)
+                                    and c.func.id in ("list", "tuple", "set")
+                                    and len(c.args) == 1
+                                }
+                                for sub in ast.walk(st):
+                                    if isinstance(sub, (ast.With, ast.AsyncWith, ast.FunctionDef, ast.AsyncFunctionDef)):
+                                        continue
+                                    if (
+                                        isinstance(sub, ast.Call)
+                                        and isinstance(sub.func, ast.Attribute)
+                                        and sub.func.attr in _VIEW_METHODS
+                                    ):
+                                        base = sub.func.value
+                                        is_nested_sub = isinstance(base, ast.Subscript)
+                                        a = _self_or_delegate_attr(base.value if is_nested_sub else base)
+                                        ln = getattr(sub, "lineno", st.lineno)
+                                        if a in locked_attrs and (a, "live_view") not in seen_method_attrs:
+                                            seen_method_attrs.add((a, "live_view"))
+                                            lock_owner, lock_name, lock_ln = locked_attrs[a]
+                                            prio = 1 if (is_nested_sub or id(sub) not in snapshot_copied_calls) else 2
+                                            raw_findings.append((prio, {
+                                                "kind": "thread_lock_asymmetry",
+                                                "path": path,
+                                                "class": cls.name,
+                                                "method": m.name,
+                                                "line": ln,
+                                                "attribute": f"self.{a}",
+                                                "lock_name": lock_name,
+                                                "locked_peer": f"{lock_owner}:L{lock_ln}",
+                                                "detail": (
+                                                    f"`{cls.name}.{m.name}` (line {ln}) accesses/iterates live `{a}` view "
+                                                    f"(`.{sub.func.attr}()`) without `{lock_name}`, while `{lock_owner}` (line {lock_ln}) "
+                                                    f"mutates `{a}` under `with {lock_name}:` — concurrent pop/insert causes "
+                                                    "`KeyError` or `RuntimeError: dictionary changed size during iteration`!"
+                                                ),
+                                            }))
+                        if isinstance(st, (ast.With, ast.AsyncWith)):
+                            _scan_unlocked(st.body, now_locked, fn_concurrent)
+                        else:
+                            for child_field in ("body", "orelse", "finalbody"):
+                                child = getattr(st, child_field, None)
+                                if isinstance(child, list) and child and isinstance(child[0], ast.stmt):
+                                    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                        nested_conc = fn_concurrent or bool(_CONCURRENT_FN_RE.search(st.name))
+                                        _scan_unlocked(child, False, nested_conc)
+                                    else:
+                                        _scan_unlocked(child, now_locked, fn_concurrent)
+                            if isinstance(st, ast.Try):
+                                for h in st.handlers:
+                                    _scan_unlocked(h.body, now_locked, fn_concurrent)
+
+                _scan_unlocked(m.body, False, is_worker_fn)
+    raw_findings.sort(key=lambda item: (item[0], item[1]["path"], item[1]["line"]))
+    return [item[1] for item in raw_findings[:max_findings]]
+
+
+def _detect_teardown_pairing_asymmetry(
+    read_text,
+    read_diff,
+    changed_py: list[str],
+    *,
+    max_findings: int = 6,
+) -> list[dict[str, Any]]:
+    """Detect classes/mixins where normal/failure teardown calls `<handle>.clear()` / `.close()` /
+    `.failure_exception()`, while sibling abort/retire/release methods call `<handle>.abort()` /
+    `.cancel()` on the same field without clearing/closing it (leaking per-request state maps).
+    """
+    findings: list[dict[str, Any]] = []
+    _ABORT_OPS = frozenset({"abort", "cancel"})
+    _CLEAR_OPS = frozenset({"clear", "close", "destroy", "shutdown", "failure_exception"})
+    _CLEANUP_METHOD_RE = re.compile(r"(?:abort|retire|release|cancel|fail|reject|timeout|cleanup)", re.I)
+
+    for path in changed_py:
+        if len(findings) >= max_findings:
+            break
+        src = read_text(path)
+        if not src:
+            continue
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        diff_text = read_diff(path)
+        changed_lines = _extract_changed_line_numbers(diff_text) if diff_text else set()
+
+        for cls in ast.walk(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            methods = [m for m in cls.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            if len(methods) < 2:
+                continue
+
+            # Map field_name -> {"clear": [(method, line)], "abort_only": [(method, line)]}
+            by_field: dict[str, dict[str, list[tuple[str, int]]]] = {}
+            method_By_name = {m.name: m for m in methods}
+
+            def _method_field_ops(m: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, set[tuple[str, int]]]:
+                aliases: dict[str, str] = {}
+                for node in ast.walk(m):
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                        vname = node.targets[0].id
+                        val = node.value
+                        if isinstance(val, ast.Attribute) and not val.attr.startswith("__"):
+                            aliases[vname] = val.attr
+                        elif (
+                            isinstance(val, ast.Call)
+                            and isinstance(val.func, ast.Name)
+                            and val.func.id == "getattr"
+                            and len(val.args) >= 2
+                            and isinstance(val.args[1], ast.Constant)
+                            and isinstance(val.args[1].value, str)
+                        ):
+                            aliases[vname] = val.args[1].value
+                ops: dict[str, set[tuple[str, int]]] = {}
+                for node in ast.walk(m):
+                    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                        continue
+                    op = node.func.attr
+                    if op not in _ABORT_OPS and op not in _CLEAR_OPS:
+                        continue
+                    recv = node.func.value
+                    field = None
+                    if isinstance(recv, ast.Name) and recv.id in aliases:
+                        field = aliases[recv.id]
+                    elif isinstance(recv, ast.Attribute) and recv.attr not in ("self", "cls"):
+                        field = recv.attr
+                    if field and len(field) >= 4:
+                        ops.setdefault(field, set()).add((op, getattr(node, "lineno", m.lineno)))
+                return ops
+
+            per_method_ops = {m.name: _method_field_ops(m) for m in methods}
+
+            for m in methods:
+                m_ops = per_method_ops[m.name]
+                # Include 1-hop `self.<helper>(...)` clear calls so helper delegation is respected.
+                helper_clears: set[str] = set()
+                for node in ast.walk(m):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "self"
+                        and node.func.attr in method_By_name
+                    ):
+                        for h_field, h_set in per_method_ops.get(node.func.attr, {}).items():
+                            if any(op in _CLEAR_OPS for op, _ in h_set):
+                                helper_clears.add(h_field)
+
+                for field, op_lines in m_ops.items():
+                    has_clear = any(op in _CLEAR_OPS for op, _ in op_lines) or (field in helper_clears)
+                    abort_lines = sorted(ln for op, ln in op_lines if op in _ABORT_OPS)
+                    clear_lines = sorted(ln for op, ln in op_lines if op in _CLEAR_OPS)
+                    slot = by_field.setdefault(field, {"clear": [], "abort_only": []})
+                    if clear_lines:
+                        slot["clear"].append((m.name, clear_lines[0]))
+                    if abort_lines and not has_clear and _CLEANUP_METHOD_RE.search(m.name):
+                        slot["abort_only"].append((m.name, abort_lines[0]))
+
+            for field, info in by_field.items():
+                if not info["clear"] or not info["abort_only"]:
+                    continue
+                clear_m, clear_ln = info["clear"][0]
+                for ab_m, ab_ln in info["abort_only"]:
+                    if changed_lines and not (
+                        any(abs(ab_ln - cl) <= 50 for cl in changed_lines)
+                        or any(abs(clear_ln - cl) <= 50 for cl in changed_lines)
+                    ):
+                        continue
+                    findings.append({
+                        "kind": "teardown_pairing_asymmetry",
+                        "path": path,
+                        "class": cls.name,
+                        "method": ab_m,
+                        "line": ab_ln,
+                        "handle_field": field,
+                        "paired_clear_peer": f"{cls.name}.{clear_m}:L{clear_ln}",
+                        "detail": (
+                            f"`{cls.name}.{ab_m}` (line {ab_ln}) calls `.abort()`/`.cancel()` on `{field}` "
+                            f"without calling `.clear()`/`.close()`, whereas `{cls.name}.{clear_m}` (line {clear_ln}) "
+                            f"explicitly clears `{field}` — verify whether `{field}` leaves entries in manager "
+                            "status/transfer/failure dictionaries permanently leaked on abort!"
+                        ),
+                    })
+                    if len(findings) >= max_findings:
+                        break
+    return findings[:max_findings]
+
+
+def _detect_exception_resource_leaks(
+    tracked_files: set[str],
+    read_text,
+    read_diff,
+    changed_py: list[str],
+    *,
+    max_findings: int = 6,
+) -> list[dict[str, Any]]:
+    """Detect functions that accumulate OS FDs/sockets/handles into a local collection
+    (proven by a branch calling `os.close(...)` or `.close()` over that collection),
+    yet raise an exception on an earlier/sibling error branch without closing the
+    already-accumulated handles in `except`/`finally`.
+    """
+    findings: list[dict[str, Any]] = []
+    mod_to_path = _index_repo_modules(tracked_files)
+
+    def _resolve_mod(mod_name: str) -> str | None:
+        if mod_name in mod_to_path:
+            return mod_to_path[mod_name]
+        parts = mod_name.split(".")
+        for cut in range(len(parts) - 1, 0, -1):
+            cand = ".".join(parts[:cut])
+            if cand in mod_to_path:
+                return mod_to_path[cand]
+        return None
+
+    # Scan changed Python files plus 1-hop in-repo utility modules imported by changed files
+    # (fairly budgeted per changed file so one 5K-line file does not starve sibling files).
+    candidate_paths: list[str] = list(changed_py)
+    seen_p = set(candidate_paths)
+    per_file_imports: list[list[str]] = []
+    for path in changed_py[:32]:
+        src = read_text(path)
+        if not src:
+            continue
+        try:
+            ptree = ast.parse(src)
+        except SyntaxError:
+            continue
+        f_imps: list[str] = []
+        for imp_mod in _extract_all_imports_in_tree(ptree, _path_to_module(path)):
+            imp_p = _resolve_mod(imp_mod)
+            if imp_p and imp_p not in seen_p and imp_p not in f_imps:
+                f_imps.append(imp_p)
+        if f_imps:
+            per_file_imports.append(f_imps)
+    max_imp_depth = max((len(x) for x in per_file_imports), default=0)
+    for d_idx in range(max_imp_depth):
+        for f_imps in per_file_imports:
+            if d_idx < len(f_imps) and f_imps[d_idx] not in seen_p and len(candidate_paths) < len(changed_py) + 48:
+                seen_p.add(f_imps[d_idx])
+                candidate_paths.append(f_imps[d_idx])
+
+    def _closes_container(stmts: list[ast.stmt], cname: str) -> list[int]:
+        close_lines: list[int] = []
+        for st in stmts:
+            for node in ast.walk(st):
+                if not isinstance(node, ast.For):
+                    continue
+                touches_c = any(isinstance(sub, ast.Name) and sub.id == cname for sub in ast.walk(node.iter))
+                if not touches_c:
+                    continue
+                has_close = any(
+                    isinstance(c, ast.Call)
+                    and isinstance(c.func, ast.Attribute)
+                    and c.func.attr == "close"
+                    for c in ast.walk(node)
+                )
+                if has_close:
+                    close_lines.append(getattr(node, "lineno", 1))
+        return close_lines
+
+    for path in candidate_paths:
+        if len(findings) >= max_findings:
+            break
+        src = read_text(path)
+        if not src:
+            continue
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            # 1. Identify local dict/list/set variables initialized in `fn`.
+            local_containers: dict[str, int] = {}
+            for st in fn.body:
+                if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                    target = st.targets[0] if isinstance(st, ast.Assign) and len(st.targets) == 1 else getattr(st, "target", None)
+                    val = st.value
+                    if isinstance(target, ast.Name) and isinstance(val, (ast.Dict, ast.List, ast.Set, ast.Call)):
+                        if isinstance(val, ast.Call):
+                            fn_id = val.func.id if isinstance(val.func, ast.Name) else ""
+                            if fn_id not in ("dict", "list", "set"):
+                                continue
+                        local_containers[target.id] = getattr(st, "lineno", fn.lineno)
+            if not local_containers:
+                continue
+
+            for cname, init_ln in local_containers.items():
+                all_closes = _closes_container(fn.body, cname)
+                if not all_closes:
+                    continue
+                # Check if any `try ... finally` or `try ... except` at function level closes `cname`.
+                guarded_by_finally_or_except = False
+                for st in ast.walk(fn):
+                    if isinstance(st, ast.Try):
+                        if _closes_container(st.finalbody, cname):
+                            guarded_by_finally_or_except = True
+                            break
+                        if any(_closes_container(h.body, cname) for h in st.handlers):
+                            guarded_by_finally_or_except = True
+                            break
+                if guarded_by_finally_or_except:
+                    continue
+
+                # Find earliest population line (subscript assign / append / add, including inside nested helper threads).
+                pop_lines = [
+                    getattr(sub, "lineno", init_ln)
+                    for sub in ast.walk(fn)
+                    if (
+                        isinstance(sub, ast.Assign)
+                        and any(
+                            isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == cname
+                            for t in sub.targets
+                        )
+                    )
+                    or (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr in ("append", "add", "extend", "update")
+                        and isinstance(sub.func.value, ast.Name)
+                        and sub.func.value.id == cname
+                    )
+                ]
+                if not pop_lines:
+                    continue
+                first_pop_ln = min(pop_lines)
+
+                # Find `if ...: raise ...` blocks that do NOT close `cname` before raising!
+                for st in ast.walk(fn):
+                    if not isinstance(st, ast.If):
+                        continue
+                    has_direct_raise = any(isinstance(b, ast.Raise) for b in st.body)
+                    if not has_direct_raise:
+                        continue
+                    if _closes_container(st.body, cname):
+                        continue
+                    r_ln = getattr(st, "lineno", fn.lineno)
+                    if r_ln <= first_pop_ln:
+                        continue
+                    findings.append({
+                        "kind": "exception_resource_leaks",
+                        "path": path,
+                        "function": fn.name,
+                        "line": r_ln,
+                        "container": cname,
+                        "close_peer_line": all_closes[0],
+                        "detail": (
+                            f"`{fn.name}` (line {r_ln}) raises an exception after accumulating OS handles/FDs "
+                            f"in `{cname}` without closing `{cname}` (unlike line {all_closes[0]}, which explicitly "
+                            f"closes `{cname}` elements; `finally` does not close `{cname}`) — if callers catch "
+                            "the exception and fall back, leaked FDs/handles remain open permanently!"
+                        ),
+                    })
+                    break
+            if len(findings) >= max_findings:
+                break
+    return findings[:max_findings]
+
+
 def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[str, Any]:
     """Extract deterministic AST static program facts for a PR diff (zero LLM cost)."""
-    changed_py = [p for p in changed_paths if p.endswith(".py")][:40]
+    changed_py = [p for p in changed_paths if p.endswith(".py")][:64]
     if not changed_py:
         return {}
 
@@ -1115,7 +1731,7 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
                 return repo._source_text(path)
             if hasattr(repo, "read_text"):
                 return repo.read_text(path)
-            res = repo.read_file(path, start=1, end=4000)
+            res = repo.read_file(path, start=1, end=5000)
             if isinstance(res, dict) and isinstance(res.get("lines"), list):
                 return "\n".join(str(ln.get("text", "")) if isinstance(ln, dict) else str(ln) for ln in res["lines"])
         except Exception:
@@ -1128,7 +1744,7 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
         try:
             all_lines: list[str] = []
             offset = 0
-            for _ in range(12):  # up to 720 diff lines per file
+            for _ in range(48):  # up to 2,880 diff lines per file so deep hunks in 5K-line files are covered
                 ch = comparison.read_change(path, offset=offset)
                 if not isinstance(ch, dict):
                     break
@@ -1151,6 +1767,9 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
     ctx_hazards = _detect_context_guard_hazards(_read_text, _read_diff, changed_py)
     coll_hazards = _detect_collective_asymmetry_hazards(_read_text, _read_diff, changed_py)
     attr_consumers = _detect_changed_attribute_consumers(repo, tracked, _read_text, _read_diff, changed_py)
+    lock_asymmetry = _detect_thread_lock_asymmetry(tracked, _read_text, _read_diff, changed_py)
+    teardown_asymmetry = _detect_teardown_pairing_asymmetry(_read_text, _read_diff, changed_py)
+    resource_leaks = _detect_exception_resource_leaks(tracked, _read_text, _read_diff, changed_py)
 
     facts: dict[str, Any] = {}
     if import_cycles:
@@ -1165,4 +1784,10 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
         facts["collective_asymmetry_hazards"] = coll_hazards
     if attr_consumers:
         facts["changed_attribute_consumers"] = attr_consumers
+    if lock_asymmetry:
+        facts["thread_lock_asymmetry"] = lock_asymmetry
+    if teardown_asymmetry:
+        facts["teardown_pairing_asymmetry"] = teardown_asymmetry
+    if resource_leaks:
+        facts["exception_resource_leaks"] = resource_leaks
     return facts
