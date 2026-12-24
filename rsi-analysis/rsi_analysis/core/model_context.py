@@ -1,6 +1,9 @@
 """Pack source once on the wire; keep full evidence in controller state."""
 
+from __future__ import annotations
+
 import json
+import re
 
 from rsi_analysis.core.lifecycle import ALL_PHASES
 
@@ -29,6 +32,7 @@ RECORD_FIELDS = {
         "id", "question", "title", "resource", "configuration", "trigger", "observation", "impact",
         "initial_question", "initial_resource", "initial_configuration",
         "next_read", "next_step", "todo", "decision", "conclusion", "summary", "anchor", "reopen_reason")},
+    "anchor_line": {"type": "integer", "minimum": 1},
     "evidence": {"anyOf": [EVIDENCE_SCHEMA, CITATION_SCHEMA, {"type": "string"}]},
     "next_evidence": {**EVIDENCE_SCHEMA, "maxItems": 4},
     "boundaries": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
@@ -250,52 +254,67 @@ NATIVE_INVESTIGATION_TOOLS = [
     ),
     _fn_tool(
         "update_issue",
-        "Update an existing registered issue status (open, supported, refuted, or blocked).",
+        "Update an existing registered issue (flat parameters; controller auto-synthesizes call_chain from evidence).",
         {
-            "id": {"type": "string"},
+            "id": {"type": "string", "description": "Issue ID (auto-inherited if omitted while focused on an issue)."},
             "status": {"type": "string", "enum": ["open", "supported", "refuted", "blocked"]},
             "observation": {"type": "string"},
             "evidence": _EVIDENCE_LIST_PARAM,
             "decision": {"type": "string", "description": "Required for supported or refuted."},
+            "anchor_line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based line number inside cited evidence refuting the hypothesis (preferred over copying code into anchor).",
+            },
+            "anchor": {"type": "string", "description": "Optional fallback exact source line if anchor_line is omitted."},
             "attribution": {"type": "string", "enum": ["introduced_by_pr", "amplified_by_pr", "pre_existing"]},
             "explains_symptom": {"type": "string"},
             "next_read": {"type": "string", "description": "Required when keeping status open."},
-            "anchor": {"type": "string", "description": "Exact executable source line refuting the hypothesis (required for refuted)."},
+            "countercheck_outcome": {"type": "string", "enum": ["refutes", "does_not_refute", "unresolved"]},
+            "countercheck_reason": {"type": "string"},
+            "countercheck_evidence": _EVIDENCE_LIST_PARAM,
+            "blocker_kind": {"type": "string", "enum": ["missing_source", "missing_configuration", "runtime_evidence"]},
+            "blocker_missing": {"type": "string"},
+            "blocker_next_action": {"type": "string"},
             "resource": {"type": "string"},
             "configuration": {"type": "string"},
             "question": {"type": "string"},
             "phase": {"type": "string", "enum": list(ALL_PHASES)},
             "handoff_phase": {"type": "string", "enum": list(ALL_PHASES)},
-            "countercheck": {"type": "object"},
-            "blocker": {"type": "object"},
-            "call_chain": {"type": "object"},
             "repair": {"type": "string"},
             "reopen_reason": {"type": "string"},
-            "verification_hint": {"type": "object"},
+            "verification_hint": VERIFICATION_HINT_SCHEMA,
         },
-        required=["id", "status", "evidence"],
+        required=["id"],
     ),
     _fn_tool(
         "update_coverage",
-        "Update investigation coverage status for a lifecycle phase.",
+        "Update investigation coverage status for a lifecycle phase (phase auto-inherited when focused on that phase).",
         {
             "phase": {"type": "string", "enum": list(ALL_PHASES)},
             "status": {"type": "string", "enum": ["open", "checked", "not_applicable", "blocked"]},
             "observation": {"type": "string"},
             "evidence": _EVIDENCE_LIST_PARAM,
             "next_read": {"type": "string"},
-            "blocker": {"type": "object"},
+            "blocker_kind": {"type": "string", "enum": ["missing_source", "missing_configuration", "runtime_evidence"]},
+            "blocker_missing": {"type": "string"},
+            "blocker_next_action": {"type": "string"},
             "boundaries": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
             "observed_modes": {"type": "array", "items": {"type": "string"}},
         },
-        required=["phase", "status", "observation"],
+        required=["status", "observation"],
     ),
     _fn_tool(
         "finish_review",
-        "Submit final coverage review once all phases and issues are settled.",
+        "Complete the investigation once all phases and issues are settled (controller auto-assembles phase summaries if coverage_review is omitted).",
         {
             "coverage_review": {"type": "array", "items": {"type": "object"}},
             "symptom_resolution": {"type": "string"},
+            "dismiss_pending_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Synthetic draft IDs (D<round>_*) confirmed redundant or superseded by registered issues.",
+            },
         },
     ),
 ]
@@ -363,14 +382,18 @@ def compact_messages(messages, max_history_turns=24):
         )
         all_turns.append((entry, value, is_repair))
 
-    # Smart truncation: keep last max_history_turns turns + all repair turns.
-    # For short conversations this is a no-op; for deep analyses it caps O(N²) growth.
+    # Smart truncation: keep last max_history_turns turns + all repair pairs (preserving
+    # atomic [assistant, user] pairs so two user turns are never adjacent on the wire).
     keep_from = max(0, len(all_turns) - max_history_turns)
-    history = [
-        (entry, value)
-        for i, (entry, value, is_repair) in enumerate(all_turns)
-        if i >= keep_from or is_repair
-    ]
+    if keep_from % 2 == 1 and keep_from > 0:
+        keep_from -= 1
+    keep_indices = set(range(keep_from, len(all_turns)))
+    for i, (_entry, _val, is_repair) in enumerate(all_turns):
+        if is_repair:
+            keep_indices.add(i)
+            if i > 0 and all_turns[i - 1][0].get("role") == "assistant":
+                keep_indices.add(i - 1)
+    history = [(all_turns[i][0], all_turns[i][1]) for i in sorted(keep_indices)]
     truncated = len(all_turns) - len(history)
     if truncated:
         stats["truncated_history_turns"] = truncated
@@ -427,3 +450,168 @@ def compact_messages(messages, max_history_turns=24):
     stats.update(sent_characters=sum(len(message["content"]) for message in packed),
                  included_source_characters=included_characters)
     return packed, stats
+
+
+_NATIVE_TOOL_GUIDE_BLOCK = """Native Tool Calling Protocol (strictly use tool_calls; never emit raw JSON prose in message content):
+- Batch up to 6 source inspection tool calls (`read_file`, `search_code`, `list_files`, `find_references`, `find_definitions`, `get_evidence`, `list_changes`, `read_change`, `analyze_static_facts`) alongside state update tool calls (`report_discovery`, `update_issue`, `update_coverage`) in the same turn.
+- Source tool parameter rules: `search_code(repo, query, prefix?)`, `list_files(repo, contains?, prefix?)`, `find_references(repo, symbol, prefix?)`, `find_definitions(repo, symbol, prefix?, read_matches=0|1|2)` (use `Scheduler.schedule`, never `'def schedule'`), `read_file(repo='target'|'upstream', path, start, end)` (never `repo='both'`), `get_evidence(read_id, start, end)` (no `repo` arg), `list_changes()` / `read_change(path, offset?)`, plus `get_analysis_methods`, `search_community_fixes`, `read_community_fix` when enabled.
+- Register new suspicions via `report_discovery(hypothesis, trigger, impact, evidence=['target:R3:20-25'], phase?, resource?)`.
+- Update issues via flat `update_issue(id, status, observation, evidence=['target:R3:20-25'], ...)`:
+  * NEVER hand-write `call_chain` — the controller deterministically assembles the 5-edge `call_chain` from your cited `evidence`!
+  * For `status='refuted'`, pass `decision` and integer `anchor_line` (e.g. `anchor_line=14`, a 1-based executable line number inside your cited `evidence`) instead of copying raw code strings with quotes!
+  * For `status='supported'`, pass `decision`, `resource`, `attribution` (in PR diff mode), and `evidence` covering the trigger, broken contract, and consumer.
+  * For counterchecks or blockers, use flat fields `countercheck_outcome` (`'refutes'|'does_not_refute'|'unresolved'`), `countercheck_reason`, `countercheck_evidence`, or `blocker_kind` (`'missing_source'|'missing_configuration'|'runtime_evidence'`), `blocker_missing`, `blocker_next_action`."""
+
+
+def adapt_prompt_for_native_tools(system_content: str) -> str:
+    """Replace legacy monolithic-JSON output instructions/examples in converge.md with flat native tool rules."""
+    text = system_content.replace(
+        "Output one JSON object.",
+        "Invoke the provided native tools via tool_calls for all source reads, discoveries, updates, and completion (never emit raw JSON envelopes in assistant text).",
+    )
+    text = text.replace(
+        "Return one complete JSON object even when you submit updates and calls together. Avoid adding a\nsecond JSON object after the first.",
+        "You may emit multiple native tool calls in one turn (for example, source reads together with report_discovery / update_issue / update_coverage).",
+    )
+    text = re.sub(
+        r"Reply shape:\n.*?(?=\n- open:)",
+        _NATIVE_TOOL_GUIDE_BLOCK,
+        text,
+        count=1,
+        flags=re.DOTALL,
+    )
+    text = re.sub(
+        r'Coverage record:\n\{"phase":"scheduling".*?"evidence":\["upstream:R5:18-25"\]\}',
+        'Coverage update: call `update_coverage(phase="scheduling", status="checked", observation="说明正常路径、实际交接及异常分支分别检查到什么", evidence=["upstream:R5:18-25"])` (phase is optional when focused on that phase).',
+        text,
+        count=1,
+        flags=re.DOTALL,
+    )
+    text = re.sub(
+        r'submit:\n\{"finish":\{"coverage_review":\[\{"phase":"ingress","observation":"[^"]*"\}\]\}\}\nInclude one review observation for each supplied phase, including blocked or excluded scope\.',
+        'call `finish_review()` (the controller auto-assembles final phase summaries from your accepted coverage records; if any synthetic pending draft ID like `D12_reply` was already superseded by your registered issues, pass `dismiss_pending_ids=["D12_reply"]`).',
+        text,
+        count=1,
+        flags=re.DOTALL,
+    )
+    return text
+
+
+def _action_to_wire_tool_pair(assistant_content: str, user_fb_content: str | None, turn_idx: int):
+    """Convert one historical [assistant_json, user_feedback] pair into OpenAI [assistant(tool_calls), tool*]."""
+    try:
+        parsed = json.loads(assistant_content)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    fb = {}
+    if isinstance(user_fb_content, str):
+        try:
+            loaded_fb = json.loads(user_fb_content)
+            if isinstance(loaded_fb, dict):
+                fb = loaded_fb
+        except (ValueError, TypeError):
+            fb = {}
+
+    tool_calls = []
+    tool_results = []
+    results_list = fb.get("results") if isinstance(fb.get("results"), list) else []
+
+    raw_calls = parsed.get("calls") if isinstance(parsed.get("calls"), list) else []
+    for idx, c in enumerate(raw_calls):
+        if not isinstance(c, dict) or not isinstance(c.get("tool"), str):
+            continue
+        cid = f"call_{turn_idx}_{len(tool_calls)}"
+        tool_calls.append({
+            "id": cid,
+            "type": "function",
+            "function": {"name": c["tool"], "arguments": compact_json(c.get("args") or {})},
+        })
+        res_payload = results_list[idx] if idx < len(results_list) else {"ok": True}
+        tool_results.append({"role": "tool", "tool_call_id": cid, "content": compact_json(res_payload)})
+
+    updates = parsed.get("updates") if isinstance(parsed.get("updates"), dict) else {}
+    for iss in (updates.get("issues") or []) if isinstance(updates.get("issues"), list) else []:
+        if not isinstance(iss, dict):
+            continue
+        cid = f"call_{turn_idx}_{len(tool_calls)}"
+        tname = "report_discovery" if "hypothesis" in iss else "update_issue"
+        # Strip nested call_chain from historical wire examples so in-context history stays 100% flat!
+        flat_iss = {k: v for k, v in iss.items() if k != "call_chain"}
+        if isinstance(flat_iss.get("repair"), dict):
+            flat_iss["repair"] = compact_json(flat_iss["repair"])
+        tool_calls.append({
+            "id": cid,
+            "type": "function",
+            "function": {"name": tname, "arguments": compact_json(flat_iss)},
+        })
+        tool_results.append({"role": "tool", "tool_call_id": cid, "content": '{"ok":true}'})
+
+    for cov in (updates.get("coverage") or []) if isinstance(updates.get("coverage"), list) else []:
+        if not isinstance(cov, dict):
+            continue
+        cid = f"call_{turn_idx}_{len(tool_calls)}"
+        tool_calls.append({
+            "id": cid,
+            "type": "function",
+            "function": {"name": "update_coverage", "arguments": compact_json(cov)},
+        })
+        tool_results.append({"role": "tool", "tool_call_id": cid, "content": '{"ok":true}'})
+
+    if "finish" in parsed:
+        cid = f"call_{turn_idx}_{len(tool_calls)}"
+        fin_val = parsed["finish"] if isinstance(parsed["finish"], dict) else {}
+        tool_calls.append({
+            "id": cid,
+            "type": "function",
+            "function": {"name": "finish_review", "arguments": compact_json(fin_val)},
+        })
+        tool_results.append({"role": "tool", "tool_call_id": cid, "content": '{"ok":true}'})
+
+    if not tool_calls:
+        return None
+
+    extra_fb = {k: v for k, v in fb.items() if k != "results" and v not in (None, [], {}, "")}
+    if extra_fb and tool_results:
+        last_res = json.loads(tool_results[-1]["content"])
+        if isinstance(last_res, dict):
+            last_res["controller_feedback"] = extra_fb
+            tool_results[-1]["content"] = compact_json(last_res)
+
+    return [{"role": "assistant", "content": None, "tool_calls": tool_calls}, *tool_results]
+
+
+def project_messages_to_native_tool_wire(messages: list[dict]) -> list[dict]:
+    """Project system prompt + historical [assistant_json, user_feedback] turns onto pure OpenAI tool_calls wire messages."""
+    if not messages:
+        return messages
+    projected = [dict(messages[0])]
+    if projected[0].get("role") == "system" and isinstance(projected[0].get("content"), str):
+        projected[0]["content"] = adapt_prompt_for_native_tools(projected[0]["content"])
+    if len(messages) == 1:
+        return projected
+    if len(messages) == 2:
+        projected.append(dict(messages[1]))
+        return projected
+
+    projected.append(dict(messages[1]))
+    i = 2
+    end_hist = len(messages) - 1
+    while i < end_hist:
+        cur = messages[i]
+        if cur.get("role") == "assistant":
+            nxt = messages[i + 1] if (i + 1 < end_hist and messages[i + 1].get("role") == "user") else None
+            converted = _action_to_wire_tool_pair(
+                cur.get("content", ""),
+                nxt.get("content") if nxt is not None else None,
+                turn_idx=i,
+            )
+            if converted is not None:
+                projected.extend(converted)
+                i += 2 if nxt is not None else 1
+                continue
+        projected.append(dict(cur))
+        i += 1
+    projected.append(dict(messages[-1]))
+    return projected

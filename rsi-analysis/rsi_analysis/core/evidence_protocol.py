@@ -219,6 +219,47 @@ def normalize_record(sources, value):
                     "edge": edge_name,
                     "evidence": edge["evidence"],
                 })
+    # Resolve integer `anchor_line` (or bare `"L<N>"` / `"line <N>"` anchor) deterministically
+    # from cited `evidence` windows so models never need to copy-paste raw code strings with quotes!
+    raw_anchor_line = raw.pop("anchor_line", None)
+    if raw_anchor_line is None and isinstance(raw.get("anchor"), str):
+        m_line_ref = re.fullmatch(r"(?:line\s+|L)?(\d+)", raw["anchor"].strip(), re.I)
+        if m_line_ref:
+            raw_anchor_line = int(m_line_ref.group(1))
+            raw.pop("anchor", None)
+    if raw_anchor_line is not None and raw.get("status") == "refuted" and not raw.get("anchor"):
+        line_no = None
+        if isinstance(raw_anchor_line, int):
+            line_no = raw_anchor_line
+        elif isinstance(raw_anchor_line, str) and raw_anchor_line.strip().isdigit():
+            line_no = int(raw_anchor_line.strip())
+        if line_no is not None and isinstance(evidence, list):
+            for ref in evidence:
+                source = sources.cite(ref)
+                s_start, s_end = source["start"], source["end"]
+                if not (s_start <= line_no <= s_end):
+                    continue
+                src_lines = source["code"].splitlines()
+                exact = src_lines[line_no - s_start].strip() if (line_no - s_start) < len(src_lines) else ""
+                chosen = ""
+                if exact and not re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s)", exact):
+                    chosen = exact
+                else:
+                    # Scan nearby lines in the same cited window for the executable statement
+                    for offset in (1, 2, -1, 3, -2, 4, 5):
+                        cand_ln = line_no + offset
+                        if s_start <= cand_ln <= s_end and (cand_ln - s_start) < len(src_lines):
+                            cand_txt = src_lines[cand_ln - s_start].strip()
+                            if behavior_line(cand_txt) or (
+                                len(cand_txt) >= 3 and not re.match(r"^(#|//|/\*|(?:async\s+)?def\s|class\s)", cand_txt)
+                            ):
+                                chosen = cand_txt
+                                break
+                if chosen:
+                    raw["anchor"] = chosen
+                    repairs.append({"kind": "anchor_from_line_number", "line": line_no, "anchor": chosen})
+                    break
+
     if raw.get("status") == "refuted" and not raw.get("anchor"):
         cc_reason = (raw.get("countercheck") or {}).get("reason") if isinstance(raw.get("countercheck"), dict) else None
         prose_sources = [

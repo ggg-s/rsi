@@ -337,6 +337,91 @@ class ModelContextTests(unittest.TestCase):
         parsed = decode_action(raw)
         self.assertIn('todo: need cann update in 8.5.0', parsed["updates"]["issues"][0]["observation"])
 
+    def test_native_transport_retries_once_when_gateway_bypasses_tool_calls_with_broken_prose(self):
+        from rsi_analysis.core.convergence import decode_action
+
+        client = ChatModel("https://api.deepseek.com/chat/completions", "deepseek-chat", "k")
+        broken_prose = {"choices": [{"message": {"content": "好的，我将更新覆盖度但忘记输出 JSON"}}], "usage": {"prompt_tokens": 10}}
+        valid_tool_call = {
+            "choices": [{
+                "message": {
+                    "content": None,
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": "update_coverage",
+                            "arguments": '{"phase":"scheduling","status":"checked","observation":"ok","evidence":["target:R1:1-4"]}',
+                        },
+                    }],
+                }
+            }],
+            "usage": {"prompt_tokens": 15},
+        }
+        with patch.object(
+            client.opener,
+            "open",
+            side_effect=[
+                io.BytesIO(json.dumps(broken_prose).encode()),
+                io.BytesIO(json.dumps(valid_tool_call).encode()),
+            ],
+        ) as send:
+            raw = client.respond(self.messages({"work_item": {"kind": "phase", "id": "scheduling"}}))
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(client.usage_totals["prompt_tokens"], 25)
+        parsed = decode_action(raw)
+        self.assertEqual(parsed["updates"]["coverage"][0]["phase"], "scheduling")
+
+    def test_native_wire_projects_converge_prompt_and_history_into_pure_openai_tool_calls(self):
+        from rsi_analysis.paths_util import RESOURCES_DIR
+        from rsi_analysis.core.model_context import NATIVE_INVESTIGATION_TOOLS, project_messages_to_native_tool_wire
+
+        converge_md = (RESOURCES_DIR / "converge.md").read_text(encoding="utf-8")
+        hist_assistant = json.dumps({
+            "calls": [{"tool": "read_file", "args": {"repo": "target", "path": "a.py", "start": 1, "end": 10}}],
+            "updates": {
+                "issues": [{
+                    "id": "I1",
+                    "status": "supported",
+                    "decision": "bug",
+                    "evidence": ["target:R1:1-4"],
+                    "call_chain": {"edges": {"activation": {"anchor": "x"}}},
+                }],
+                "coverage": [{"phase": "ingress", "status": "checked", "observation": "ok", "evidence": ["target:R1:1-4"]}],
+            },
+        })
+        hist_user_fb = json.dumps({
+            "results": [{"tool": "read_file", "result": {"read_id": "target:R1", "lines": ["1 | x = 1"]}}],
+            "progress_hint": "keep going",
+        })
+        msgs = [
+            {"role": "system", "content": converge_md},
+            {"role": "user", "content": '{"scope":"target_snapshot"}'},
+            {"role": "assistant", "content": hist_assistant},
+            {"role": "user", "content": hist_user_fb},
+            {"role": "user", "content": '{"work_item":{"kind":"phase","id":"scheduling"}}'},
+        ]
+        projected = project_messages_to_native_tool_wire(msgs)
+        # 1. System prompt no longer instructs raw monolithic JSON or nested call_chain examples
+        sys_txt = projected[0]["content"]
+        self.assertNotIn("Output one JSON object.", sys_txt)
+        self.assertNotIn("Reply shape:", sys_txt)
+        self.assertIn("Native Tool Calling Protocol", sys_txt)
+        self.assertIn("anchor_line", sys_txt)
+        # 2. Historical assistant message is pure OpenAI tool_calls (content=None, no call_chain nesting)
+        asst_msgs = [m for m in projected if m["role"] == "assistant"]
+        self.assertEqual(len(asst_msgs), 1)
+        self.assertIsNone(asst_msgs[0]["content"])
+        tc = asst_msgs[0]["tool_calls"]
+        self.assertEqual([c["function"]["name"] for c in tc], ["read_file", "update_issue", "update_coverage"])
+        self.assertNotIn("call_chain", json.loads(tc[1]["function"]["arguments"]))
+        # 3. Every tool_call_id has a matching role="tool" message right after assistant
+        tool_msgs = [m for m in projected if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in tool_msgs], [c["id"] for c in tc])
+        # 4. Native update_issue schema itself omits nested call_chain and exposes integer anchor_line
+        upd_schema = next(t["function"]["parameters"] for t in NATIVE_INVESTIGATION_TOOLS if t["function"]["name"] == "update_issue")
+        self.assertNotIn("call_chain", upd_schema["properties"])
+        self.assertEqual(upd_schema["properties"]["anchor_line"]["type"], "integer")
+
 
 
 

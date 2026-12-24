@@ -121,6 +121,7 @@ class WorkRotation:
 
 
 _THINK_BLOCK_RE = re.compile(r"^(?:\s*<think>.*?</think>\s*)+", re.DOTALL | re.IGNORECASE)
+_ORPHAN_THINK_CLOSE_RE = re.compile(r"^[\s\S]*?</think>\s*(?=\{|\[|```|<)", re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:[a-zA-Z0-9_-]*)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
 _COMMENTARY_KEYS = frozenset({"thought", "thinking", "reasoning", "analysis", "note", "notes", "comment", "coverage_note"})
 _NATIVE_SOURCE_TOOLS_SET = frozenset({
@@ -267,6 +268,11 @@ def _repair_malformed_json_text(text: str) -> str:
                 stack.pop()
                 expecting_key.pop()
                 out.append("}")
+                if stack and stack[-1] == "[" and nxt < n and stripped[nxt] == "{":
+                    out.append(",")
+                elif stack and stack[-1] == "{" and nxt < n and _looks_like_key_colon(stripped, nxt):
+                    expecting_key[-1] = True
+                    out.append(",")
             elif stack and stack[-1] == "[":
                 probe = nxt
                 while probe < n and stripped[probe] in " \t\r\n}":
@@ -291,6 +297,9 @@ def _repair_malformed_json_text(text: str) -> str:
                 stack.pop()
                 expecting_key.pop()
                 out.append("]")
+                if stack and stack[-1] == "{" and nxt < n and _looks_like_key_colon(stripped, nxt):
+                    expecting_key[-1] = True
+                    out.append(",")
             elif stack and stack[-1] == "{":
                 ac = _skip_json_ws(stripped, nxt + 1) if (nxt < n and stripped[nxt] == ",") else -1
                 if ac >= 0 and _looks_like_key_colon(stripped, ac):
@@ -321,6 +330,8 @@ def _repair_malformed_json_text(text: str) -> str:
 def _unwrap_json_envelope(text):
     """Strip harmless <think> blocks and markdown fences; extract a unique fenced JSON block if wrapped in brief commentary."""
     rest = _THINK_BLOCK_RE.sub("", text or "").strip()
+    if "</think>" in rest[:4000].lower() and not rest.startswith(("{", "[")):
+        rest = _ORPHAN_THINK_CLOSE_RE.sub("", rest, count=1).strip()
     if not rest:
         return ""
     full = _FENCED_JSON_RE.fullmatch(rest)
@@ -467,11 +478,11 @@ def _normalize_decoded_part(part):
 
 
 def _classify_is_issue_record(rec: dict) -> bool:
+    if rec.get("status") in ("checked", "not_applicable"):
+        return False
     if any(k in rec for k in ("id", "hypothesis", "question", "title", "attribution", "call_chain", "anchor")):
         return True
     if rec.get("status") in ("supported", "refuted"):
-        return True
-    if "phase" in rec and rec.get("phase") not in ALL_PHASES:
         return True
     return False
 
@@ -663,9 +674,32 @@ def _lift_or_inherit_evidence(raw, previous):
         raw["evidence"] = collected[:16]
 
 
+def _expand_flat_nested_helpers(raw: dict) -> None:
+    """Assemble flat scalar `countercheck_*` and `blocker_*` tool parameters into canonical objects."""
+    cc_outcome = raw.pop("countercheck_outcome", None)
+    cc_reason = raw.pop("countercheck_reason", None)
+    cc_ev = raw.pop("countercheck_evidence", None)
+    if "countercheck" not in raw and isinstance(cc_outcome, str) and cc_outcome.strip():
+        raw["countercheck"] = {
+            "outcome": cc_outcome.strip(),
+            "reason": cc_reason or raw.get("decision") or raw.get("observation") or "Verified in cited source",
+            "evidence": cc_ev if cc_ev not in (None, "", []) else raw.get("evidence"),
+        }
+    blk_kind = raw.pop("blocker_kind", None)
+    blk_missing = raw.pop("blocker_missing", None)
+    blk_next = raw.pop("blocker_next_action", None)
+    if "blocker" not in raw and isinstance(blk_kind, str) and blk_kind.strip():
+        raw["blocker"] = {
+            "kind": blk_kind.strip(),
+            "missing": blk_missing or raw.get("observation") or "External runtime/source dependency",
+            **({"next_action": blk_next} if isinstance(blk_next, str) and blk_next.strip() else {}),
+        }
+
+
 def prepare_issue(raw, focus, issues, active_phases):
     """Expand only a discovery or fields already bound to a known issue."""
     raw = dict(raw)
+    _expand_flat_nested_helpers(raw)
     previous = issues.get(raw.get("id"), {})
     unbound = bool(previous.get("resource_pending"))
     phase = (focus["id"] if focus["kind"] == "phase" else
@@ -795,8 +829,15 @@ def _synthesize_call_chain_from_evidence(row: dict) -> dict:
             fallback_anchors.append((cit, fallback))
     usable = anchors or fallback_anchors
     if not usable:
+        usable = [
+            (cit, ln)
+            for cit in row.get("evidence") or []
+            for ln in (s.strip() for s in str(cit.get("code") or "").splitlines())
+            if ln and not ln.startswith(("#", "//"))
+        ]
+    if not usable:
         raise ValueError(
-            "Supported issue evidence must include at least one executable behavior line (not only comments/declarations)"
+            "Supported issue evidence must include at least one source line (not only empty/comment lines)"
         )
     edges = {}
     n_edges = len(CALL_CHAIN_EDGES)
@@ -1525,7 +1566,75 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                 "reads": {name: [[rid, row["path"], row["start"], row["end"]] for rid, row in repo.reads.items()]
                           for name, repo in repositories.items()}})
 
+    def _prune_superseded_update_errors():
+        """Garbage-collect stale format/phase rejections already superseded by accepted ledger state."""
+        for owner, pending in item_feedback.items():
+            errs = pending.get("update_errors")
+            if not errs:
+                continue
+            kept = []
+            owner_phase = owner.partition(":")[2] if owner.startswith("phase:") else ""
+            for entry in errs:
+                ekind = entry.get("kind")
+                eid = entry.get("id")
+                eerr = str(entry.get("error") or "")
+                if ekind == "coverage":
+                    # 1. Exact phase later accepted as checked / not_applicable
+                    if isinstance(eid, str) and eid in coverage and coverage[eid].get("status") in ("checked", "not_applicable"):
+                        continue
+                    # 2. PRDIFF-03: missing/invalid phase (`id=None` or non-phase typo) recorded while
+                    #    working on `phase:<P>`, and `<P>` is now accepted as checked / not_applicable.
+                    #    (Preserves foreign-shard phase claims where `eid in ALL_PHASES` and `eid != owner_phase`.)
+                    if (
+                        owner_phase
+                        and coverage.get(owner_phase, {}).get("status") in ("checked", "not_applicable")
+                        and (eid in (None, "", owner_phase) or eid not in ALL_PHASES)
+                    ):
+                        continue
+                elif ekind == "issues":
+                    # If the issue ID is already decided (`supported` / `refuted` / `blocked`) and the error was not
+                    # an unaccepted scope/reopen/countercheck dispute, it is stale.
+                    if (
+                        isinstance(eid, str)
+                        and eid in issues
+                        and issues[eid].get("status") in ("supported", "refuted", "blocked")
+                        and not any(tok in eerr for tok in ("changed original scope", "Reopening a decided", "countercheck"))
+                    ):
+                        continue
+                    # 2. Synthetic draft placeholder (`D<round>_<idx>` / `D<round>_reply`):
+                    #    - If recorded under `issue:<X>` and `<X>` has now been decided, or
+                    #    - If its embedded `"id"` or `"hypothesis"` / `"question"` matches an already-registered
+                    #      decided issue in `issues`, garbage-collect the superseded draft!
+                    if isinstance(eid, str) and re.fullmatch(r"D\d+_(?:\d+|reply)", eid) and eid not in issues:
+                        owner_iss = owner.partition(":")[2] if owner.startswith("issue:") else ""
+                        if owner_iss and issues.get(owner_iss, {}).get("status") in ("supported", "refuted", "blocked"):
+                            continue
+                        rec_obj = entry.get("record")
+                        rec_text = json.dumps(rec_obj, ensure_ascii=False) if isinstance(rec_obj, dict) else str(rec_obj or "")
+                        embedded_ids = [
+                            m.group(1)
+                            for m in re.finditer(r'"id"\s*:\s*"([A-Za-z][A-Za-z0-9_-]{0,31})"', rec_text)
+                        ]
+                        if any(
+                            mid in issues and issues[mid].get("status") in ("supported", "refuted", "blocked")
+                            for mid in embedded_ids
+                        ):
+                            continue
+                        m_hyp = re.search(r'"(?:hypothesis|question)"\s*:\s*"([^"]{18,160})', rec_text)
+                        if m_hyp:
+                            needle = m_hyp.group(1).strip().lower()
+                            if any(
+                                needle[:24] in str(iss_row.get("question") or "").lower()
+                                or needle[:24] in str(iss_row.get("initial_question") or "").lower()
+                                for iss_row in issues.values()
+                                if iss_row.get("status") in ("supported", "refuted", "blocked")
+                            ):
+                                continue
+                kept.append(entry)
+            pending["update_errors"] = kept
+
     def result(status, review=None, reason=None):
+        _prune_superseded_update_errors()
         counts = Counter(row["status"] for row in issues.values())
         rows = [coverage.get(phase, {"phase": phase, "status": "unexamined"}) for phase in active_phases]
         incomplete = (any(row["status"] in ("blocked", "open", "unexamined") for row in rows)
@@ -1585,15 +1694,44 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
         return False
 
     def pending_issues():
+        _prune_superseded_update_errors()
         return [entry for pending in item_feedback.values() for entry in pending.get("update_errors", [])
                 if entry.get("kind") == "issues"]
 
+    def all_pending_corrections():
+        _prune_superseded_update_errors()
+        return [
+            {"work_item": owner, **entry}
+            for owner, pending in item_feedback.items()
+            for entry in pending.get("update_errors", [])
+        ]
+
     def clear_correction(field, key):
         # A valid correction can be submitted from another work item.
-        for pending in (feedback, *item_feedback.values()):
-            if "update_errors" in pending:
-                pending["update_errors"] = [entry for entry in pending["update_errors"]
-                    if not (entry.get("kind") == field and entry.get("id") == key)]
+        # For coverage updates, also clear any prior `id=None` / invalid-phase rejections
+        # stored under `phase:<key>` (PRDIFF-03) without erasing foreign-shard phase errors.
+        buckets = [("current", feedback), *item_feedback.items()]
+        for owner, pending in buckets:
+            if "update_errors" not in pending:
+                continue
+            is_same_phase_owner = owner == f"phase:{key}" or (
+                owner == "current" and focus.get("kind") == "phase" and focus.get("id") == key
+            )
+            pending["update_errors"] = [
+                entry
+                for entry in pending["update_errors"]
+                if not (
+                    entry.get("kind") == field
+                    and (
+                        entry.get("id") == key
+                        or (
+                            field == "coverage"
+                            and is_same_phase_owner
+                            and (entry.get("id") in (None, "") or entry.get("id") not in ALL_PHASES)
+                        )
+                    )
+                )
+            ]
 
     def complete(arguments):
         # Rejected submissions are never decisions. Leave unresolved corrections in
@@ -1763,17 +1901,21 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                               for rid, window in repo.reads.items()],
             "work_observations": observations.get(memory_key, []),
             "recent_inspections": list(recent_inspections)}
-        if focus["kind"] == "coverage_review" and pending_issues():
-            pending_list = pending_issues()
+        if focus["kind"] == "coverage_review" and all_pending_corrections():
+            pending_list = all_pending_corrections()
             payload["pending_corrections"] = pending_list
-            pending_ids = [entry.get("id") for entry in pending_list if entry.get("id")]
+            pending_ids = [
+                entry.get("id") or entry.get("work_item")
+                for entry in pending_list
+                if entry.get("id") or entry.get("work_item")
+            ]
             if pending_ids:
                 focus = {
                     **focus,
                     "instruction": (
                         focus["instruction"]
-                        + f" Resolve pending_corrections {pending_ids} by resubmitting each affected issue "
-                        f"with its exact correction id (e.g. {pending_ids[0]}) before or together with finish, "
+                        + f" Resolve pending_corrections {pending_ids} by resubmitting each affected issue or phase coverage "
+                        f"with its exact correction id/phase (e.g. {pending_ids[0]}) before or together with finish, "
                         "otherwise review_status will remain partial."
                     ),
                 }
@@ -1930,6 +2072,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     fallback_id = f"D{total_calls}_{index + 1}"
                     try:
                         if field == "issues" and isinstance(raw, dict):
+                            if (
+                                not discovery
+                                and raw.get("id") in (None, "")
+                                and focus["kind"] == "issue"
+                                and focus.get("id") in issues
+                            ):
+                                raw = {**raw, "id": focus["id"]}
                             if discovery and not raw.get("id"):
                                 # Stable across retries, independent of ordering or worker rotation.
                                 digest = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
@@ -1946,6 +2095,15 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                 raise ValueError("Use a new discovery ID or update the existing issue by status")
                         elif field == "coverage" and isinstance(raw, dict):
                             raw = dict(raw)
+                            _expand_flat_nested_helpers(raw)
+                            if (
+                                raw.get("phase") in (None, "")
+                                and focus["kind"] == "phase"
+                                and focus.get("id") in active_phases
+                            ):
+                                raw["phase"] = focus["id"]
+                            if raw.get("status") in (None, "") and isinstance(raw.get("blocker"), dict):
+                                raw["status"] = "blocked"
                             _lift_or_inherit_evidence(raw, coverage.get(raw.get("phase"), {}))
                         row = checked_record(
                             sources, raw, issue=field == "issues",
@@ -2065,6 +2223,8 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                                 previous_id = fallback_id
                             recovery_log.append({"round": total_calls, "id": previous_id,
                                                  "record": original, "error": str(error)})
+                        elif field == "coverage" and previous_id in (None, "") and focus["kind"] == "phase" and focus.get("id"):
+                            previous_id = focus["id"]
                         feedback["update_errors"] = [entry for entry in feedback["update_errors"]
                             if not (entry.get("kind") == field and entry.get("id") == previous_id)]
                         feedback["update_errors"].append({"id": previous_id, "kind": field,
@@ -2153,24 +2313,34 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         "without calls once all items are decided."
                     )
                 else:
+                    if isinstance(action["finish"], dict) and isinstance(action["finish"].get("dismiss_pending_ids"), list):
+                        for did in action["finish"]["dismiss_pending_ids"]:
+                            if isinstance(did, str) and re.fullmatch(r"D\d+_(?:\d+|reply)", did.strip()) and did.strip() not in issues:
+                                clear_correction("issues", did.strip())
                     near_timeout = max_seconds is not None and (time.monotonic() - started) >= max_seconds * 0.85
                     has_remaining_budget = (call_limit is None or calls < call_limit) and not near_timeout
                     unresolved_pending = [
-                        entry for entry in pending_issues()
-                        if entry.get("id") and entry.get("id") not in issues
+                        entry for entry in all_pending_corrections()
+                        if (
+                            (entry.get("kind") == "issues" and entry.get("id") and entry.get("id") not in issues)
+                            or (
+                                entry.get("kind") == "coverage"
+                                and (entry.get("id") in (None, "") or entry.get("id") in active_phases)
+                            )
+                        )
                     ]
                     if (
                         focus["kind"] == "coverage_review"
                         and unresolved_pending
                         and has_remaining_budget
-                        and item_repair_counts["coverage_review:pending_gate"] < 1
+                        and item_repair_counts["coverage_review:pending_gate"] < 2
                     ):
                         item_repair_counts["coverage_review:pending_gate"] += 1
-                        pend_ids = [entry["id"] for entry in unresolved_pending]
+                        pend_ids = [entry.get("id") or entry.get("work_item") for entry in unresolved_pending]
                         raise ValueError(
                             f"Continue investigation. Unresolved pending_corrections {pend_ids} must be flushed "
-                            f"before finishing: resubmit each valid finding using id={pend_ids[0]!r} (including "
-                            "phase, question, status, observation, and evidence), or mark a discarded draft as "
+                            f"before finishing: resubmit each valid finding/coverage using id/phase={pend_ids[0]!r} "
+                            "(including phase, question, status, observation, and evidence), or mark a discarded draft as "
                             "status='refuted' with source anchor and evidence."
                         )
                     review = complete(action["finish"])

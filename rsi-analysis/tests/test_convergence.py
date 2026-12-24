@@ -1407,3 +1407,162 @@ class ConvergenceTests(unittest.TestCase):
         self.assertEqual(by_id["I1"]["status"], "refuted")
         self.assertEqual(by_id["D6_reply"]["status"], "refuted")
         self.assertEqual(by_id["D6_reply"]["question"], "request.key cancellation guard")
+
+    def test_prdiff03_stale_null_coverage_error_and_omitted_context_ids_never_leave_partial_pending(self):
+        # Also verify orphan </think> + missing comma between adjacent containers (`}{` and `]"calls":`)
+        orphan_think_and_missing_commas = (
+            '推理结束，开始提交。</think>\n'
+            '{"updates":{"coverage":[{"phase":"ingress","status":"checked","observation":"ok","evidence":["target:R1:1-2"]}'
+            '{"phase":"scheduling","status":"checked","observation":"ok","evidence":["target:R1:1-2"]}]}"calls":[]}'
+        )
+        decoded = decode_action(orphan_think_and_missing_commas)
+        self.assertEqual([c["phase"] for c in decoded["updates"]["coverage"]], ["ingress", "scheduling"])
+
+        # End-to-end PRDIFF-03 scenario:
+        # 1) Focused on phase:ingress -> omit `phase` field -> auto-inherits `ingress` and succeeds immediately!
+        # 2) Focused on phase:scheduling -> first submit a bad phase typo `{"phase": "sched_typo", ...}` (creates a
+        #    coverage error under `phase:scheduling`), then submit valid `scheduling` coverage -> clears stale error!
+        # 3) Focused on issue:I1 -> omit `id` field -> auto-inherits `I1` (no zombie D<round>_1) and refutes cleanly!
+        # 4) Inject a legacy `id: None, kind: "coverage"` error into checkpoint under `phase:scheduling` and resume ->
+        #    `_prune_superseded_update_errors` purges it so `pending_corrections == []` and `review_status == "complete"`!
+        ckpt = self.root / "prdiff03.ckpt.json"
+        rest_checked = [
+            {
+                "phase": ph,
+                "status": "checked",
+                "boundaries": ["fixture route"],
+                "observation": "Read normal and cancelled paths",
+                "evidence": [self.citation],
+            }
+            for ph in LIFECYCLE_PHASES if ph not in ("ingress", "scheduling")
+        ]
+        finish = {"coverage_review": [{"phase": ph, "observation": "ok"} for ph in LIFECYCLE_PHASES]}
+        replies = [
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            # Focused on phase:ingress (assess): omit `phase` key completely! Also open I1.
+            {
+                "updates": {
+                    "coverage": [{"status": "checked", "observation": "ingress ok", "evidence": [self.citation]}],
+                    "issues": [self.issue("I1", "ingress", "open")],
+                }
+            },
+            # Focused on issue:I1: omit `id` key completely while refuting!
+            {
+                "updates": {
+                    "issues": [{
+                        "status": "refuted",
+                        "observation": "入口直接执行 return reject(request.key)",
+                        "evidence": [self.citation],
+                    }]
+                }
+            },
+            # Focused on phase:scheduling: first emit invalid phase typo (`Use a known lifecycle phase`)
+            {"updates": {"coverage": [{"phase": "bad_sched_name", "status": "checked", "observation": "typo", "evidence": [self.citation]}]}},
+            # Repair turn on phase:scheduling: submit valid scheduling + rest of phases
+            {
+                "updates": {
+                    "coverage": [
+                        {"phase": "scheduling", "status": "checked", "observation": "sched ok", "evidence": [self.citation]},
+                        *rest_checked,
+                    ]
+                }
+            },
+        ]
+        partial_rep, _ = self.run_agent(iter(replies), 5, checkpoint=ckpt)
+        self.assertEqual(partial_rep["pending_corrections"], [])
+        # Simulate a legacy PRDIFF-03 checkpoint that already persisted `id: null, kind: "coverage"` under `phase:scheduling`
+        saved_ckpt = json.loads(ckpt.read_text(encoding="utf-8"))
+        saved_ckpt.setdefault("item_feedback", {}).setdefault("phase:scheduling", {})["update_errors"] = [
+            {"id": None, "kind": "coverage", "record": {"status": "checked"}, "error": "Use a known lifecycle phase"}
+        ]
+        ckpt.write_text(json.dumps(saved_ckpt), encoding="utf-8")
+        final_rep, _ = self.run_agent(iter([{"finish": finish}]), 2, checkpoint=ckpt, resume=True)
+        self.assertEqual(final_rep["investigation_status"], "converged")
+        self.assertEqual(final_rep["review_status"], "complete")
+        self.assertEqual(final_rep["pending_corrections"], [])
+
+    def test_flat_anchor_line_flat_countercheck_blocker_auto_call_chain_and_superseded_draft_gc(self):
+        checked = [
+            {"phase": ph, "status": "checked", "observation": "phase ok", "evidence": ["target:R1:1-4"]}
+            for ph in LIFECYCLE_PHASES
+        ]
+        # Truncated discovery draft on Turn 2 (`D2_reply`) whose hypothesis is cleanly registered on Turn 3
+        # via `report_discovery` and refuted via integer `anchor_line=3` (no raw code quote!), plus a supported
+        # issue without `call_chain`, a blocked issue via flat `blocker_kind`, and empty `finish_review: {}`!
+        truncated_draft = '{"updates":{"issues":[{"hypothesis":"cancelled request still reaches submit","trigger":"cancel"'
+        unrelated_draft = '{"updates":{"issues":[{"hypothesis":"completely unrelated transient draft","trigger":"x"'
+        replies = [
+            {"calls": [{"tool": "read_file", "args": {"path": "engine.py", "start": 1, "end": 4}}]},
+            truncated_draft,
+            {
+                "report_discovery": [
+                    {
+                        "id": "I_ref",
+                        "hypothesis": "cancelled request still reaches submit",
+                        "trigger": "cancel",
+                        "impact": "double submit",
+                        "evidence": ["target:R1:1-4"],
+                    },
+                    {
+                        "id": "I_sup",
+                        "hypothesis": "uncancelled request calls submit without quota check",
+                        "trigger": "normal",
+                        "impact": "unbounded submit",
+                        "resource": "request.key",
+                        "evidence": ["target:R1:1-4"],
+                    },
+                    {
+                        "id": "I_blk",
+                        "hypothesis": "external reject callback timing",
+                        "trigger": "cancel",
+                        "impact": "latency",
+                        "evidence": ["target:R1:1-4"],
+                    },
+                ],
+                "updates": {"coverage": checked},
+            },
+            {
+                "update_issue": [
+                    # 1) Refuted using pure integer `anchor_line=3` + flat `countercheck_*` (zero nested objects or code quotes!)
+                    {
+                        "id": "I_ref",
+                        "status": "refuted",
+                        "decision": "Line 3 returns early on cancelled requests.",
+                        "anchor_line": 3,
+                        "countercheck_outcome": "refutes",
+                        "countercheck_reason": "Early return guards submit",
+                        "evidence": ["target:R1:2-4"],
+                    },
+                    # 2) Supported without `call_chain` -> auto-assembled 5-edge closed call_chain!
+                    {
+                        "id": "I_sup",
+                        "status": "supported",
+                        "decision": "Line 4 invokes submit(request.key) unconditionally.",
+                        "evidence": ["target:R1:1-4"],
+                    },
+                    # 3) Blocked using flat `blocker_kind` + `blocker_missing` (status omitted -> inferred `blocked`!)
+                    {
+                        "id": "I_blk",
+                        "blocker_kind": "missing_source",
+                        "blocker_missing": "External reject() implementation",
+                        "blocker_next_action": "Inspect external package",
+                        "evidence": ["target:R1:2-3"],
+                    },
+                ]
+            },
+            unrelated_draft,
+            # Empty finish_review + dismiss_pending_ids for the obsolete `D5_reply` draft!
+            {"finish_review": {"dismiss_pending_ids": ["D5_reply"]}},
+        ]
+        rep, _ = self.run_agent(iter(replies), 10)
+        self.assertEqual(rep["investigation_status"], "converged")
+        self.assertEqual(rep["pending_corrections"], [])
+        self.assertEqual(len(rep["final_coverage_review"]), len(LIFECYCLE_PHASES))
+        by_id = {r["id"]: r for r in rep["issues"]}
+        self.assertEqual(by_id["I_ref"]["status"], "refuted")
+        self.assertEqual(by_id["I_ref"]["anchor"], "return reject(request.key)")
+        self.assertEqual(by_id["I_sup"]["status"], "supported")
+        self.assertEqual(by_id["I_sup"]["call_chain"]["status"], "closed")
+        self.assertEqual(len(by_id["I_sup"]["call_chain"]["edges"]), 5)
+        self.assertEqual(by_id["I_blk"]["status"], "blocked")
+        self.assertEqual(by_id["I_blk"]["blocker"]["kind"], "missing_source")

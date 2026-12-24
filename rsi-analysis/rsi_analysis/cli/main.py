@@ -51,6 +51,7 @@ from rsi_analysis.core.model_context import (
     NATIVE_INVESTIGATION_TOOLS,
     NATIVE_SOURCE_TOOL_NAMES,
     compact_messages,
+    project_messages_to_native_tool_wire,
 )
 from rsi_analysis.inputs.paths import contract_leads, initial_reads, lifecycle_hints, plan_paths, scenario_leads, symptom_leads, topology_leads
 from rsi_analysis.inputs.pr_input import build_pr_verdict, fetch_pr_checkout, parse_pr_spec
@@ -189,6 +190,99 @@ class ChatModel:
         self.usage_totals = {}
         self.last_context_stats = {}
 
+    @staticmethod
+    def _normalize_native_tool_calls(raw_tool_calls):
+        raw_actions = []
+        merged_calls = []
+        merged_issues = []
+        merged_coverage = []
+        merged_finish = None
+        has_finish = False
+        decoder = json.JSONDecoder()
+
+        def _parse_args_obj(raw_args):
+            if isinstance(raw_args, dict):
+                return raw_args
+            if not isinstance(raw_args, str):
+                raise ValueError("Native function arguments must be a JSON object or string")
+            text = raw_args.strip()
+            if not text:
+                return {}
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                try:
+                    parsed, end = decoder.raw_decode(text)
+                    tail = text[end:].strip()
+                    if tail and tail.strip("}], \t\r\n"):
+                        raise ValueError("Native function arguments contained invalid trailing JSON")
+                except ValueError:
+                    from rsi_analysis.core.convergence import _repair_malformed_json_text
+                    repaired = _repair_malformed_json_text(text)
+                    if repaired == text:
+                        raise
+                    parsed = json.loads(repaired)
+            if not isinstance(parsed, dict):
+                raise ValueError("Native function arguments must be a JSON object or string")
+            return parsed
+
+        for call in items(raw_tool_calls, "native tool calls", minimum=1, maximum=20):
+            if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                raise ValueError("Native tool calls need a function object")
+            call_type = call.get("type")
+            if call_type not in ("function", None, ""):
+                raise ValueError(f"Use native investigation tools or investigation_step (got type={call_type!r})")
+            function = call.get("function", {})
+            raw_name = str(function.get("name") or "").strip()
+            fname = raw_name.split(".")[-1].split(":")[-1]
+            arguments = function.get("arguments")
+            if fname == "investigation_step":
+                # Preserve truncated arguments for the same controller repair path as textual replies.
+                if isinstance(arguments, dict):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                if not isinstance(arguments, str):
+                    raise ValueError("Native function arguments must be a JSON object or string")
+                raw_actions.append(arguments)
+                continue
+            if fname in NATIVE_SOURCE_TOOL_NAMES:
+                merged_calls.append({"tool": fname, "args": _parse_args_obj(arguments)})
+                continue
+            if fname in ("report_discovery", "update_issue"):
+                merged_issues.append(_parse_args_obj(arguments))
+                continue
+            if fname == "update_coverage":
+                merged_coverage.append(_parse_args_obj(arguments))
+                continue
+            if fname == "finish_review":
+                merged_finish = _parse_args_obj(arguments)
+                has_finish = True
+                continue
+            if fname == "calls":
+                parsed_calls = _parse_args_obj(arguments)
+                call_list = parsed_calls.get("calls") if isinstance(parsed_calls.get("calls"), list) else None
+                if call_list is not None:
+                    merged_calls.extend(call_list)
+                    continue
+            raise ValueError(
+                f"Use native investigation tools or investigation_step (unknown tool: {raw_name!r}, type={call_type!r})"
+            )
+
+        envelope = {}
+        updates = {}
+        if merged_issues:
+            updates["issues"] = merged_issues
+        if merged_coverage:
+            updates["coverage"] = merged_coverage
+        if updates:
+            envelope["updates"] = updates
+        if merged_calls:
+            envelope["calls"] = merged_calls
+        if has_finish:
+            envelope["finish"] = merged_finish
+        if envelope:
+            raw_actions.append(json.dumps(envelope, ensure_ascii=False))
+        return "\n".join(raw_actions)
+
     def respond(self, messages):
         messages, self.last_context_stats = compact_messages(messages)
         self.last_usage = {}
@@ -197,10 +291,14 @@ class ChatModel:
             body["reasoning_effort"] = self.reasoning_effort
         native = self.native_investigation and "included_source_characters" in self.last_context_stats
         if native:
-            messages[0] = {**messages[0], "content": messages[0]["content"] +
-                "\nTransport: use the native tools directly via tool_calls (never emit raw JSON prose in message content). Call read_file/search_code/list_files/find_references/find_definitions/get_evidence/list_changes/read_change/analyze_static_facts to inspect source (up to 6 source calls per turn), and call report_discovery/update_issue/update_coverage/finish_review to submit findings and state updates in the same turn. All original record and evidence checks still apply."}
+            messages = project_messages_to_native_tool_wire(messages)
+            body["messages"] = messages
             body.update(tools=NATIVE_INVESTIGATION_TOOLS, tool_choice=self.native_tool_choice)
-            self.last_context_stats["sent_characters"] = sum(len(message["content"]) for message in messages)
+            self.last_context_stats["sent_characters"] = sum(
+                (len(m["content"]) if isinstance(m.get("content"), str) else 0)
+                + (len(json.dumps(m["tool_calls"], ensure_ascii=False)) if m.get("tool_calls") else 0)
+                for m in messages
+            )
         elif self.json_object:
             body["response_format"] = {"type": "json_object"}
         payload = json.dumps(body).encode("utf-8")
@@ -263,6 +361,7 @@ class ChatModel:
                     time.sleep(1.5 * net_failures)
                     continue
                 raise ValueError("Model endpoint was unreachable or timed out") from error
+        req_body = body
         body = resp_body
         if len(body) > 2 * 1024 * 1024:
             raise ValueError("Model response exceeded 2 MiB")
@@ -281,102 +380,61 @@ class ChatModel:
             for key, value in self.last_usage.items():
                 self.usage_totals[key] = self.usage_totals.get(key, 0) + value
         if native and message.get("tool_calls"):
-            raw_actions = []
-            merged_calls = []
-            merged_issues = []
-            merged_coverage = []
-            merged_finish = None
-            has_finish = False
-            decoder = json.JSONDecoder()
-
-            def _parse_args_obj(raw_args):
-                if isinstance(raw_args, dict):
-                    return raw_args
-                if not isinstance(raw_args, str):
-                    raise ValueError("Native function arguments must be a JSON object or string")
-                text = raw_args.strip()
-                if not text:
-                    return {}
-                try:
-                    parsed = json.loads(text)
-                except ValueError:
-                    try:
-                        parsed, end = decoder.raw_decode(text)
-                        tail = text[end:].strip()
-                        if tail and tail.strip("}], \t\r\n"):
-                            raise ValueError("Native function arguments contained invalid trailing JSON")
-                    except ValueError:
-                        from rsi_analysis.core.convergence import _repair_malformed_json_text
-                        repaired = _repair_malformed_json_text(text)
-                        if repaired == text:
-                            raise
-                        parsed = json.loads(repaired)
-                if not isinstance(parsed, dict):
-                    raise ValueError("Native function arguments must be a JSON object or string")
-                return parsed
-
-            for call in items(message["tool_calls"], "native tool calls", minimum=1, maximum=20):
-                if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
-                    raise ValueError("Native tool calls need a function object")
-                call_type = call.get("type")
-                if call_type not in ("function", None, ""):
-                    raise ValueError(f"Use native investigation tools or investigation_step (got type={call_type!r})")
-                function = call.get("function", {})
-                raw_name = str(function.get("name") or "").strip()
-                fname = raw_name.split(".")[-1].split(":")[-1]
-                arguments = function.get("arguments")
-                if fname == "investigation_step":
-                    # Preserve truncated arguments for the same controller repair path as textual replies.
-                    if isinstance(arguments, dict):
-                        arguments = json.dumps(arguments, ensure_ascii=False)
-                    if not isinstance(arguments, str):
-                        raise ValueError("Native function arguments must be a JSON object or string")
-                    raw_actions.append(arguments)
-                    continue
-                if fname in NATIVE_SOURCE_TOOL_NAMES:
-                    merged_calls.append({"tool": fname, "args": _parse_args_obj(arguments)})
-                    continue
-                if fname in ("report_discovery", "update_issue"):
-                    merged_issues.append(_parse_args_obj(arguments))
-                    continue
-                if fname == "update_coverage":
-                    merged_coverage.append(_parse_args_obj(arguments))
-                    continue
-                if fname == "finish_review":
-                    merged_finish = _parse_args_obj(arguments)
-                    has_finish = True
-                    continue
-                if fname == "calls":
-                    parsed_calls = _parse_args_obj(arguments)
-                    call_list = parsed_calls.get("calls") if isinstance(parsed_calls.get("calls"), list) else None
-                    if call_list is not None:
-                        merged_calls.extend(call_list)
-                        continue
-                raise ValueError(
-                    f"Use native investigation tools or investigation_step (unknown tool: {raw_name!r}, type={call_type!r})"
-                )
-
-            envelope = {}
-            updates = {}
-            if merged_issues:
-                updates["issues"] = merged_issues
-            if merged_coverage:
-                updates["coverage"] = merged_coverage
-            if updates:
-                envelope["updates"] = updates
-            if merged_calls:
-                envelope["calls"] = merged_calls
-            if has_finish:
-                envelope["finish"] = merged_finish
-            if envelope:
-                raw_actions.append(json.dumps(envelope, ensure_ascii=False))
-            return "\n".join(raw_actions)
+            return self._normalize_native_tool_calls(message["tool_calls"])
         # JSON-mode providers can return blank content after successful transport.
         # Let the controller handle it with the same bounded retry as malformed JSON.
         if content is None or isinstance(content, str) and not content.strip():
             return ""
         if not isinstance(content, str):
             raise ValueError("Model endpoint did not return a text response")
+        # Transport-level enforcement: if native tools are active (`tool_choice` downgraded to "auto"
+        # by the gateway) and the model bypassed `tool_calls` with unparseable raw text/JSON,
+        # retry once at the transport boundary before polluting controller state or pending_corrections!
+        if native and self.max_retries >= 1:
+            from rsi_analysis.core.convergence import decode_action
+            try:
+                decode_action(content)
+            except ValueError as parse_err:
+                retry_msgs = [
+                    *req_body["messages"],
+                    {"role": "assistant", "content": content[:4000]},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Protocol error: your plain-text reply could not be parsed ({parse_err}). "
+                            "Invoke the native tools (read_file, report_discovery, update_issue, "
+                            "update_coverage, finish_review) via tool_calls instead of emitting raw text."
+                        ),
+                    },
+                ]
+                retry_body = {**req_body, "messages": retry_msgs}
+                retry_req = Request(
+                    self.url,
+                    data=json.dumps(retry_body).encode("utf-8"),
+                    headers=self.headers,
+                    method="POST",
+                )
+                try:
+                    with self.opener.open(retry_req, timeout=self.timeout) as retry_resp:
+                        retry_raw = retry_resp.read(2 * 1024 * 1024 + 1)
+                    if len(retry_raw) <= 2 * 1024 * 1024:
+                        retry_obj = json.loads(retry_raw)
+                        retry_msg = retry_obj["choices"][0]["message"]
+                        retry_usage = retry_obj.get("usage", {})
+                        if isinstance(retry_usage, dict):
+                            for k, v in retry_usage.items():
+                                if type(v) is int and v >= 0:
+                                    self.usage_totals[k] = self.usage_totals.get(k, 0) + v
+                        if isinstance(retry_msg, dict) and retry_msg.get("tool_calls"):
+                            message = retry_msg
+                            # Re-enter native tool_calls normalization via recursive 1-level parse
+                            return self._normalize_native_tool_calls(message["tool_calls"])
+                        retry_content = retry_msg.get("content") if isinstance(retry_msg, dict) else None
+                        if isinstance(retry_content, str) and retry_content.strip():
+                            decode_action(retry_content)
+                            return retry_content
+                except Exception:
+                    pass
         return content
 
 
