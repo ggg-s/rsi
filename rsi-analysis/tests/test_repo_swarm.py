@@ -66,7 +66,9 @@ class RepoSwarmTests(unittest.TestCase):
                 self.assertLessEqual(len(cards), limit)
                 phases = [p for c in cards for p in c["required_phases"]]
                 paths = [p for c in cards for p in c["focus_files"]]
-                self.assertEqual(len(phases), len(set(phases)))
+                if limit <= len(LIFECYCLE_PHASES):
+                    self.assertEqual(len(phases), len(set(phases)))
+                self.assertTrue(all(c["required_phases"] for c in cards))
                 self.assertEqual(len(paths), len(set(paths)))
                 self.assertTrue(set(LIFECYCLE_PHASES).issubset(phases))
                 edges = {ph: targets for c in cards for ph, targets in c["outgoing_edges"].items()}
@@ -420,6 +422,17 @@ class RepoSwarmTests(unittest.TestCase):
         self.assertTrue(d_big["use_swarm"])
         self.assertEqual(d_big["max_shards"], 8)
         self.assertEqual(d_big["workers"], 4)
+
+        mega_repo = SimpleNamespace(
+            files=[f"sglang/sub{s}/mod{m}/file{i}.py" for s in range(18) for m in range(3) for i in range(15)]
+        )
+        d_mega = plan_swarm_dispatch(mega_repo, mode="auto")
+        self.assertTrue(d_mega["use_swarm"])
+        self.assertGreater(d_mega["max_shards"], 12)
+        self.assertEqual(d_mega["workers"], 4)
+        mega_cards = scout_repo_subsystems(mega_repo, max_shards=d_mega["max_shards"], max_files_per_shard=10)
+        self.assertGreater(len(mega_cards), 12)
+        self.assertTrue(all(c["required_phases"] for c in mega_cards))
 
         # Scenario mode: 1 subsystem -> focused single agent; >=2 subsystems -> multi-agent
         d_scen1 = plan_swarm_dispatch(

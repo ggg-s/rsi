@@ -409,7 +409,23 @@
       color: var(--ink-muted);
     }
 
-    /* Code blocks */
+    /* Code blocks & inline code */
+    code {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      color: #1e293b;
+      font-size: 0.88em;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    pre code {
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: inherit;
+      font-size: inherit;
+    }
     pre {
       margin: 0;
       padding: 16px 18px;
@@ -428,6 +444,95 @@
       margin: 0 0 8px;
     }
 
+    /* Audit Severity & Source Badges */
+    .audit-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .audit-stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .audit-stat .label {
+      font-size: 12.5px;
+      color: var(--ink-light);
+      margin-bottom: 4px;
+    }
+    .audit-stat .val {
+      font-size: 24px;
+      font-weight: 800;
+      line-height: 1.2;
+      color: var(--ink);
+    }
+    .audit-stat .desc {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .sev {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 700;
+      white-space: nowrap;
+      line-height: 1.4;
+    }
+    .sev-p0 {
+      background: var(--rose-soft);
+      color: var(--rose);
+      border: 1px solid #fecdd3;
+    }
+    .sev-p1 {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border: 1px solid #fde68a;
+    }
+    .sev-p2 {
+      background: var(--primary-soft);
+      color: var(--primary);
+      border: 1px solid #bfdbfe;
+    }
+    .sev-cond {
+      background: var(--violet-soft);
+      color: var(--violet);
+      border: 1px solid #ddd6fe;
+    }
+    .src-badge {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface-soft);
+      color: var(--ink-muted);
+      border: 1px solid var(--border);
+    }
+    .src-badge.rsi {
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      border-color: #a7f3d0;
+    }
+    .table-wrap {
+      overflow-x: auto;
+    }
+    .fix-note {
+      display: block;
+      margin-top: 5px;
+      font-size: 12.5px;
+      color: #047857;
+      background: #f0fdf4;
+      border-left: 3px solid #10b981;
+      padding: 4px 8px;
+      border-radius: 0 6px 6px 0;
+    }
+
     footer {
       border-top: 1px solid var(--border);
       padding: 24px;
@@ -437,11 +542,11 @@
     }
 
     @media (max-width: 960px) {
-      .kpi-grid, .grid-3, .timeline { grid-template-columns: repeat(2, 1fr); }
+      .kpi-grid, .audit-summary-grid, .grid-3, .timeline { grid-template-columns: repeat(2, 1fr); }
       .grid-2, .guard-list { grid-template-columns: 1fr; }
     }
     @media (max-width: 600px) {
-      .kpi-grid, .grid-3, .timeline { grid-template-columns: 1fr; }
+      .kpi-grid, .audit-summary-grid, .grid-3, .timeline { grid-template-columns: 1fr; }
       .nav-links { display: none; }
     }
     @media print {
@@ -464,6 +569,7 @@
         <a href="#arch">系统架构</a>
         <a href="#capabilities">核心能力</a>
         <a href="#results">实测战果</a>
+        <a href="#sglang-audit">SGLang 排查清单</a>
         <a href="#evolution">演进与安全</a>
         <a href="#roadmap">下一步规划</a>
         <a href="#usage">运行方式</a>
@@ -475,8 +581,8 @@
     <div class="hero-inner">
       <div class="badge-row">
         <span class="badge">Recursive Self-Improvement · Gen 4+</span>
-        <span class="badge green">vllm-ascend 真实社区 PR 稳定性验证</span>
-        <span class="badge">自主稳定性检测 · CPU Mock 复现 · 双层自进化</span>
+        <span class="badge green">vLLM-Ascend &amp; SGLang 超大 PR 实战验证</span>
+        <span class="badge">部署命令引导检索 · CPU Mock 复现 · 双层自进化</span>
       </div>
       <h1>RSI 代码可靠性分析与自进化系统</h1>
       <p class="lead">
@@ -882,6 +988,313 @@
       </div>
     </section>
 
+    <!-- Section 3.5: SGLang DeepSeek-V4.1-Flash 8xH200 3P1D Production Audit Findings -->
+    <section id="sglang-audit">
+      <div class="sec-head">
+        <span class="sec-tag">Production Audit · SGLang PR #2 (8×H200 3P1D)</span>
+        <h2>SGLang 超大 PR 实战排查问题总表（DeepSeek-V4.1-Flash · 3P1D Mooncake PD）</h2>
+        <p>针对 <code>ronniexie-ai/sglang#2</code>（274 变更文件，<code>5884e4fe..dd3bf27a</code>）结合现场 <strong>8×H200 3P1D 启动脚本</strong>（Prefill TP8+Interleave CP+DSPARK+Humming+Mooncake / Decode TP8+DP8+Deferred KV Release），整合 <strong>RSI 9 分片自动收敛 + 主动 <code>rsi-mock</code> 动态探针 + 专项深度审计与内网交叉核验</strong> 的完整问题清单。</p>
+      </div>
+
+      <div class="audit-summary-grid">
+        <div class="audit-stat" style="border-top: 3px solid #e11d48;">
+          <div class="label">3P1D 主路径直达问题</div>
+          <div class="val" style="color:#e11d48;">10 项</div>
+          <div class="desc">3 项 P0（崩溃/泄漏/源端 DMA UAF）· 4 项 P1 · 3 项 P2</div>
+        </div>
+        <div class="audit-stat" style="border-top: 3px solid #059669;">
+          <div class="label">RSI 端到端自动命中</div>
+          <div class="val" style="color:#059669;">5 项</div>
+          <div class="desc">静态深度收敛 3 项 + <code>rsi-mock</code> 动态实锤 2 项（0 协议残留）</div>
+        </div>
+        <div class="audit-stat" style="border-top: 3px solid #7c3aed;">
+          <div class="label">可选开关 / 非默认路径问题</div>
+          <div class="val" style="color:#7c3aed;">10 项</div>
+          <div class="desc">HiCache Staging UAF、在线热更权重、PP&gt;1、Beam 等条件触发</div>
+        </div>
+        <div class="audit-stat" style="border-top: 3px solid #2563eb;">
+          <div class="label">交叉反证排除假阳性</div>
+          <div class="val" style="color:#2563eb;">7 项</div>
+          <div class="desc">确认内网 <code>I11</code>（Prefill CP 图准入）为误报 + RSI 排除 6 项</div>
+        </div>
+      </div>
+
+      <!-- Table A: Active 8xH200 3P1D Main-Path Bugs -->
+      <div class="card" style="margin-bottom:18px;">
+        <h3 style="margin:0 0 6px; font-size:16.5px;">一、当前 8×H200 3P1D 部署主路径直达的真实问题（10 项）</h3>
+        <p style="margin:0 0 14px; font-size:13.5px; color:var(--ink-muted);">以下问题在默认交付脚本（<code>launch_prefill_h200.sh</code> + <code>launch_decode_h200.sh</code>）配置下无需额外开关即可到达触发路径。</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:13%;">等级 / 类别</th>
+                <th style="width:24%;">模块与精确源码位置</th>
+                <th style="width:45%;">触发机制、故障影响与修复方案</th>
+                <th style="width:18%;">发现与验证来源</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>
+                  <span class="sev sev-p0">P0 · 崩溃挂死</span>
+                </td>
+                <td>
+                  <strong>Mooncake 传输线程锁不对称</strong><br>
+                  <code>disaggregation/mooncake/conn.py</code><br>
+                  <code>L3946-3950, L4300-4325</code><br>
+                  <code>disaggregation/common/conn.py:L998-1032</code>
+                </td>
+                <td>
+                  控制线程 <code>_accept_decode_registration</code> 与 <code>sender.clear()</code> 持 <code>_room_state_lock</code> 修改/弹出 <code>self.transfer_infos</code>，但后台 <code>MooncakeKVManager.transfer_worker</code> 全程不持锁裸遍历 <code>.values()</code> 并执行非原子 <code>check-then-pop</code>。并发晚到注册或清理直接抛 <code>RuntimeError: dictionary changed size during iteration</code> 或 <code>KeyError</code>，被 <code>L4315</code> 捕获置 <code>health.error</code> 后<strong>终止该分片传输线程，后续 room 永久挂死</strong>。
+                  <span class="fix-note">修复：<code>transfer_worker</code> 持 <code>_room_state_lock</code> 对 <code>.values()</code> 取 <code>list(...)</code> 浅快照，清理改为锁内原子 <code>pop(room, None)</code>。</span>
+                </td>
+                <td>
+                  <span class="src-badge rsi">RSI 自动命中 (v2-I6)</span><br>
+                  <span class="src-badge">AST 锁不对称检测</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p0">P0 · 内存泄漏</span>
+                </td>
+                <td>
+                  <strong>Prefill Abort 漏调 <code>clear()</code></strong><br>
+                  <code>disaggregation/prefill.py</code><br>
+                  <code>L1746-1755, L2738-2760</code>
+                </td>
+                <td>
+                  正常完成/失败退场均调用 <code>sender.clear()</code> 释放 <code>CommonKVManager</code> 中的 <code>transfer_infos[room]</code> 及 room 状态表；但客户端断连/取消触发的 <code>release_aborted_prefill_waiting_req</code> 与 <code>_retire_aborted_prefill_result</code> 仅调用 <code>sender.abort()</code>（只发通知不清表），长稳运行与断连重试下传输元数据单调增长泄漏。
+                  <span class="fix-note">修复：在两条 abort 退场路径的 <code>sender.abort()</code> 之后（<code>finally</code> 块内）补齐 <code>sender.clear()</code>。</span>
+                </td>
+                <td>
+                  <span class="src-badge">专项深度审计</span><br>
+                  <span class="src-badge">AST 退场配对检测</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p0">P0 · 源端 UAF</span>
+                </td>
+                <td>
+                  <strong>发送侧在途 RDMA 未排空即释放源 KV</strong><br>
+                  <code>disaggregation/common/conn.py:L2551-2558</code><br>
+                  <code>disaggregation/prefill.py:L2690-2720</code>
+                </td>
+                <td>
+                  <code>common/conn.py:2551</code> 仅在 <code>KVPoll.Success</code> 时等待 <code>_staging_outstanding &gt; 0</code>；当多层 RDMA 某层失败返回 <code>KVPoll.Failed</code>（且 Prefill 侧 <code>enable_deferred_decode_kv_release=False</code>，运行中的传输 future 无法取消即提前返回）时，<code>handle_inflight_transfer_failure</code> 立刻调用 <code>release_kv_cache</code> 回收复用 Prefill 源 KV 页，<strong>网卡在途 RDMA Read 会读取新请求覆写后的脏 KV 数据（DMA Use-After-Free）</strong>。
+                  <span class="fix-note">修复：对 <code>KVPoll.Failed</code> 同样等待发送侧在途 RDMA future / outstanding 计数归零后再向调度器暴露终态回收源 KV 页。</span>
+                </td>
+                <td>
+                  <span class="src-badge">专项深度审计</span><br>
+                  <span class="src-badge">内网 TYM I31 印证</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p1">P1 · 显存/FD 泄漏</span>
+                </td>
+                <td>
+                  <strong>POSIX FD 交换异常泄漏数 GiB HBM</strong><br>
+                  <code>utils/cuda_vmm_utils.py:L825-865</code><br>
+                  （由 <code>ENGRAM_PEER_SHARDS=1</code> 启用）
+                </td>
+                <td>
+                  <code>exchange_posix_fds</code> 在 <code>missing or extra</code> 分支（<code>L864</code>）记得关闭 <code>received_fds</code>，但在发送异常、<code>L850</code> <code>thread.is_alive()</code> 超时、或 <code>L852</code> <code>if errors:</code> 分支直接抛 <code>RuntimeError</code>，未关闭已接收的 <code>SCM_RIGHTS</code> DMA-BUF FD；外层 <code>engram.py</code> 捕获异常降级继续运行，导致内核永久钉死数 GiB CUDA VMM 物理显存块。
+                  <span class="fix-note">修复：用外层 <code>except BaseException</code> 兜底遍历 <code>received_fds.values()</code> 执行 <code>os.close(fd)</code> 后再重抛异常。</span>
+                </td>
+                <td>
+                  <span class="src-badge">专项深度审计</span><br>
+                  <span class="src-badge">AST 异常泄漏检测</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p1">P1 · 算子崩溃</span>
+                </td>
+                <td>
+                  <strong>0 维边界位移抛 <code>ValueError</code></strong><br>
+                  <code>kernels/ops/activation/</code><br>
+                  <code>silu_mul_fp8_row_quant.py</code>
+                </td>
+                <td>
+                  当输入 <code>gate_up</code> 出现零列/空切片边界形状 <code>(1, 0)</code>（如 0-token / 空路由切片）时，算子未做 0 元素早退，位移计算直接抛出 <code>ValueError: negative shift count</code> 中断前向推理。
+                  <span class="fix-note">修复：入口处增加 <code>if gate_up.numel() == 0 or gate_up.shape[-1] == 0</code> 空张量早退守卫（补丁后实测 <code>NOT_TRIGGERED</code>）。</span>
+                </td>
+                <td>
+                  <span class="src-badge rsi">RSI 动态实锤 (v2-M3)</span><br>
+                  <span class="src-badge">rsi-mock CONFIRMED</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p1">P1 · 输出污染</span>
+                </td>
+                <td>
+                  <strong>推理关闭开关被 <code>thinking_mode</code> 反转</strong><br>
+                  <code>entrypoints/openai/protocol.py:L1156-1170</code><br>
+                  <code>serving_chat.py:L215-223</code>
+                </td>
+                <td>
+                  请求显式传 <code>reasoning_effort="none"</code>（或顶层 <code>thinking=False</code>）且携带 <code>chat_template_kwargs={"thinking_mode":"thinking"}</code> 时，<code>protocol.py:1167</code> 跳过注入 <code>thinking=False</code> 仅注入低优先级 <code>enable_thinking=False</code>，新解析器按 <code>thinking &gt; thinking_mode &gt; enable_thinking</code> 强制返回 <code>True</code>，导致 DeepSeek-V4.1 违背关闭指令输出思考前缀并破坏 JSON 结构化输出。
+                  <span class="fix-note">修复：顶层显式 <code>reasoning_effort</code> / <code>thinking</code> 优先写入或覆盖冲突的 <code>thinking_mode</code>（或直接校验报 HTTP 400）。</span>
+                </td>
+                <td>
+                  <span class="src-badge rsi">RSI 自动命中 (v2-I5)</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p1">P1 · 传输故障</span>
+                </td>
+                <td>
+                  <strong>RDMA Fence 重注册失败仍返回成功</strong><br>
+                  <code>fence_rdma_destinations</code><br>
+                  （Decode <code>DEFERRED_DECODE_KV_RELEASE=1</code>）
+                </td>
+                <td>
+                  隔离页 <code>batch_deregister</code> 成功后若重新 <code>batch_register</code> 失败，函数仍无条件递增栅栏代次并返回 <code>True</code>；Decode 误判页面已恢复注册并继续分配复用，导致后续所有命中该缓冲区的入向 RDMA 写持续失败。
+                  <span class="fix-note">修复：校验 <code>batch_register</code> 返回码，非 0 时返回 <code>False</code> 并永久隔离未注册页，不推进栅栏代次。</span>
+                </td>
+                <td>
+                  <span class="src-badge">内网 TYM I28</span><br>
+                  <span class="src-badge">源码核实成立</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p2">P2 · 静默吞错</span>
+                </td>
+                <td>
+                  <strong>Mooncake 内存注册失败静默忽略</strong><br>
+                  <code>MooncakeTransferEngine.batch_register</code><br>
+                  <code>register_buffer_to_engine</code>
+                </td>
+                <td>
+                  <code>batch_register</code> 捕获异常与非零返回仅打 <code>logger.debug</code>，上层注册与恢复流程不检查返回值，实例看似正常启动并接流，直到首笔 RDMA 传输才报错/超时，默认日志级别丢失根因。
+                  <span class="fix-note">修复：注册阶段出现异常或非零返回码直接打 <code>logger.error</code> 并抛 <code>RuntimeError</code> 启动期 fail-fast。</span>
+                </td>
+                <td>
+                  <span class="src-badge">内网 TYM I27</span><br>
+                  <span class="src-badge">Mock 闭环确认</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p2">P2 · 模式不等价</span>
+                </td>
+                <td>
+                  <strong>Decode DP8 Pad-Mask 在 Eager 步恒失效</strong><br>
+                  <code>moe/token_dispatcher/standard.py:L263-278</code><br>
+                  <code>layers/dp_attention.py:L287-292</code>
+                </td>
+                <td>
+                  Decode 开启 <code>SGLANG_OPT_H200_D1_DP8_PAD_MASK=1</code> 时，<code>_d1_tp8_dp8_pad_mask_eligible()</code> 硬要求 <code>get_dp_valid_num_tokens_gpu() is not None</code>，但该张量仅在 CUDA Graph 捕获 <code>run_once</code> 内绑定并在 <code>finally</code> 清空。当单 DP rank batch <code>&gt; 64</code> 退回 Eager <code>MAX_LEN</code> 填充步时掩码恒不生效，陈旧填充行进入 router 与 Humming GEMM 引发无效计算和 MoE workspace 膨胀。
+                  <span class="fix-note">修复：准入条件放宽为允许回退检查 <code>get_dp_global_num_tokens_gpu() is not None</code>（底层掩码函数已支持该回退）。</span>
+                </td>
+                <td>
+                  <span class="src-badge rsi">RSI 自动命中 (v1-I1)</span>
+                </td>
+              </tr>
+
+              <tr>
+                <td>
+                  <span class="sev sev-p2">P2 · 算子契约</span>
+                </td>
+                <td>
+                  <strong>6 个注册算子硬依赖二进制无回退</strong><br>
+                  <code>sglang.kernels.ops.{activation,attention}</code><br>
+                  （如 <code>sgl_kernel:dsv3_fused_a_gemm</code>）
+                </td>
+                <td>
+                  全量扫描 255 个注册算子目标中，有 6 个硬绑定 C++ 扩展 <code>sgl_kernel</code> 符号且缺少源码级 import guard / Python fallback，在缺失对应编译符号或跨环境回退时解析直接失败。
+                  <span class="fix-note">修复：为相关算子注册目标补充二进制符号可用性探测与清晰异常/回退分支。</span>
+                </td>
+                <td>
+                  <span class="src-badge rsi">RSI 动态实锤 (v2-M2)</span><br>
+                  <span class="src-badge">rsi-mock CONFIRMED</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Table B: Conditional / Non-Default Switch Bugs + Verified Exclusions -->
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin:0 0 8px; font-size:16px;">二、开启可选开关 / 非默认拓扑才触发的条件性问题（10 项）</h3>
+          <p style="margin:0 0 12px; font-size:13px; color:var(--ink-muted);">代码缺陷真实存在，在当前 3P1D 默认参数下未激活，但切换对应生产开关前必须同步修复：</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:36%;">触发开关 / 场景</th>
+                  <th>缺陷与影响摘要</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><span class="sev sev-cond">HiCache / Staging</span><br><code>ENABLE_HICACHE=1</code></td>
+                  <td><code>DecodeStagingHandler</code> 后台 <code>submit_chunk_scatter</code> 与主线程 <code>release_room</code> 无互斥，触发 staging 槽位 <strong>Use-After-Free / Double Free / CUDA 非法访存</strong>（TYM <code>I5</code>）。</td>
+                </tr>
+                <tr>
+                  <td><span class="sev sev-cond">在线权重热更</span><br><code>/update_weights_*</code></td>
+                  <td><code>engram.py</code> 开启 <code>ENGRAM_HOST_TABLE=1</code> 时对已置空的 GPU 占位权重执行拷贝并无锁覆写 host pinned 表，触发崩溃或并发读脏权重。</td>
+                </tr>
+                <tr>
+                  <td><span class="sev sev-cond">Colocated Batch</span><br><code>COLOCATED_BATCH_GEN=1</code></td>
+                  <td>并发批量请求在 tokenize <code>await</code> 窗口重复发送 <code>BLOCK</code> 消息，触发 <code>SchedulerInputBlocker</code> 状态断言退出（TYM <code>I22</code>）。</td>
+                </tr>
+                <tr>
+                  <td><span class="sev sev-cond">流水并行</span><br><code>pp_size &gt; 1</code>（非 NPU / NPU）</td>
+                  <td>相邻 PP rank 对空/prebuilt 槽位独立判定 send/recv 导致通信配对不对称，P2P / HCCL 永久阻塞停摆（TYM <code>I25</code>、<code>I21</code>）。</td>
+                </tr>
+                <tr>
+                  <td><span class="sev sev-cond">参数组合校验</span><br><code>encoder-swa + prefill-cp</code></td>
+                  <td><code>validate_deepseek_v41_features</code> 在解析 <code>attn_cp_size</code> 前读取默认值 <code>1</code>，非法组合绕过启动期 fail-fast（TYM <code>I13</code>）。</td>
+                </tr>
+                <tr>
+                  <td><span class="sev sev-cond">Beam Search</span><br><code>beam_width &gt; 1</code></td>
+                  <td>入队被拒漏调 <code>retire_group</code> 永久泄漏 <code>_num_live_groups</code>（TYM <code>I34</code>）；中止请求把占位符 <code>[0]</code> 当真实 token 输出（TYM <code>I35</code>）。</td>
+                </tr>
+                <tr>
+                  <td><span class="sev sev-cond">Offload + Session</span> &amp; <span class="sev sev-cond">Ascend</span></td>
+                  <td>Decode KV Offload 提前释放 Streaming Session KV 行致后续会话全拒（TYM <code>I9</code>）；Ascend 传输注册异常静默返回 <code>-1</code>（TYM <code>I8</code>）。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="display:flex; flex-direction:column; gap:14px;">
+          <div>
+            <h3 style="margin:0 0 8px; font-size:16px;">三、交叉核验排除的误报与跨仓案例补充</h3>
+            <p style="margin:0 0 10px; font-size:13px; color:var(--ink-muted);">通过源码调用链反证与执行路径核对，明确剔除以下假阳性，避免无效改动：</p>
+            <div class="guard-item" style="border-left-color:#2563eb; margin-bottom:10px;">
+              <strong>内网 <code>I11</code>（DSV4.1 Prefill CP CUDA Graph 恒为 False）确认为误报</strong>
+              <span><code>supports_prefill_cp_bcg</code> 仅面向通用 Breakable CUDA Graph（Glm5Next）；DeepSeek-V4.1 实际走专用 <code>DSV4PrefillCudaGraphRunner</code> 捕获路径，<code>PREFILL_GRAPH_PADDED_HEAD_PRECAPTURE=1</code> 正常生效，未退化为 eager。</span>
+            </div>
+            <div class="guard-item" style="border-left-color:#059669; margin-bottom:10px;">
+              <strong>RSI 强反证自动闭环排除 6 项高疑假阳性（0 误报放行）</strong>
+              <span>包括：<code>sm90_fp8_prefill</code> FP4 index-K 负 slot 越界（调用端已按有效 <code>seq_len//ratio</code> 切片）、CP MoE 对称内存跨 rank 行数分流死锁（入口已由 <code>pad_local_rows</code> 对齐）、DSPARK all-greedy 未初始化 logits（下游走 <code>AcceptGreedy</code>）、<code>skip_low_ratio_page_indices=None</code> 解引用、<code>MinFreeSlotsDelayer</code> 断言及 <code>BaseSpecWorker</code> 解包。</span>
+            </div>
+            <div class="guard-item" style="border-left-color:#d97706;">
+              <strong>关联实战案例：SGLang PR #1（H20 客户现场乱码根因精准命中）</strong>
+              <span>结合客户现场参数（<code>--hicache-write-policy write_through --hicache-io-backend direct --hicache-mem-layout page_first_direct</code>）引导检索，RSI 穿透 Python <code>@property</code> 几何分配点至 CUDA <code>transfer_page_direct</code> 核函数，精准定位双缓冲步长错位导致的 H20 输出乱码。</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Section 4: Evolution & Safety -->
     <section id="evolution">
       <div class="sec-head">
@@ -1010,7 +1423,7 @@
   </main>
 
   <footer>
-    RSI (Recursive Self-Improvement) · 仓库 <code>ggg-s/rsi</code> · 版本 <code>Gen 4+ (a6ff359)</code> · 更新日期 2026-11-30
+    RSI (Recursive Self-Improvement) · 仓库 <code>ggg-s/rsi</code> · 版本 <code>Gen 4+ (01952bf)</code> · 更新日期 2026-12-25
   </footer>
 
 </body>

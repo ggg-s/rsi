@@ -53,6 +53,60 @@ class CoordinationTest(unittest.TestCase):
         self.assertEqual(len(disagg_shards), 1)
         self.assertIn("kv_transfer", disagg_shards[0]["required_phases"])
 
+    def test_unbounded_mega_pr_sharding_beyond_nine_phases_and_merge(self):
+        paths = (
+            [f"python/engine/kernels/ops/act_{i}.py" for i in range(45)]
+            + [f"python/engine/kernels/ops/attn_{i}.py" for i in range(45)]
+            + [f"python/engine/srt/layers/moe/dispatcher_{i}.py" for i in range(12)]
+            + [f"python/engine/srt/layers/cp/interleave_{i}.py" for i in range(10)]
+            + [
+                "python/engine/srt/disaggregation/base/conn.py",
+                "python/engine/srt/disaggregation/common/conn.py",
+                "python/engine/srt/disaggregation/mooncake/conn.py",
+                "python/engine/srt/disaggregation/prefill.py",
+                "python/engine/srt/disaggregation/decode.py",
+            ]
+            + [f"python/engine/srt/managers/scheduler_{i}.py" for i in range(10)]
+            + [f"python/engine/srt/entrypoints/api_{i}.py" for i in range(8)]
+            + [f"python/engine/srt/parser/output_{i}.py" for i in range(8)]
+        )
+        clusters = cluster_pr_paths(paths, max_clusters=16, max_files_per_shard=10)
+        self.assertGreater(len(clusters), 9)
+        assign_pr_phases(clusters)
+        self.assertTrue(all(c["required_phases"] for c in clusters))
+        covered_phases = {p for c in clusters for p in c["required_phases"]}
+        self.assertEqual(covered_phases, set(ALL_PHASES))
+
+        # Merging >9 shards sharing phases must succeed and propagate any failed shard gap.
+        shard_reports = [
+            {
+                **c,
+                "report": {
+                    "investigation_status": "converged",
+                    "commit": "abc",
+                    "inspected_sources": {"target": list(c["paths"])},
+                    "coverage": [{"phase": ph, "status": "checked"} for ph in c["required_phases"]],
+                },
+            }
+            for c in clusters
+        ]
+        merged_ok = merge_shard_reports(
+            shard_reports,
+            comparison=SimpleNamespace(mode="branch", paths=paths, description={}),
+        )
+        self.assertEqual(merged_ok["review_status"], "complete")
+        self.assertEqual(merged_ok["pr_sharding"]["coverage_gaps"], [])
+
+        # If one of two shards sharing a phase fails/omits coverage, the gap MUST surface.
+        dup_phase = clusters[-1]["required_phases"][0]
+        shard_reports[-1]["report"] = {"investigation_status": "interrupted", "interruption_reason": "timeout"}
+        merged_gap = merge_shard_reports(
+            shard_reports,
+            comparison=SimpleNamespace(mode="branch", paths=paths, description={}),
+        )
+        self.assertIn(dup_phase, merged_gap["pr_sharding"]["coverage_gaps"])
+        self.assertEqual(merged_gap["review_status"], "partial")
+
     def test_parallel_claims_are_run_local_and_preserve_new_evidence(self):
         claims = IssueClaims()
         with ThreadPoolExecutor(max_workers=4) as pool:

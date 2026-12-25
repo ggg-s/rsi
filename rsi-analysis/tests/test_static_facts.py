@@ -317,6 +317,74 @@ class StaticFactsTest(unittest.TestCase):
         safe_facts = extract_pr_static_facts(repo, comp, ["pkg/safe_fd.py"])
         self.assertNotIn("exception_resource_leaks", safe_facts)
 
+    def test_callee_pinning_swallowed_bool_restore_and_asymmetric_inflight_drain(self):
+        files = {
+            "pkg/conn_common.py": (
+                "class KVSender:\n"
+                "    def clear(self):\n"
+                "        self.mgr.state.pop(self.room, None)\n"
+                "    def abort(self):\n"
+                "        self.mgr.failures[self.room] = 'aborted'\n"
+                "    def poll(self):\n"
+                "        status = self.check()\n"
+                "        if status == State.Success and self.mgr._staging_outstanding.get(self.room, 0) > 0:\n"
+                "            return State.Transferring\n"
+                "        return status\n"
+            ),
+            "pkg/prefill_sched.py": (
+                "from pkg.conn_common import KVSender\n"
+                "class PrefillMixin:\n"
+                "    def finish_normal(self, req):\n"
+                "        req.disagg_sender.clear()\n"
+                "    def release_aborted_req(self, req):\n"
+                "        req.disagg_sender.abort()\n"
+            ),
+            "pkg/rdma_fence.py": (
+                "class EngineMgr:\n"
+                "    def fence_destinations(self, ptrs, lens):\n"
+                "        if self.engine.deregister(ptrs) != 0:\n"
+                "            return False\n"
+                "        self.fence_gen += 1\n"
+                "        try:\n"
+                "            rc = self.engine.register(ptrs, lens)\n"
+                "        except Exception:\n"
+                "            logger.exception('re-register failed')\n"
+                "        else:\n"
+                "            if rc != 0:\n"
+                "                logger.error('re-register rc=%s', rc)\n"
+                "        return True\n"
+                "    def safe_fence(self, ptrs, lens):\n"
+                "        if self.engine.deregister(ptrs) != 0:\n"
+                "            return False\n"
+                "        self.fence_gen += 1\n"
+                "        if self.engine.register(ptrs, lens) != 0:\n"
+                "            return False\n"
+                "        return True\n"
+            ),
+        }
+        from types import SimpleNamespace
+        repo = SimpleNamespace(files=sorted(files), _source_text=lambda p: files.get(p, ""))
+        facts = extract_pr_static_facts(repo, None, sorted(files))
+
+        self.assertIn("teardown_pairing_asymmetry", facts)
+        td = facts["teardown_pairing_asymmetry"][0]
+        self.assertTrue(td.get("callee_definitions"))
+        abort_def = next(c for c in td["callee_definitions"] if c["method"] == "abort")
+        self.assertEqual(abort_def["path"], "pkg/conn_common.py")
+        self.assertFalse(abort_def["invokes_clear_or_pop"])
+        self.assertIn("does NOT call clear()/pop()", td["detail"])
+
+        self.assertIn("swallowed_error_on_bool_restore", facts)
+        sw = facts["swallowed_error_on_bool_restore"]
+        self.assertEqual(len(sw), 1)
+        self.assertEqual(sw[0]["function"], "fence_destinations")
+
+        self.assertIn("asymmetric_inflight_drain", facts)
+        dr = facts["asymmetric_inflight_drain"]
+        self.assertEqual(len(dr), 1)
+        self.assertEqual(dr[0]["function"], "poll")
+        self.assertEqual(dr[0]["inflight_counter"], "_staging_outstanding")
+
 
 if __name__ == "__main__":
     unittest.main()

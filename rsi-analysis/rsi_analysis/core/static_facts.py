@@ -1413,6 +1413,7 @@ def _detect_thread_lock_asymmetry(
 
 
 def _detect_teardown_pairing_asymmetry(
+    tracked_files: set[str],
     read_text,
     read_diff,
     changed_py: list[str],
@@ -1440,6 +1441,84 @@ def _detect_teardown_pairing_asymmetry(
             continue
         diff_text = read_diff(path)
         changed_lines = _extract_changed_line_numbers(diff_text) if diff_text else set()
+
+        callee_method_defs: dict[str, list[dict[str, Any]]] | None = None
+
+        def _ensure_callee_defs() -> dict[str, list[dict[str, Any]]]:
+            nonlocal callee_method_defs
+            if callee_method_defs is not None:
+                return callee_method_defs
+            callee_method_defs = {}
+            mod_index = _index_repo_modules(tracked_files)
+            cand_files: list[str] = [path]
+            for imp_mod in _extract_all_imports_in_tree(tree, _path_to_module(path)):
+                parts = imp_mod.split(".")
+                for cut in range(len(parts), 0, -1):
+                    mp = mod_index.get(".".join(parts[:cut]))
+                    if mp and mp not in cand_files:
+                        cand_files.append(mp)
+                        break
+            pkg_prefix = "/".join(path.split("/")[:-1]) + "/" if "/" in path else ""
+            if pkg_prefix:
+                for tf in sorted(tracked_files):
+                    if tf.endswith(".py") and (tf.startswith(pkg_prefix) or ("/" in pkg_prefix[:-1] and tf.startswith(pkg_prefix))) and tf not in cand_files:
+                        cand_files.append(tf)
+                        if len(cand_files) >= 24:
+                            break
+            for cf in cand_files[:24]:
+                c_src = src if cf == path else read_text(cf)
+                if not c_src:
+                    continue
+                try:
+                    c_tree = ast.parse(c_src)
+                except SyntaxError:
+                    continue
+                for c_cls in ast.walk(c_tree):
+                    if not isinstance(c_cls, ast.ClassDef):
+                        continue
+                    cls_method_names = {
+                        cm.name for cm in c_cls.body if isinstance(cm, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    }
+                    if not (cls_method_names & _ABORT_OPS) or not (cls_method_names & _CLEAR_OPS):
+                        continue
+                    for cm in c_cls.body:
+                        if isinstance(cm, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                            cm.name in _ABORT_OPS or cm.name in _CLEAR_OPS
+                        ):
+                            non_doc_body = [
+                                st for st in cm.body
+                                if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))
+                            ]
+                            is_abstract_stub = (
+                                not non_doc_body
+                                or (
+                                    len(non_doc_body) == 1
+                                    and (
+                                        isinstance(non_doc_body[0], ast.Pass)
+                                        or (
+                                            isinstance(non_doc_body[0], ast.Raise)
+                                            and "NotImplemented" in (ast.unparse(non_doc_body[0]) if hasattr(ast, "unparse") else "NotImplemented")
+                                        )
+                                    )
+                                )
+                            )
+                            calls_clear_or_pop = any(
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Attribute)
+                                and (sub.func.attr in _CLEAR_OPS or sub.func.attr in ("pop", "discard"))
+                                for sub in ast.walk(cm)
+                            )
+                            callee_method_defs.setdefault(cm.name, []).append({
+                                "path": cf,
+                                "class": c_cls.name,
+                                "method": cm.name,
+                                "qualified_name": f"{c_cls.name}.{cm.name}",
+                                "start_line": int(cm.lineno),
+                                "end_line": int(getattr(cm, "end_lineno", cm.lineno + 15) or (cm.lineno + 15)),
+                                "invokes_clear_or_pop": calls_clear_or_pop,
+                                "is_stub": is_abstract_stub,
+                            })
+            return callee_method_defs
 
         for cls in ast.walk(tree):
             if not isinstance(cls, ast.ClassDef):
@@ -1506,24 +1585,52 @@ def _detect_teardown_pairing_asymmetry(
 
                 for field, op_lines in m_ops.items():
                     has_clear = any(op in _CLEAR_OPS for op, _ in op_lines) or (field in helper_clears)
-                    abort_lines = sorted(ln for op, ln in op_lines if op in _ABORT_OPS)
-                    clear_lines = sorted(ln for op, ln in op_lines if op in _CLEAR_OPS)
+                    abort_pairs = sorted((ln, op) for op, ln in op_lines if op in _ABORT_OPS)
+                    clear_pairs = sorted((ln, op) for op, ln in op_lines if op in _CLEAR_OPS)
                     slot = by_field.setdefault(field, {"clear": [], "abort_only": []})
-                    if clear_lines:
-                        slot["clear"].append((m.name, clear_lines[0]))
-                    if abort_lines and not has_clear and _CLEANUP_METHOD_RE.search(m.name):
-                        slot["abort_only"].append((m.name, abort_lines[0]))
+                    if clear_pairs:
+                        slot["clear"].append((m.name, clear_pairs[0][0], clear_pairs[0][1]))
+                    if abort_pairs and not has_clear and _CLEANUP_METHOD_RE.search(m.name):
+                        slot["abort_only"].append((m.name, abort_pairs[0][0], abort_pairs[0][1]))
 
             for field, info in by_field.items():
                 if not info["clear"] or not info["abort_only"]:
                     continue
-                clear_m, clear_ln = info["clear"][0]
-                for ab_m, ab_ln in info["abort_only"]:
+                clear_m, clear_ln, clear_op = info["clear"][0]
+                for ab_m, ab_ln, ab_op in info["abort_only"]:
                     if changed_lines and not (
                         any(abs(ab_ln - cl) <= 50 for cl in changed_lines)
                         or any(abs(clear_ln - cl) <= 50 for cl in changed_lines)
                     ):
                         continue
+                    cdefs_map = _ensure_callee_defs()
+                    field_tokens = [tok.lower() for tok in field.split("_") if len(tok) >= 4]
+                    pinned_callees: list[dict[str, Any]] = []
+                    for op_name in (ab_op, clear_op, "clear"):
+                        ranked_cdefs = sorted(
+                            cdefs_map.get(op_name, []),
+                            key=lambda cd: (
+                                int(bool(cd.get("is_stub"))),
+                                -sum(1 for ft in field_tokens if ft in cd["class"].lower()),
+                                int(cd["class"].lower().startswith("base")),
+                                cd["path"],
+                            ),
+                        )
+                        for cd in ranked_cdefs[:1]:
+                            clean_cd = {k: v for k, v in cd.items() if k != "is_stub"}
+                            if not any(
+                                x["path"] == clean_cd["path"] and x["start_line"] == clean_cd["start_line"]
+                                for x in pinned_callees
+                            ):
+                                pinned_callees.append(clean_cd)
+                    callee_note = ""
+                    ab_defs = [cd for cd in pinned_callees if cd["method"] == ab_op]
+                    if ab_defs and not any(cd["invokes_clear_or_pop"] for cd in ab_defs):
+                        d0 = ab_defs[0]
+                        callee_note = (
+                            f" Callee `{d0['qualified_name']}` ({d0['path']}:L{d0['start_line']}-{d0['end_line']}) "
+                            "does NOT call clear()/pop() internally!"
+                        )
                     findings.append({
                         "kind": "teardown_pairing_asymmetry",
                         "path": path,
@@ -1532,11 +1639,13 @@ def _detect_teardown_pairing_asymmetry(
                         "line": ab_ln,
                         "handle_field": field,
                         "paired_clear_peer": f"{cls.name}.{clear_m}:L{clear_ln}",
+                        **({"callee_definitions": pinned_callees[:3]} if pinned_callees else {}),
                         "detail": (
-                            f"`{cls.name}.{ab_m}` (line {ab_ln}) calls `.abort()`/`.cancel()` on `{field}` "
+                            f"`{cls.name}.{ab_m}` (line {ab_ln}) calls `.{ab_op}()` on `{field}` "
                             f"without calling `.clear()`/`.close()`, whereas `{cls.name}.{clear_m}` (line {clear_ln}) "
-                            f"explicitly clears `{field}` — verify whether `{field}` leaves entries in manager "
-                            "status/transfer/failure dictionaries permanently leaked on abort!"
+                            f"calls `.{clear_op}()` on `{field}`.{callee_note} Inspect the callee definition(s) and "
+                            f"verify whether `{field}` leaves entries in manager status/transfer/failure dictionaries "
+                            "permanently leaked on abort!"
                         ),
                     })
                     if len(findings) >= max_findings:
@@ -1717,6 +1826,251 @@ def _detect_exception_resource_leaks(
     return findings[:max_findings]
 
 
+_SUCCESS_TOKEN_RE = re.compile(r"(?:^|_)(?:success|succeeded|done|complete|completed|ok|ready)$", re.IGNORECASE)
+_INFLIGHT_TOKEN_RE = re.compile(
+    r"(?:outstanding|inflight|in_flight|pending_chunks|pending_transfers|active_transfers|unfinished|undrained)",
+    re.IGNORECASE,
+)
+
+
+def _detect_swallowed_error_on_bool_restore(
+    read_text,
+    read_diff,
+    changed_py: list[str],
+    *,
+    max_findings: int = 6,
+) -> list[dict[str, Any]]:
+    """Detect two-phase boolean state-transition functions that return ``False`` on
+    phase-1 teardown/revoke failure, mutate state (e.g. revoke/evict/advance generation),
+    and then catch/log phase-2 restore/rebind errors without returning ``False`` or raising,
+    falling through to ``return True`` with the resource left in a half-torn-down state.
+    """
+    findings: list[dict[str, Any]] = []
+
+    def _has_exit(stmts: list[ast.stmt]) -> bool:
+        for st in stmts:
+            for sub in ast.walk(st):
+                if isinstance(sub, (ast.Return, ast.Raise)):
+                    return True
+        return False
+
+    def _has_error_log(stmts: list[ast.stmt]) -> bool:
+        for st in stmts:
+            for sub in ast.walk(st):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr in ("error", "exception", "warning", "critical")
+                ):
+                    return True
+        return False
+
+    for path in changed_py:
+        if len(findings) >= max_findings:
+            break
+        src = read_text(path)
+        if not src:
+            continue
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        diff_text = read_diff(path)
+        changed_lines = _extract_changed_line_numbers(diff_text) if diff_text else set()
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            f_start = int(node.lineno)
+            f_end = int(getattr(node, "end_lineno", f_start + 80) or (f_start + 80))
+            if changed_lines and not any(f_start - 10 <= cl <= f_end + 10 for cl in changed_lines):
+                continue
+
+            false_lines: list[int] = []
+            true_lines: list[int] = []
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, bool):
+                    if sub.value.value is False:
+                        false_lines.append(int(getattr(sub, "lineno", f_start)))
+                    elif sub.value.value is True:
+                        true_lines.append(int(getattr(sub, "lineno", f_end)))
+            if not false_lines or not true_lines:
+                continue
+            early_false = min(false_lines)
+            final_true = max(true_lines)
+            if final_true <= early_false:
+                continue
+
+            has_mid_mutation = False
+            for sub in ast.walk(node):
+                ln = int(getattr(sub, "lineno", 0) or 0)
+                if not (early_false < ln < final_true):
+                    continue
+                if isinstance(sub, ast.AugAssign) or (
+                    isinstance(sub, ast.Assign)
+                    and any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in sub.targets)
+                ):
+                    has_mid_mutation = True
+                    break
+            if not has_mid_mutation:
+                continue
+
+            swallowed_line: int | None = None
+            for sub in ast.walk(node):
+                ln = int(getattr(sub, "lineno", 0) or 0)
+                if not (early_false < ln < final_true):
+                    continue
+                if isinstance(sub, ast.Try):
+                    for h in sub.handlers:
+                        if h.body and not _has_exit(h.body) and _has_error_log(h.body):
+                            swallowed_line = int(getattr(h, "lineno", ln))
+                            break
+                    if swallowed_line is None and sub.orelse:
+                        for st in sub.orelse:
+                            if isinstance(st, ast.If) and not _has_exit(st.body) and _has_error_log(st.body):
+                                swallowed_line = int(getattr(st, "lineno", ln))
+                                break
+                elif isinstance(sub, ast.If) and not _has_exit(sub.body) and not sub.orelse and _has_error_log(sub.body):
+                    test_src = ast.unparse(sub.test) if hasattr(ast, "unparse") else ""
+                    if any(op in test_src for op in ("not in", "!=", "< 0", "rc", "ret", "err")):
+                        swallowed_line = ln
+                if swallowed_line is not None:
+                    break
+
+            if swallowed_line is not None:
+                findings.append({
+                    "kind": "swallowed_error_on_bool_restore",
+                    "path": path,
+                    "function": node.name,
+                    "line": swallowed_line,
+                    "early_false_line": early_false,
+                    "return_true_line": final_true,
+                    "detail": (
+                        f"`{node.name}` ({path}:L{f_start}-{f_end}) returns `False` on phase-1 failure "
+                        f"(L{early_false}), mutates state, then logs phase-2 restore/re-register failure at "
+                        f"L{swallowed_line} WITHOUT returning `False` or raising — falling through to "
+                        f"`return True` at L{final_true}! Check whether callers treat `True` as safely "
+                        "restored and put unregistered/broken buffers back into active reuse."
+                    ),
+                })
+                if len(findings) >= max_findings:
+                    break
+    return findings[:max_findings]
+
+
+def _detect_asymmetric_inflight_drain(
+    read_text,
+    read_diff,
+    changed_py: list[str],
+    *,
+    max_findings: int = 6,
+) -> list[dict[str, Any]]:
+    """Detect status-polling functions that hold completion while an in-flight/outstanding
+    counter is non-zero ONLY when ``status == Success``, while letting sibling failure/abort
+    terminal statuses return immediately without draining in-flight DMA/background transfers.
+    """
+    findings: list[dict[str, Any]] = []
+
+    for path in changed_py:
+        if len(findings) >= max_findings:
+            break
+        src = read_text(path)
+        if not src:
+            continue
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        diff_text = read_diff(path)
+        changed_lines = _extract_changed_line_numbers(diff_text) if diff_text else set()
+        # Include all methods belonging to any ClassDef modified by the PR diff (e.g. modifying
+        # `clear()` on a sender class directly interacts with its sibling `poll()` drain logic).
+        modified_class_spans: list[tuple[int, int]] = []
+        if changed_lines:
+            for cls_node in ast.walk(tree):
+                if isinstance(cls_node, ast.ClassDef):
+                    cs = int(cls_node.lineno)
+                    ce = int(getattr(cls_node, "end_lineno", cs) or cs)
+                    if any(cs <= cl <= ce for cl in changed_lines):
+                        modified_class_spans.append((cs, ce))
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            f_start = int(node.lineno)
+            f_end = int(getattr(node, "end_lineno", f_start + 80) or (f_start + 80))
+            if changed_lines and not (
+                any(f_start - 100 <= cl <= f_end + 100 for cl in changed_lines)
+                or any(cs <= f_start <= ce for cs, ce in modified_class_spans)
+            ):
+                continue
+
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.If) or not isinstance(sub.test, ast.BoolOp) or not isinstance(sub.test.op, ast.And):
+                    continue
+                if not any(isinstance(st, ast.Return) for st in sub.body):
+                    continue
+                status_var: str | None = None
+                success_tok: str | None = None
+                inflight_tok: str | None = None
+                for term in sub.test.values:
+                    if (
+                        isinstance(term, ast.Compare)
+                        and len(term.ops) == 1
+                        and isinstance(term.ops[0], ast.Eq)
+                        and isinstance(term.left, ast.Name)
+                    ):
+                        rhs = term.comparators[0]
+                        rhs_name = (
+                            rhs.attr if isinstance(rhs, ast.Attribute)
+                            else (rhs.id if isinstance(rhs, ast.Name) else (str(rhs.value) if isinstance(rhs, ast.Constant) else ""))
+                        )
+                        if rhs_name and _SUCCESS_TOKEN_RE.search(rhs_name):
+                            status_var = term.left.id
+                            success_tok = rhs_name
+                    for inner in ast.walk(term):
+                        nm = inner.attr if isinstance(inner, ast.Attribute) else (inner.id if isinstance(inner, ast.Name) else "")
+                        if nm and _INFLIGHT_TOKEN_RE.search(nm):
+                            inflight_tok = nm
+                            break
+                if not (status_var and success_tok and inflight_tok):
+                    continue
+                guard_ln = int(getattr(sub, "lineno", f_start))
+                returns_raw_status = False
+                other_inflight_guard = False
+                for other in ast.walk(node):
+                    o_ln = int(getattr(other, "lineno", 0) or 0)
+                    if o_ln <= guard_ln:
+                        continue
+                    if isinstance(other, ast.Return) and isinstance(other.value, ast.Name) and other.value.id == status_var:
+                        returns_raw_status = True
+                    if isinstance(other, ast.If) and other is not sub:
+                        for inner in ast.walk(other.test):
+                            nm = inner.attr if isinstance(inner, ast.Attribute) else (inner.id if isinstance(inner, ast.Name) else "")
+                            if nm and _INFLIGHT_TOKEN_RE.search(nm):
+                                other_inflight_guard = True
+                if returns_raw_status and not other_inflight_guard:
+                    findings.append({
+                        "kind": "asymmetric_inflight_drain",
+                        "path": path,
+                        "function": node.name,
+                        "line": guard_ln,
+                        "status_variable": status_var,
+                        "inflight_counter": inflight_tok,
+                        "detail": (
+                            f"`{node.name}` ({path}:L{guard_ln}) holds completion while `{inflight_tok}` is "
+                            f"in flight ONLY when `{status_var} == {success_tok}`, then returns `{status_var}` "
+                            "directly on failure/timeout/abort! Check whether callers immediately release/reuse "
+                            "source or destination memory buffers on `Failed` while background RDMA/DMA/worker "
+                            "transfers are still reading or writing them."
+                        ),
+                    })
+                    break
+            if len(findings) >= max_findings:
+                break
+    return findings[:max_findings]
+
+
 def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[str, Any]:
     """Extract deterministic AST static program facts for a PR diff (zero LLM cost)."""
     changed_py = [p for p in changed_paths if p.endswith(".py")][:64]
@@ -1768,8 +2122,10 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
     coll_hazards = _detect_collective_asymmetry_hazards(_read_text, _read_diff, changed_py)
     attr_consumers = _detect_changed_attribute_consumers(repo, tracked, _read_text, _read_diff, changed_py)
     lock_asymmetry = _detect_thread_lock_asymmetry(tracked, _read_text, _read_diff, changed_py)
-    teardown_asymmetry = _detect_teardown_pairing_asymmetry(_read_text, _read_diff, changed_py)
+    teardown_asymmetry = _detect_teardown_pairing_asymmetry(tracked, _read_text, _read_diff, changed_py)
     resource_leaks = _detect_exception_resource_leaks(tracked, _read_text, _read_diff, changed_py)
+    swallowed_restore = _detect_swallowed_error_on_bool_restore(_read_text, _read_diff, changed_py)
+    asymmetric_drain = _detect_asymmetric_inflight_drain(_read_text, _read_diff, changed_py)
 
     facts: dict[str, Any] = {}
     if import_cycles:
@@ -1790,4 +2146,8 @@ def extract_pr_static_facts(repo, comparison, changed_paths: list[str]) -> dict[
         facts["teardown_pairing_asymmetry"] = teardown_asymmetry
     if resource_leaks:
         facts["exception_resource_leaks"] = resource_leaks
+    if swallowed_restore:
+        facts["swallowed_error_on_bool_restore"] = swallowed_restore
+    if asymmetric_drain:
+        facts["asymmetric_inflight_drain"] = asymmetric_drain
     return facts

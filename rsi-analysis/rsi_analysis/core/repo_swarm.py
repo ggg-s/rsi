@@ -97,10 +97,10 @@ def _subsystem_risk_profile(subsystem: str, paths: list[str]) -> tuple[int, list
 _PHASE_HINTS = {
     "ingress": ("tokenizer", "ingress", *LIFECYCLE_HINTS["entry"]),
     "scheduling": LIFECYCLE_HINTS["scheduling"],
-    "prefill": ("prefill", "prompt", "attention", "model_runner"),
+    "prefill": ("prefill", "prompt", "attention", "model_runner", "kernel", "kernels", "quant", "activation"),
     "kv_transfer": ("disaggregat", "mooncake", "transfer", *LIFECYCLE_HINTS["data_transfer"]),
-    "decode": ("decode", "sampler", *LIFECYCLE_HINTS["execution"]),
-    "response_cleanup": ("cancel", "response", *LIFECYCLE_HINTS["completion_and_cleanup"]),
+    "decode": ("decode", "sampler", "moe", "dispatcher", "speculative", *LIFECYCLE_HINTS["execution"]),
+    "response_cleanup": ("cancel", "response", "parser", "metrics", "detokeniz", *LIFECYCLE_HINTS["completion_and_cleanup"]),
 }
 
 
@@ -153,15 +153,21 @@ def _affinity(phase, path):
 
 
 def assign_pr_phases(clusters):
-    """Give every PR shard a nonempty, disjoint rotation and a shared boundary map."""
+    """Assign every PR shard a nonempty phase lens without capping shard count at 9.
+
+    - All 9 phases in ``ALL_PHASES`` receive a primary owner across ``clusters``
+      (disjoint when ``len(clusters) <= 9``).
+    - When ``len(clusters) > 9``, additional shards receive their highest-affinity
+      lifecycle phase plus any cross-cutting invariant signaled by their own paths,
+      so arbitrarily large PRs can split into fine-grained cohesive shards without
+      starving or mislabeling trailing shards.
+    """
     phases = [*LIFECYCLE_PHASES, *CROSS_CUTTING_PHASES]
-    if not 1 <= len(clusters) <= len(phases):
-        raise ValueError("Expected one to nine PR shards")
+    if len(clusters) < 1:
+        raise ValueError("Expected at least one PR shard")
     owners = {}
     for card in clusters:
         card["required_phases"] = []
-    # Assign strongest signals first. Reserve enough phases for unassigned
-    # subsystems so that no worker falls back to the entire lifecycle.
     scores = {}
     for card in clusters:
         signals = active_cross_cutting_phases(changed_paths=card["paths"])
@@ -174,11 +180,35 @@ def assign_pr_phases(clusters):
     priority = sorted(phases, key=lambda p: -max(scores[p, c["shard_id"]] for c in clusters))
     for phase in priority:
         free = [c for c in clusters if not c["required_phases"]]
-        choices = free if len(free) == len(phases) - len(owners) else clusters
+        if len(clusters) <= len(phases):
+            choices = free if len(free) == len(phases) - len(owners) else clusters
+        else:
+            choices = free if free else clusters
         card = min(choices, key=lambda c: (
             -scores[phase, c["shard_id"]], len(c["required_phases"]), c["shard_id"]))
         card["required_phases"].append(phase)
         owners[phase] = card["shard_id"]
+
+    # For large PRs with >9 shards, ensure every shard has a concrete lifecycle
+    # lens matching its code (even if Pass 1 only gave it a cross-cutting phase),
+    # plus up to one local cross-cutting signal from its own changed paths.
+    lifecycle_order = list(LIFECYCLE_PHASES)
+    default_compute_tiebreak = ["prefill", "decode", "scheduling", "kv_transfer", "response_cleanup", "ingress"]
+    for card in clusters:
+        sid = card["shard_id"]
+        has_lifecycle = any(p in LIFECYCLE_PHASES for p in card["required_phases"])
+        if not card["required_phases"] or (len(clusters) > len(phases) and not has_lifecycle):
+            best_lp = max(
+                lifecycle_order,
+                key=lambda p: (scores[p, sid], -default_compute_tiebreak.index(p)),
+            )
+            if best_lp not in card["required_phases"]:
+                card["required_phases"].insert(0, best_lp)
+        if len(clusters) > len(phases):
+            for cc in CROSS_CUTTING_PHASES:
+                if scores[cc, sid] > 0 and cc not in card["required_phases"] and len(card["required_phases"]) < 2:
+                    card["required_phases"].append(cc)
+
     for card in clusters:
         card["required_phases"].sort(key=phases.index)
         card["phase_owners"] = owners
@@ -222,18 +252,25 @@ def plan_swarm_dispatch(
     combined_lead_subsystems = lead_subsystems + upstream_lead_subsystems
     total_subsystems = len(subsystems) + len(upstream_subsystems)
 
+    total_prod = len(prod_paths) + len(upstream_prod_paths)
     if max_shards and max_shards > 0:
         shard_limit = int(max_shards)
     elif len(prod_paths) <= 60:
         shard_limit = 3
     elif len(prod_paths) <= 250:
         shard_limit = 5
-    else:
+    elif len(prod_paths) <= 350:
         shard_limit = 8
-    if upstream_subsystems and not (max_shards and max_shards > 0):
+    else:
+        # Large repositories scale dynamically with subsystem breadth and file volume
+        # instead of clamping at 8 shards; worker concurrency stays bounded separately.
+        shard_limit = max(8, min(max(total_subsystems, total_prod // 35), (total_prod + 44) // 45))
+    if upstream_subsystems and not (max_shards and max_shards > 0) and shard_limit < 6:
         shard_limit = max(shard_limit, min(6, shard_limit + 1))
-    if total_subsystems:
-        shard_limit = max(1, min(shard_limit, total_subsystems))
+    # Giant subsystems can sub-partition at depth 3 when shard budget exceeds depth-2 count.
+    effective_capacity = max(total_subsystems, (total_prod + 9) // 10) if total_prod > 350 or (max_shards and max_shards > total_subsystems) else total_subsystems
+    if effective_capacity:
+        shard_limit = max(1, min(shard_limit, effective_capacity))
 
     if workers and workers > 0:
         worker_limit = int(workers)
@@ -293,13 +330,39 @@ def scout_repo_subsystems(
     subsystems (e.g. scheduler, KV offload/cache) and their plugin boundaries are
     audited as one unified runtime.
     """
+    repo = _shared_snapshot(repo)
+    upstream = _shared_snapshot(upstream)
     grouped = defaultdict(list)
     paths = getattr(repo, "files", ()) or ()
-    for path in sorted({p for p in paths if isinstance(p, str)}):
-        if is_production_path(path):
-            grouped[_subsystem_key(path)].append(path)
+    sorted_prod_paths = [p for p in sorted({p for p in paths if isinstance(p, str)}) if is_production_path(p)]
+    for path in sorted_prod_paths:
+        grouped[_subsystem_key(path)].append(path)
     if not grouped:
         return []
+
+    # When shard budget allows finer granularity (e.g. full-repo blind sweep on large repos),
+    # split oversized depth-2 subsystems (> 2 * max_files_per_shard) into depth-3 subpackages
+    # so giant directories (like layers/ or kernels/) are not truncated to focus_files[:10].
+    if max_shards > len(LIFECYCLE_PHASES):
+        split_threshold = max(12, int(max_files_per_shard) * 2)
+        expanded = defaultdict(list)
+        for sub_key, sub_paths in grouped.items():
+            if len(sub_paths) > split_threshold:
+                by_d3 = defaultdict(list)
+                for p in sub_paths:
+                    by_d3[_subsystem_key(p, depth=3)].append(p)
+                if len(by_d3) > 1:
+                    tiny_bucket: list[str] = []
+                    for d3_key, d3_paths in sorted(by_d3.items()):
+                        if len(d3_paths) < 4 and len(tiny_bucket) + len(d3_paths) <= int(max_files_per_shard):
+                            tiny_bucket.extend(d3_paths)
+                        else:
+                            expanded[d3_key].extend(d3_paths)
+                    if tiny_bucket:
+                        expanded[sub_key].extend(tiny_bucket)
+                    continue
+            expanded[sub_key].extend(sub_paths)
+        grouped = expanded
 
     lead_path_set = {p for p in lead_paths if isinstance(p, str)}
     lead_subsystems = {_subsystem_key(p) for p in lead_path_set if is_production_path(p)}
@@ -347,22 +410,26 @@ def scout_repo_subsystems(
             )
 
     total_candidates = len(ranked) + len(upstream_ranked)
-    limit = min(max(1, max_shards), len(LIFECYCLE_PHASES), total_candidates)
+    limit = min(max(1, max_shards), total_candidates)
 
-    # Reserve 1-2 dedicated upstream engine shards in joint-runtime mode when
-    # shard budget allows, keeping target shards primary for small budgets.
+    # Reserve dedicated upstream engine shards in joint-runtime mode proportionally
+    # when shard budget allows, keeping target shards primary for small budgets.
     upstream_slots = 0
     if upstream_ranked and limit >= 2:
         if limit >= 3:
-            desired = 2 if (limit >= 5 or len(upstream_lead_subsystems) >= 2) else 1
-            upstream_slots = min(desired, len(upstream_ranked), limit - 1)
+            base_desired = 2 if (limit >= 5 or len(upstream_lead_subsystems) >= 2) else 1
+            scaled_desired = max(base_desired, limit // 4) if limit > 8 else base_desired
+            upstream_slots = min(scaled_desired, len(upstream_ranked), limit - 1)
         elif upstream_lead_subsystems:
             upstream_slots = 1
     target_slots = min(len(ranked), max(1, limit - upstream_slots))
     upstream_slots = min(len(upstream_ranked), limit - target_slots)
 
     target_anchored = {_subsystem_key(path) for score, path in target_anchors.values() if score}
-    selected_target = sorted(ranked, key=lambda k: (k not in lead_subsystems, k not in target_anchored))[:target_slots]
+    selected_target = sorted(
+        ranked,
+        key=lambda k: (k not in lead_subsystems, k not in target_anchored and not any(k.startswith(a + "/") for a in target_anchored)),
+    )[:target_slots]
     upstream_anchored = {_subsystem_key(path) for score, path in upstream_anchors.values() if score}
     selected_upstream = sorted(
         upstream_ranked,
@@ -374,6 +441,7 @@ def scout_repo_subsystems(
     )
     assigned: dict[tuple[str, str], list[str]] = {spec: [] for spec in selected_specs}
     subsystem_owner: dict[tuple[str, str], tuple[str, str]] = {spec: spec for spec in selected_specs}
+    primary_phase_spec: dict[str, tuple[str, str]] = {}
 
     def _phase_candidates(phase: str):
         cands = []
@@ -390,8 +458,7 @@ def scout_repo_subsystems(
             cands.append((best_score + lead_bonus, best_score, (repo_name, subsys), best_path))
         return cands
 
-    # Assign phases with strongest affinity first, keeping all phases anchored to
-    # the same (repo, subsystem) on one owner so focus_files never duplicate.
+    # Pass 1: Assign every lifecycle phase a primary owner across the strongest shards.
     phase_order = sorted(
         LIFECYCLE_PHASES,
         key=lambda ph: -max(c[0] for c in _phase_candidates(ph)),
@@ -400,8 +467,10 @@ def scout_repo_subsystems(
     for phase in phase_order:
         free_specs = [spec for spec in selected_specs if not assigned[spec]]
         cands = _phase_candidates(phase)
-        if free_specs and len(free_specs) >= remaining_phases:
-            cands = [c for c in cands if c[2] in free_specs]
+        if free_specs and (len(selected_specs) <= len(LIFECYCLE_PHASES) and len(free_specs) >= remaining_phases or len(selected_specs) > len(LIFECYCLE_PHASES)):
+            free_cands = [c for c in cands if c[2] in free_specs]
+            if free_cands:
+                cands = free_cands
         best = max(
             cands,
             key=lambda c: (
@@ -414,17 +483,35 @@ def scout_repo_subsystems(
         )
         owner = best[2]
         if best[1] == 0:
-            # Check if the repo-wide anchor for this phase already has an owner.
             t_score, t_path = target_anchors[phase]
             t_key = ("target", _subsystem_key(t_path)) if t_score else None
-            if t_key and t_key in subsystem_owner and not (free_specs and len(free_specs) >= remaining_phases):
+            if t_key and t_key in subsystem_owner and not (free_specs and len(selected_specs) <= len(LIFECYCLE_PHASES) and len(free_specs) >= remaining_phases):
                 owner = subsystem_owner[t_key]
             else:
-                owner = min(selected_specs, key=lambda spec: len(assigned[spec]))
+                pool = free_specs if (free_specs and len(selected_specs) > len(LIFECYCLE_PHASES)) else selected_specs
+                owner = min(pool, key=lambda spec: len(assigned[spec]))
                 if t_key and t_key not in subsystem_owner:
                     subsystem_owner[t_key] = owner
         assigned[owner].append(phase)
+        primary_phase_spec[phase] = owner
         remaining_phases -= 1
+
+    # Pass 2: When limit > 6, give every additional subsystem shard its natural lifecycle lens
+    # so large repos can audit 10, 20, or 40 distinct subsystems without clamping at 6 shards.
+    lifecycle_order = list(LIFECYCLE_PHASES)
+    for spec in selected_specs:
+        if assigned[spec]:
+            continue
+        repo_name, subsys = spec
+        sub_paths = grouped[subsys] if repo_name == "target" else upstream_grouped[subsys]
+        best_ph = max(
+            lifecycle_order,
+            key=lambda ph: (
+                max((_affinity(ph, p) for p in sub_paths), default=0),
+                -lifecycle_order.index(ph),
+            ),
+        )
+        assigned[spec].append(best_ph)
 
     selected_target_set = set(selected_target)
     selected_upstream_set = set(selected_upstream)
@@ -438,10 +525,12 @@ def scout_repo_subsystems(
         risk, themes = upstream_profiles[subsystem] if is_upstream else profiles[subsystem]
         anchors_for_repo = upstream_anchors if is_upstream else target_anchors
         selected_for_repo = selected_upstream_set if is_upstream else selected_target_set
+        is_primary_spec = {ph: primary_phase_spec.get(ph) == (repo_name, subsystem) for ph in phases}
         entries = [
             anchors_for_repo[ph][1]
             for ph in phases
-            if ph in anchors_for_repo and anchors_for_repo[ph][0]
+            if is_primary_spec.get(ph)
+            and ph in anchors_for_repo and anchors_for_repo[ph][0]
             and (anchors_for_repo[ph][1] in local or _subsystem_key(anchors_for_repo[ph][1]) not in selected_for_repo)
         ]
         if not entries:
@@ -496,6 +585,7 @@ def scout_repo_subsystems(
             "focus_files": focus,
             "themes": themes,
             "required_phases": [ph for ph in LIFECYCLE_PHASES if ph in phases],
+            "_primary_phases": [ph for ph in LIFECYCLE_PHASES if is_primary_spec.get(ph)],
         }
         if is_upstream and target_entries:
             card["target_entries"] = target_entries
@@ -511,14 +601,15 @@ def scout_repo_subsystems(
                 if len(locations[dim]) < 4:
                     locations[dim].append(path)
     for card in cards:
-        paths = card["focus_files"]
+        paths = card["focus_files"][:6] if len(cards) > 10 else card["focus_files"]
         facts_repo = upstream if card.get("primary_repo") == "upstream" and upstream is not None else repo
         facts = extract_pr_static_facts(facts_repo, None, paths)
         card["static_program_facts"] = facts
         dimensions = active_cross_cutting_phases(changed_paths=[*paths, *card["upstream_entries"].values()])
         for key, dim in (("collective_asymmetry_hazards", "cross_replica_sync"),
                          ("triton_kernel_hazards", "execution_mode_parity"),
-                         ("attribute_type_splits", "async_step_handoff")):
+                         ("attribute_type_splits", "async_step_handoff"),
+                         ("thread_lock_asymmetry", "async_step_handoff")):
             if facts.get(key) and dim not in dimensions:
                 dimensions.append(dim)
         for dim in dimensions:
@@ -527,10 +618,23 @@ def scout_repo_subsystems(
         if not signals[dim] and not locations[dim]:
             continue
         owner = min(signals[dim] or cards, key=lambda c: len(c["required_phases"]))
-        owner["required_phases"].append(dim)
+        if dim not in owner["required_phases"]:
+            owner["required_phases"].append(dim)
+        owner.setdefault("_primary_phases", []).append(dim)
         owner.setdefault("boundary_leads", {})[dim] = locations[dim]
+        if len(cards) > len(LIFECYCLE_PHASES):
+            for extra_card in signals[dim]:
+                if extra_card is not owner and dim not in extra_card["required_phases"] and len(extra_card["required_phases"]) < 2:
+                    extra_card["required_phases"].append(dim)
 
-    owners = {ph: card["shard_id"] for card in cards for ph in card["required_phases"]}
+    owners = {}
+    for card in cards:
+        for ph in card.get("_primary_phases", []):
+            owners[ph] = card["shard_id"]
+    for card in cards:
+        card.pop("_primary_phases", None)
+        for ph in card["required_phases"]:
+            owners.setdefault(ph, card["shard_id"])
     for card in cards:
         phases = card["required_phases"]
         persp_id, persp_desc = _select_perspective(card["subsystem"], phases, card["focus_files"])
@@ -577,12 +681,15 @@ def merge_blind_swarm_reports(
     by_key = {}
     by_id = {}
     owners = {}
+    phase_rank = {"not_applicable": 0, "checked": 1, "open": 2, "unexamined": 3, "blocked": 4}
+    phase_assignees: dict[str, list[str]] = defaultdict(list)
     for item in shard_results:
         card = item["card"]
+        card_owners = card.get("phase_owners") or {}
         for phase in card.get("required_phases", []):
-            if phase in owners:
-                raise ValueError(f"Duplicate phase assignment: {phase}")
-            owners[phase] = card["shard_id"]
+            phase_assignees[phase].append(card["shard_id"])
+            if phase not in owners:
+                owners[phase] = card_owners.get(phase, card["shard_id"])
     handoffs = []
     merged_coverage: dict[str, dict[str, Any]] = {}
     inspected_target: set[str] = set()
@@ -615,11 +722,33 @@ def merge_blind_swarm_reports(
         inspected_upstream.update((rep.get("inspected_sources") or {}).get("upstream") or [])
 
         task_id = card["shard_id"]
-        for cov in rep.get("coverage") or []:
-            phase = cov.get("phase")
-            if owners.get(phase) != task_id:
-                continue
-            merged_coverage[phase] = {**cov, "owner": task_id}
+        assigned_set = set(card.get("required_phases") or ())
+        cov_by_phase = {
+            c.get("phase"): c
+            for c in (rep.get("coverage") or [])
+            if isinstance(c, dict) and c.get("phase")
+        }
+        for phase in assigned_set:
+            cov = cov_by_phase.get(phase)
+            if cov is None or (cov.get("status") in ("checked", "not_applicable") and not cov.get("evidence") and rep.get("investigation_status") != "converged"):
+                cov = {"phase": phase, "status": "unexamined"}
+            prev = merged_coverage.get(phase)
+            if prev is None:
+                merged_coverage[phase] = {**cov, "owner": owners.get(phase, task_id)}
+            else:
+                new_rank = phase_rank.get(cov.get("status"), 3)
+                prev_rank = phase_rank.get(prev.get("status"), 3)
+                if new_rank > prev_rank or (
+                    new_rank == prev_rank and not prev.get("evidence") and cov.get("evidence")
+                ):
+                    merged_coverage[phase] = {**cov, "owner": owners.get(phase, task_id)}
+                elif new_rank == prev_rank == 1:
+                    merged_ev = list(prev.get("evidence") or [])
+                    for ref in cov.get("evidence") or []:
+                        if ref not in merged_ev:
+                            merged_ev.append(ref)
+                    if merged_ev:
+                        prev["evidence"] = merged_ev
 
         kept_in_shard = 0
         if card.get("kind") == "handoff":
@@ -1244,10 +1373,10 @@ def _bind_handoff(card, repositories):
 
 def _shared_snapshot(snapshot):
     """Coalesce concurrent file loads within this audit, never across snapshots."""
-    if snapshot is None or not hasattr(snapshot, "_source_text"):
+    if snapshot is None or not hasattr(snapshot, "_source_text") or getattr(snapshot, "_is_shared_cached", False):
         return snapshot
     shared = copy.copy(snapshot)
-    load = lru_cache(maxsize=64)(snapshot._source_text)
+    load = lru_cache(maxsize=512)(snapshot._source_text)
     lock = Lock()
 
     def cached_source(path):
@@ -1255,6 +1384,7 @@ def _shared_snapshot(snapshot):
             return load(path)
 
     shared._source_text = cached_source
+    shared._is_shared_cached = True
     return shared
 
 

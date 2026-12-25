@@ -118,10 +118,20 @@ def _extract_changed_hunks(cpath: str, raw_diff: str, max_per_file: int = 6) -> 
         else:
             end = start + count - 1
         func = m.group(3).strip()[:80]
-        if raw_hunks and start <= raw_hunks[-1]["end"] + 25 and raw_hunks[-1]["func"] == func:
-            raw_hunks[-1]["end"] = max(raw_hunks[-1]["end"], end)
+        padded_start = max(1, start - 6)
+        padded_end = end + 10
+        if raw_hunks and (
+            (padded_start <= raw_hunks[-1]["end"] + 25 and raw_hunks[-1]["func"] == func)
+            or (
+                padded_start <= raw_hunks[-1]["end"] + 65
+                and (max(raw_hunks[-1]["end"], padded_end) - raw_hunks[-1]["start"]) <= 140
+            )
+        ):
+            raw_hunks[-1]["end"] = max(raw_hunks[-1]["end"], padded_end)
+            if not raw_hunks[-1]["func"] and func:
+                raw_hunks[-1]["func"] = func
         else:
-            raw_hunks.append({"path": cpath, "start": start, "end": end, "func": func})
+            raw_hunks.append({"path": cpath, "start": padded_start, "end": padded_end, "func": func})
     if len(raw_hunks) <= max_per_file:
         return raw_hunks
     ranked = sorted(
@@ -742,16 +752,20 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             and len(active_prod_paths) >= 5
             and model_factory is not None
         ):
-            # Scale shard count adaptively up to len(ALL_PHASES) (9) for large PRs so
-            # per-shard file counts stay bounded (~22 files/shard) while keeping worker
-            # thread concurrency capped at target_workers.
+            # Scale shard count adaptively by per-shard cognitive budget (~10 files/shard)
+            # with NO hardcoded 9-phase ceiling, while keeping worker thread concurrency
+            # independently bounded by target_workers.
             env_workers = os.environ.get("RSI_MAX_SHARD_WORKERS", "")
             explicit_w = int(workers or 0) or (int(env_workers) if env_workers.isdigit() else 0)
             target_workers = explicit_w or 4
-            adaptive_clusters = max(target_workers, (len(active_prod_paths) + 21) // 22)
-            max_pr_clusters = max(1, min(len(ALL_PHASES), adaptive_clusters))
-            clusters = cluster_pr_paths(active_prod_paths, max_clusters=max_pr_clusters,
-                                        deleted_paths=deleted_set)
+            adaptive_clusters = max(target_workers, (len(active_prod_paths) + 9) // 10)
+            max_pr_clusters = max(1, min(len(active_prod_paths), adaptive_clusters))
+            clusters = cluster_pr_paths(
+                active_prod_paths,
+                max_clusters=max_pr_clusters,
+                max_files_per_shard=10,
+                deleted_paths=deleted_set,
+            )
             if len(clusters) >= 2:
                 assign_pr_phases(clusters)
                 claims = IssueClaims()
@@ -861,6 +875,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         )
         candidates = [] if swarm_task or investigation_mode == "pr_diff" else plan_paths(repo, changed_set)
         pr_diff_excerpt = ""
+        full_shard_diff_text = ""
         changed_hunks: list[dict] = []
         static_program_facts: dict = {}
         if investigation_mode == "pr_diff" and comparison is not None and active_changed:
@@ -935,6 +950,7 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                     if depth_idx < len(fh) and len(changed_hunks) < 32:
                         changed_hunks.append(fh[depth_idx])
             pr_diff_excerpt = "\n\n".join(diff_chunks)
+            full_shard_diff_text = "\n".join(d for d in full_diffs.values() if d)
             try:
                 static_program_facts = extract_pr_static_facts(repo, comparison, active_changed)
             except Exception:
@@ -980,18 +996,36 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
                     static_program_facts = {}
 
         # Also promote orthogonal cross-cutting dimensions deterministically when AST static facts
-        # detect a concrete cross-cutting hazard in the PR diff (without bloating ordinary PRs).
+        # or full shard diffs detect a concrete cross-cutting hazard (never truncated by the 14KB
+        # prompt excerpt budget).
         fact_driven_cc: list[str] = []
         if static_program_facts.get("collective_asymmetry_hazards"):
             fact_driven_cc.append("cross_replica_sync")
         if static_program_facts.get("triton_kernel_hazards"):
             fact_driven_cc.append("execution_mode_parity")
-        if static_program_facts.get("attribute_type_splits") or static_program_facts.get("thread_lock_asymmetry"):
+        if any(
+            static_program_facts.get(k)
+            for k in (
+                "attribute_type_splits",
+                "thread_lock_asymmetry",
+                "teardown_pairing_asymmetry",
+                "swallowed_error_on_bool_restore",
+                "asymmetric_inflight_drain",
+            )
+        ):
             fact_driven_cc.append("async_step_handoff")
-        if investigation_mode == "pr_diff" and pr_diff_excerpt:
-            for dim in _detect_diff_cross_cutting_phases(pr_diff_excerpt):
+        diff_probe_text = full_shard_diff_text or pr_diff_excerpt
+        if investigation_mode == "pr_diff" and diff_probe_text:
+            for dim in _detect_diff_cross_cutting_phases(diff_probe_text):
                 if dim not in fact_driven_cc:
                     fact_driven_cc.append(dim)
+            if (
+                "execution_mode_parity" not in fact_driven_cc
+                and scenario
+                and any(k in scenario.lower() for k in ("cuda-graph", "cudagraph", "compilation-config", "torch.compile"))
+                and _DIFF_EXEC_MODE_RE.search(diff_probe_text)
+            ):
+                fact_driven_cc.append("execution_mode_parity")
         for dim in fact_driven_cc:
             if dim not in active_cc:
                 active_cc.append(dim)
@@ -1003,7 +1037,13 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
         enforce_cc = bool(required_cc)
         active_phases = list(LIFECYCLE_PHASES) + (required_cc if enforce_cc else [])
         if _shard_scope:
-            active_phases = _shard_scope["required_phases"]
+            active_phases = list(_shard_scope["required_phases"])
+            # Preserve any orthogonal cross-cutting invariant concretely triggered by
+            # this shard's own diff or AST facts so a shard never misses an in-file
+            # execution-mode or concurrency hazard due to a narrow primary phase label.
+            for dim in fact_driven_cc:
+                if dim not in active_phases and len(active_phases) < 3:
+                    active_phases.append(dim)
             required_cc = [ph for ph in active_phases if ph not in LIFECYCLE_PHASES]
             enforce_cc = bool(required_cc)
             topo_leads = {k: v for k, v in topo_leads.items() if k in required_cc}
@@ -1042,7 +1082,12 @@ def analyze(repo, model, max_turns=None, *, upstream=None, scenario=None, sympto
             **({"changed_path_statuses": dict(list(non_modified_statuses.items())[:60])} if non_modified_statuses else {}),
             **({"non_production_changed_count": len(non_prod_paths)} if comparison and non_prod_paths else {}),
             **(
-                {"shard_scope": {k: v for k, v in _shard_scope.items() if k != "paths"}}
+                {
+                    "shard_scope": {
+                        **{k: v for k, v in _shard_scope.items() if k != "paths"},
+                        "required_phases": list(active_phases),
+                    }
+                }
                 if _shard_scope is not None
                 else {}
             ),

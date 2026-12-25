@@ -1585,6 +1585,13 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     # 2. PRDIFF-03: missing/invalid phase (`id=None` or non-phase typo) recorded while
                     #    working on `phase:<P>`, and `<P>` is now accepted as checked / not_applicable.
                     #    (Preserves foreign-shard phase claims where `eid in ALL_PHASES` and `eid != owner_phase`.)
+                if ekind == "coverage":
+                    all_active_cov_closed = bool(active_phases) and all(
+                        coverage.get(ph, {}).get("status") in ("checked", "not_applicable")
+                        for ph in active_phases
+                    )
+                    if all_active_cov_closed and (eid in (None, "") or eid not in ALL_PHASES):
+                        continue
                     if (
                         owner_phase
                         and coverage.get(owner_phase, {}).get("status") in ("checked", "not_applicable")
@@ -1613,7 +1620,7 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                         rec_text = json.dumps(rec_obj, ensure_ascii=False) if isinstance(rec_obj, dict) else str(rec_obj or "")
                         embedded_ids = [
                             m.group(1)
-                            for m in re.finditer(r'"id"\s*:\s*"([A-Za-z][A-Za-z0-9_-]{0,31})"', rec_text)
+                            for m in re.finditer(r'"id"\s*:\s*"(?:issue:)?([A-Za-z][A-Za-z0-9_-]{0,31})"', rec_text)
                         ]
                         if any(
                             mid in issues and issues[mid].get("status") in ("supported", "refuted", "blocked")
@@ -1798,25 +1805,103 @@ def investigate(sources, model, prompt, context, inspect, *, call_limit=None, ma
                     )
                 static_facts_map = context.get("static_program_facts") or {}
                 unread_hazards: list[str] = []
-                for h_key in ("thread_lock_asymmetry", "teardown_pairing_asymmetry", "exception_resource_leaks"):
-                    for entry in static_facts_map.get(h_key) or []:
-                        if not isinstance(entry, dict):
-                            continue
-                        h_path = entry.get("path")
-                        h_line = int(entry.get("line") or 1)
-                        if h_path and not any(
-                            r.get("path") == h_path and int(r.get("start", 0)) <= h_line <= int(r.get("end", 0))
+                undispositioned_hazards: list[str] = []
+                gated_hazards: list[tuple[str, dict]] = []
+                for h_key in (
+                    "teardown_pairing_asymmetry",
+                    "swallowed_error_on_bool_restore",
+                    "asymmetric_inflight_drain",
+                    "exception_resource_leaks",
+                    "thread_lock_asymmetry",
+                ):
+                    for entry in (static_facts_map.get(h_key) or [])[:2]:
+                        if isinstance(entry, dict) and entry.get("path"):
+                            gated_hazards.append((h_key, entry))
+                for h_key, entry in gated_hazards[:6]:
+                    h_path = str(entry.get("path"))
+                    h_line = int(entry.get("line") or 1)
+                    fn_lbl = str(entry.get("method") or entry.get("function") or "")
+                    attr_lbl = str(
+                        entry.get("attribute")
+                        or entry.get("container")
+                        or entry.get("handle_field")
+                        or entry.get("inflight_counter")
+                        or ""
+                    )
+                    lbl = f"{h_path}:{h_line}({fn_lbl or h_key})"
+                    if not any(
+                        r.get("path") == h_path and int(r.get("start", 0)) <= h_line <= int(r.get("end", 0))
+                        for r in target_reads
+                    ):
+                        if lbl not in unread_hazards:
+                            unread_hazards.append(lbl)
+                        continue
+                    # Also require reading any pinned 1-hop callee definitions (e.g. `.abort()` vs `.clear()`)
+                    missing_callee = False
+                    for cdef in (entry.get("callee_definitions") or [])[:2]:
+                        c_path = cdef.get("path")
+                        c_start = int(cdef.get("start_line") or 1)
+                        c_end = int(cdef.get("end_line") or c_start)
+                        if c_path and not any(
+                            r.get("path") == c_path and int(r.get("start", 0)) <= c_start + 5 and int(r.get("end", 0)) >= min(c_end, c_start + 8)
                             for r in target_reads
                         ):
-                            fn_lbl = entry.get("method") or entry.get("function") or h_key
-                            lbl = f"{h_path}:{h_line}({fn_lbl})"
-                            if lbl not in unread_hazards:
-                                unread_hazards.append(lbl)
+                            c_lbl = f"{c_path}:{c_start}-{c_end}({cdef.get('qualified_name') or cdef.get('method')})"
+                            if c_lbl not in unread_hazards:
+                                unread_hazards.append(c_lbl)
+                            missing_callee = True
+                    if missing_callee:
+                        continue
+                    # Require an explicit, tightly-scoped disposition (no ±65-line neighbor accidental bypass!)
+                    if total_calls < 85:
+                        base_name = h_path.rsplit("/", 1)[-1]
+                        tokens = [t for t in (fn_lbl, attr_lbl) if len(t) >= 4]
+                        explained = False
+                        for iss in issues.values():
+                            for ev in (iss.get("evidence") or []) + ((iss.get("countercheck") or {}).get("evidence") or []):
+                                if isinstance(ev, dict) and ev.get("path") == h_path:
+                                    ev_s = int(ev.get("start") or ev.get("start_line") or 0)
+                                    ev_e = int(ev.get("end") or ev.get("end_line") or ev_s)
+                                    if ev_s - 20 <= h_line <= ev_e + 20:
+                                        explained = True
+                                        break
+                            if explained:
+                                break
+                            blob = " ".join(str(iss.get(k) or "") for k in ("question", "observation", "decision"))
+                            if base_name in blob and (not tokens or any(t in blob for t in tokens)):
+                                explained = True
+                                break
+                        if not explained:
+                            for cov in coverage.values():
+                                cov_obs = str(cov.get("observation") or "")
+                                if fn_lbl and len(fn_lbl) >= 5 and fn_lbl in cov_obs:
+                                    explained = True
+                                    break
+                                for ev in cov.get("evidence") or []:
+                                    if isinstance(ev, dict) and ev.get("path") == h_path:
+                                        ev_s = int(ev.get("start") or ev.get("start_line") or 0)
+                                        ev_e = int(ev.get("end") or ev.get("end_line") or ev_s)
+                                        if ev_s - 12 <= h_line <= ev_e + 12 and (
+                                            not tokens or any(t in cov_obs for t in tokens)
+                                        ):
+                                            explained = True
+                                            break
+                                if explained:
+                                    break
+                        if not explained and lbl not in undispositioned_hazards:
+                            undispositioned_hazards.append(lbl)
                 if unread_hazards:
                     raise ValueError(
                         f"Continue PR-diff investigation. Uninspected static concurrency/resource hazard site(s): "
                         f"{unread_hazards[:6]}. Read the cited line(s) and verify lock symmetry, abort/clear "
                         "teardown pairing, and exception-path handle cleanup before finishing."
+                    )
+                if undispositioned_hazards:
+                    raise ValueError(
+                        f"Continue PR-diff investigation. Undispositioned static concurrency/resource hazard site(s): "
+                        f"{undispositioned_hazards[:4]}. Do not drop remaining hazard sites after finding one issue: "
+                        "for each site, either record an issue (`report_discovery` -> `supported`/`blocked`/`refuted`) "
+                        "or cite its read window / method name in `update_coverage` explaining why it is safe."
                     )
         unverified_cc = [
             phase for phase in required_cc

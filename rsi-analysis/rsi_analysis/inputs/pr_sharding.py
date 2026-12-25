@@ -408,15 +408,21 @@ def cluster_pr_paths(
     for path in sorted(active_paths):
         grouped[_subsystem_key(path, depth=2)].append(path)
 
-    # Scale per-cluster split threshold with total PR size so medium/cohesive subsystems
-    # (e.g. a 12-file transport package in a 200-file PR) stay together instead of being
-    # shattered into 1-file subpackages and merged into unrelated shards.
+    # Scale per-cluster split threshold by cognitive budget (~max_files_per_shard),
+    # while allowing moderate, cohesive depth-2 subsystems (<=20 files and <=1/6 of
+    # a large multi-subsystem PR, e.g. a transport or speculative package) to stay
+    # unified in one shard rather than splintering base/subclass files across shards.
     target_avg = (len(active_paths) + max(1, int(max_clusters)) - 1) // max(1, int(max_clusters))
-    cap = max(2, int(max_files_per_shard), min(16, max(int(max_files_per_shard), (target_avg * 2) // 3)))
+    cap = max(2, int(max_files_per_shard), min(14, max(int(max_files_per_shard), (target_avg * 2) // 3)))
+    cohesive_pkg_cap = (
+        min(20, max(cap, len(active_paths) // 8))
+        if len(grouped) >= 6 and max_clusters >= 6
+        else cap
+    )
 
     clusters: list[dict] = []
     for key, paths in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        if len(paths) <= cap:
+        if len(paths) <= cohesive_pkg_cap:
             clusters.append({"name": key, "paths": paths, "roots": {key}})
             continue
         subgrouped: dict[str, list[str]] = defaultdict(list)
@@ -554,17 +560,45 @@ def merge_shard_reports(shard_reports: list[dict], *, comparison, pr_metadata: d
         inspected_upstream.update((rep.get("inspected_sources") or {}).get("upstream") or [])
 
         assigned = shard.get("required_phases")
-        for phase in assigned or []:
-            if phase in owners:
-                raise ValueError(f"Duplicate PR phase assignment: {phase}")
-            owners[phase] = shard_id
-        for cov in rep.get("coverage") or []:
-            ph = cov.get("phase")
-            if ph not in ALL_PHASES or (assigned is not None and ph not in assigned):
-                continue
-            prev = merged_coverage.get(ph)
-            if prev is None or phase_rank.get(cov.get("status"), 3) > phase_rank.get(prev.get("status"), 3):
-                merged_coverage[ph] = {**cov, "owner": shard_id}
+        cov_by_phase = {
+            cov.get("phase"): cov
+            for cov in (rep.get("coverage") or [])
+            if isinstance(cov, dict) and cov.get("phase") in ALL_PHASES
+        }
+        if assigned is not None:
+            for ph in assigned:
+                if ph not in ALL_PHASES:
+                    continue
+                owners.setdefault(ph, shard_id)
+                cov = cov_by_phase.get(ph, {"phase": ph, "status": "unexamined"})
+                prev = merged_coverage.get(ph)
+                if prev is None:
+                    merged_coverage[ph] = {**cov, "owner": shard_id}
+                else:
+                    new_rank = phase_rank.get(cov.get("status"), 3)
+                    prev_rank = phase_rank.get(prev.get("status"), 3)
+                    if new_rank > prev_rank:
+                        merged_coverage[ph] = {**cov, "owner": shard_id}
+                    elif new_rank == prev_rank == 1:
+                        merged_ev = list(prev.get("evidence") or [])
+                        for ref in cov.get("evidence") or []:
+                            if ref not in merged_ev:
+                                merged_ev.append(ref)
+                        if merged_ev:
+                            prev["evidence"] = merged_ev
+            # Also fold in any dynamically promoted cross-cutting coverage reported by this shard.
+            for ph, cov in cov_by_phase.items():
+                if ph in assigned:
+                    continue
+                owners.setdefault(ph, shard_id)
+                prev = merged_coverage.get(ph)
+                if prev is None or phase_rank.get(cov.get("status"), 3) > phase_rank.get(prev.get("status"), 3):
+                    merged_coverage[ph] = {**cov, "owner": shard_id}
+        else:
+            for ph, cov in cov_by_phase.items():
+                prev = merged_coverage.get(ph)
+                if prev is None or phase_rank.get(cov.get("status"), 3) > phase_rank.get(prev.get("status"), 3):
+                    merged_coverage[ph] = {**cov, "owner": shard_id}
 
         for issue in rep.get("issues") or []:
             row = {**issue, "original_id": issue.get("id"), "shard_id": shard_id}
