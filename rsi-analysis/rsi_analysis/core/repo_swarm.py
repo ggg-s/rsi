@@ -903,6 +903,7 @@ def _critic_context(supported):
     compact = [
         {
             "id": i.get("id"),
+            "attribution": i.get("attribution"),
             "subsystem": i.get("discovered_by_subsystem"),
             "phase": i.get("phase"),
             "question": str(i.get("question") or "")[:240],
@@ -922,6 +923,7 @@ def _critic_context(supported):
         "You are an independent red-team Critic auditing merged findings from parallel subsystem auditors.\n"
         "For each issue ID, judge whether the claim is concrete & well-evidenced (`KEEP`), "
         "a likely duplicate of another listed issue (`DUPLICATE`), or speculative/unproven (`DOWNGRADE_NEEDS_VERIFY`).\n"
+        "For DUPLICATE, set duplicate_of to a KEEP issue ID with the same mechanism and PR attribution.\n"
         "Also note any concrete cross-subsystem seam interactions.\n"
         "Return ONLY one raw JSON object:\n"
         '{"reviews": [{"id": "I1", "verdict": "KEEP"|"DUPLICATE"|"DOWNGRADE_NEEDS_VERIFY", "reason": "<=100 chars"}], '
@@ -1067,6 +1069,8 @@ def _validate_critic_batch_reviews(result, expected):
         if verdict not in ("KEEP", "DUPLICATE", "DOWNGRADE_NEEDS_VERIFY"):
             return None, "Invalid Critic recommendation"
         reviews[iid] = {"verdict": verdict, "reason": str(review.get("reason") or "")[:160]}
+        if verdict == "DUPLICATE":
+            reviews[iid]["duplicate_of"] = str(review.get("duplicate_of") or "")
     if reviews.keys() != expected.keys():
         missing = sorted(set(expected) - set(reviews))
         return None, f"Incomplete Critic batch (missing IDs: {missing})"
@@ -1092,6 +1096,8 @@ def _salvage_partial_critic_reviews(result, expected):
         verdict = _critic_recommendation(copy.deepcopy(expected[iid]), copy.deepcopy(review))
         if verdict in ("KEEP", "DUPLICATE", "DOWNGRADE_NEEDS_VERIFY"):
             salvaged[iid] = {"verdict": verdict, "reason": str(review.get("reason") or "")[:160]}
+            if verdict == "DUPLICATE":
+                salvaged[iid]["duplicate_of"] = str(review.get("duplicate_of") or "")
     return salvaged
 
 
@@ -1239,6 +1245,26 @@ def run_critic_pass(
                     "reason": "Review incomplete",
                     "incomplete": True,
                 }
+    # A duplicate disappears from both the PR verdict and the verification queue.
+    # Never discard the only representative, including after partial batch recovery.
+    representatives = {i["id"]: i.get("attribution") for i in supported
+                       if by_id.get(i["id"], {}).get("verdict") == "KEEP"}
+    # Older, unscoped reports have no duplicate_of. Only infer an unambiguous peer.
+    peers = [key for key, attr in representatives.items() if not attr]
+    if not peers:
+        peers = [i["id"] for i in supported if not i.get("attribution")
+                 and by_id.get(i["id"], {}).get("verdict") == "DOWNGRADE_NEEDS_VERIFY"]
+    for issue in supported:
+        review = by_id.get(issue["id"])
+        if not review or review["verdict"] != "DUPLICATE":
+            continue
+        primary = review["duplicate_of"]
+        if not primary and not issue.get("attribution") and len(peers) == 1:
+            review["duplicate_of"] = peers[0]
+            continue
+        if primary not in representatives or representatives[primary] != issue.get("attribution"):
+            by_id[issue["id"]] = {"verdict": "DOWNGRADE_NEEDS_VERIFY",
+                                  "reason": "Missing or inconsistent duplicate reference"}
     if errors:
         merged_report["review_status"] = "partial"
         merged_report["critic_status"] = "partial"

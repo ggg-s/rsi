@@ -31,8 +31,7 @@ from pathlib import Path
 from rsi_orchestrator.paths_util import ANALYSIS_MAIN
 from rsi_orchestrator.paths_util import PROJECT_DIR, REPO_ROOT, RESOURCES_DIR
 
-from rsi_analysis.inputs.pr_input import effective_issues
-from rsi_analysis.inputs.pr_sharding import is_production_path, split_production_paths
+from rsi_analysis.core.assessment import effective_issues, is_production_path, split_production_paths
 
 HERE = PROJECT_DIR
 _REF_RE = re.compile(
@@ -323,8 +322,7 @@ def build_llm_mechanism_judge(
 ):
     """Build a frozen, content-hashed LLM-as-a-Judge that evaluates defect mechanism alignment.
 
-    Strictly offline (reads local git fix diff only; zero GitHub calls) and frozen outside
-    CODE_EVOLUTION_ALLOWLIST to prevent reward hacking.
+    Reads local git fix diffs only. The source policy protects this evaluator.
     """
     cache_lock = threading.Lock()
     cache: dict[str, dict] = {}

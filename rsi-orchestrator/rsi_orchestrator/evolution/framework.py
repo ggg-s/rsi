@@ -11,7 +11,7 @@ from pathlib import Path
 from . import code_policy as policy
 
 SCHEMA = "rsi.framework/v1"
-PACKAGES = {"rsi-analysis": "rsi_analysis", "rsi-mock": "rsi_mock"}
+PACKAGES = {"rsi-analysis": "rsi_analysis", "rsi-mock": "rsi_mock", "rsi-orchestrator": "rsi_orchestrator"}
 PREFIXES = {k: f"{k}/{v}/framework/" for k, v in PACKAGES.items()}
 
 
@@ -25,14 +25,32 @@ def module_path(name):
 
 
 def checked_path(root, name):
-    if name not in policy.ALLOWED and not module_path(name):
+    if not policy.editable(name) and not module_path(name):
         raise ValueError(f"Protected framework target: {name}")
     path = root / name
+    parent = root
+    for part in Path(name).parts:
+        if parent.is_symlink():
+            raise ValueError("Linked source directory")
+        if parent.is_dir() and any(p.name.casefold() == part.casefold() and p.name != part
+                                   for p in parent.iterdir()):
+            raise ValueError("Ambiguous source path")
+        parent = parent / part
     if path.resolve() != root.resolve() / name or path.is_symlink():
         raise ValueError("Linked framework path")
     if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
         raise ValueError("Expected an ordinary unlinked source file")
     return path
+
+
+def permitted(root, name, allowlist=None):
+    if not isinstance(name, str) or (allowlist is not None and name not in allowlist):
+        return False
+    try:
+        checked_path(root, name)
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def modules(root):
@@ -48,6 +66,12 @@ def flow_context(root):
     """Read the public interfaces and local call graph, never the sealed suite."""
     phases = [
         ("ingress", "rsi-analysis/rsi_analysis/cli/main.py", "request -> snapshot, scope and budget"),
+        ("static_analysis", policy.STATIC, "sources and diffs -> static facts"),
+        ("runtime_analysis", policy.RUNTIME, "logs -> runtime facts"),
+        ("search", policy.PATHS, "scenario and repository -> investigation leads"),
+        ("context", policy.CONTEXT, "investigation history -> model context"),
+        ("guidance", policy.LIFECYCLE, "phase -> investigation guidance"),
+        ("probes", policy.PROBES, "changed paths and diff -> ranked probe targets"),
         ("dispatch", policy.SWARM, "snapshot -> task owners, handoffs, Critic recommendations"),
         ("investigation", policy.ROTATION, "work items -> evidence-backed findings"),
         ("pr_shards", policy.SHARDING, "changed paths -> review shards"),
@@ -55,6 +79,8 @@ def flow_context(root):
         ("simulation", policy.DISTRIBUTED, "configuration -> runtime fixtures"),
         ("execution", "rsi-mock/rsi_mock/pr_mock_e2e.py", "plan -> execution evidence"),
         ("adjudication", "rsi-orchestrator/rsi_orchestrator/verification/auto_repro.py", "evidence -> verdicts"),
+        ("strategy", policy.EVOLUTION + "proposals.py", "evidence -> decisions and proposals"),
+        ("instructions", policy.DECISION_PROMPTS, "decision and proposal guidance"),
         ("feedback", "rsi-orchestrator/rsi_orchestrator/evolution/outer_loop.py", "development failures -> proposal"),
         ("benchmark", "rsi-orchestrator/rsi_orchestrator/evolution/benchmark_suite.py", "observations -> per-case scores"),
         ("review", "rsi-orchestrator/rsi_orchestrator/evolution/safeguards.py", "independent regression and holdout review"),
@@ -63,12 +89,13 @@ def flow_context(root):
     stages = []
     for stage, name, contract in phases:
         path = root / name
-        row = {"stage": stage, "path": name, "contract": contract, "editable": policy.BODIES.get(name, ())}
+        row = {"stage": stage, "path": name, "contract": contract,
+               "editable": policy.editable(name), "protected_definitions": sorted(policy.LOCKED.get(name, ()))}
         if path.is_file() and path.resolve() == root.resolve() / name:
             tree = ast.parse(path.read_bytes())
             row["interfaces"] = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
             row["signatures"] = {n.name: ast.unparse(n.args) for n in tree.body
-                                 if isinstance(n, ast.FunctionDef) and n.name in row["editable"]}
+                                 if isinstance(n, ast.FunctionDef) and row["editable"] and n.name not in row["protected_definitions"]}
             row["callers"] = {
                 n.name: sorted({child.func.id for child in ast.walk(n) if isinstance(child, ast.Call)
                                 and isinstance(child.func, ast.Name) and child.func.id in policy.DIRECT})
@@ -104,6 +131,8 @@ def _imports(name, tree):
     for node in ast.walk(tree):
         if not isinstance(node, ast.ImportFrom):
             continue
+        if not module_path(name) and ".framework." not in (node.module or ""):
+            continue
         if node.level or not (node.module or "").startswith(prefix):
             raise ValueError("Only same-component framework imports allowed")
         dep = PREFIXES[component] + node.module[len(prefix):] + ".py"
@@ -126,45 +155,43 @@ def _function(name, node):
 
 
 def validate(root, data):
-    """Validate all sources and every import before writing any of them, including temporary copies."""
+    """Check source changes and managed helper imports before writing any file."""
     doc = json.loads(data)
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("files"), list):
         raise ValueError("Malformed framework proposal")
-    sources, bodies = {}, {}
+    sources, operations = {}, set()
     for entry in doc["files"]:
         if not isinstance(entry, dict) or set(entry) != {"path", "source", "base"}:
             raise ValueError("Malformed framework entry")
         name, source = entry["path"], entry["source"]
         path = checked_path(root, name)
-        if name.casefold() in {s.casefold() for s in sources} or not isinstance(source, str):
+        if name.casefold() in {s.casefold() for s in sources} or (source is not None and not isinstance(source, str)):
             raise ValueError("Duplicate or malformed framework file")
         before = path.read_bytes() if path.is_file() else None
         if entry["base"] != (sha(before) if before is not None else None):
             raise ValueError("Framework source changed since proposal")
-        if not source.strip() or before == source.encode() or (before is None and not module_path(name)):
-            raise ValueError("Missing source, empty change or illegal new file")
-        if name not in policy.BODIES and not module_path(name):
-            raise ValueError("Framework changes must target strategy entry points or helper modules")
-        compile(source.encode(), name, "exec", dont_inherit=True)
-        if ast.dump(ast.parse(source)) != ast.dump(ast.parse(source.encode())):
-            raise ValueError("Source encoding changed")
-        if name in policy.BODIES:
-            a, old = policy._extract(before.decode(), policy.BODIES[name])
-            b, new = policy._extract(source, policy.BODIES[name])
-            if a != b or old.keys() != new.keys():
-                raise ValueError("Protected logic, imports or public signature changed")
-            changed = {k: new[k] for k in old if ast.dump(old[k]) != ast.dump(new[k])}
-            if not changed:
-                raise ValueError("No functional framework change")
-            for op, body in changed.items():
-                bodies[op] = (name, body)
+        if source is not None and (not source.strip() or before == source.encode()):
+            raise ValueError("Missing source or empty change")
+        if module_path(name):
+            if source is not None:
+                compile(source.encode(), name, "exec", dont_inherit=True)
+                if ast.dump(ast.parse(source)) != ast.dump(ast.parse(source.encode())):
+                    raise ValueError("Source encoding changed")
+            elif before is None:
+                raise ValueError("Missing helper")
+        else:
+            operations.update(policy.validate_source(name, before.decode() if before is not None else None, source))
         sources[name] = source
+    if not sources:
+        raise ValueError("Empty proposal")
 
     # Rebuild dependencies from the complete checkout. Updating a helper in a later
     # generation must re-test every existing caller, not just the originally changed one.
     helpers, edges = {}, {}
     for name in set(modules(root)) | {s for s in sources if module_path(s)}:
         source = sources.get(name)
+        if name in sources and source is None:
+            continue
         tree = ast.parse(source if source is not None else checked_path(root, name).read_bytes())
         definitions = {}
         for fn in tree.body:
@@ -179,8 +206,9 @@ def validate(root, data):
             edges[(name, key)] = body
     for name, names in policy.BODIES.items():
         path = checked_path(root, name)
-        if path.is_file():
-            _, entries = policy._extract(sources.get(name) or path.read_text(encoding="utf-8"), names)
+        if name in sources or path.is_file():
+            content = sources[name] if name in sources else path.read_text(encoding="utf-8")
+            _, entries = policy._extract(content or "", names)
             for op, body in entries.items():
                 edges[(name, op)] = body
     graph = {}
@@ -193,8 +221,8 @@ def validate(root, data):
             if fn not in helpers.get(dep, {}) or fn not in calls:
                 raise ValueError("Missing or unused framework import")
         graph[key] = targets
-        if module_path(name) or op in bodies:
-            policy._check_body(name, body, framework_calls={f for _, f in targets})
+        if module_path(name):
+            policy.check_helper(body, {f for _, f in targets})
     reached, memo = set(), {}
     def visit(key, chain):
         if key in chain:
@@ -205,16 +233,15 @@ def validate(root, data):
         hits = [visit(dep, chain | {key}) for dep in graph[key]]
         memo[key] = (key[0] in sources and module_path(key[0])) or any(hits)
         return memo[key]
-    operations = set(bodies)
     for key in graph:
         if key[0] in policy.BODIES and visit(key, set()):
             operations.add(key[1])
-    if not operations or any(key not in reached for key in edges if key[0] in sources and module_path(key[0])):
+    if any(key not in reached for key in edges if key[0] in sources and module_path(key[0])):
         raise ValueError("Every new function must be reachable from a tested entry point")
     return sources, sorted(operations)
 
 def require_execution(sources, score):
-    required = {path + ":" + node.name for path, source in sources.items() if module_path(path)
+    required = {path + ":" + node.name for path, source in sources.items() if module_path(path) and source is not None
                 for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
     exercised = {name for row in score["cases"] for name in row.get("executed_helpers", ())}
     if not required <= exercised:

@@ -14,6 +14,31 @@ def report_for(commit, count=1):
 
 
 class CriticReviewTest(unittest.TestCase):
+    def test_pr_duplicates_need_a_retained_issue_with_matching_attribution(self):
+        for primary, attr, expected in [
+            ("0", "introduced_by_pr", "duplicate"),
+            ("0", "pre_existing", "open"),
+            ("1", "introduced_by_pr", "open"),
+            ("missing", "introduced_by_pr", "open"),
+        ]:
+            report = report_for("a", 2)
+            report["issues"][0]["attribution"] = attr
+            report["issues"][1]["attribution"] = "introduced_by_pr"
+            model = Mock()
+            model.respond.return_value = json.dumps({"reviews": [
+                {"id": "0", "verdict": "KEEP"},
+                {"id": "1", "verdict": "DUPLICATE", "duplicate_of": primary},
+            ]})
+            run_critic_pass(report, model)
+            self.assertEqual(report["issues"][1]["effective_status"], expected)
+
+        report = report_for("a")
+        report["investigation_mode"] = "pr_diff"
+        model.respond.return_value = '{"reviews":[{"id":"0","verdict":"DUPLICATE"}]}'
+        run_critic_pass(report, model)
+        self.assertEqual(report["pr_verdict"]["decision"], "NEEDS_DYNAMIC_VERIFY")
+        self.assertEqual(report["pr_verdict"]["needs_verify_issue_ids"], ["0"])
+
     def test_critic_and_pr_decision_agree_even_after_rebuild(self):
         from rsi_analysis.inputs.pr_input import build_pr_verdict
 

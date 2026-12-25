@@ -14,6 +14,8 @@ from rsi_orchestrator.paths_util import ANALYSIS_MAIN
 from rsi_orchestrator.paths_util import METHODS_BASE, PROJECT_DIR, RESOURCES_DIR
 from typing import Callable
 
+from .proposals import add_strategy_arguments
+
 from . import safeguards as guard
 from rsi_orchestrator.verification.auto_repro import verify_report
 from rsi_orchestrator.knowledge.method_library import MethodLibrary
@@ -156,6 +158,9 @@ def run_inner_loop(
     provider: str = "antigravity",
     model_name: str | None = None,
     reasoning_effort: str | None = None,
+    strategy_provider: str | None = None,
+    strategy_model: str | None = None,
+    strategy_reasoning_effort: str | None = None,
     base_ref: str | None = None,
     previous_release: str | None = None,
     target_ref: str | None = None,
@@ -335,7 +340,8 @@ def run_inner_loop(
             methods_base=methods_base,
             current_store=active_store,
         )
-        if strategy_decider is None and reflect_proposer is not None and code_proposer is None:
+        if (strategy_decider is None and reflect_proposer is not None and code_proposer is None
+                and not (strategy_provider or strategy_model or strategy_reasoning_effort)):
             # Backward-compatible test harness default when only a rule proposer is injected
             strategy_decision = {
                 "strategy": "RULE_EVOLVE",
@@ -357,6 +363,9 @@ def run_inner_loop(
                 provider=provider,
                 model_name=model_name,
                 reasoning_effort=reasoning_effort,
+                strategy_provider=strategy_provider,
+                strategy_model=strategy_model,
+                strategy_reasoning_effort=strategy_reasoning_effort,
             )
         round_record["strategy_decision"] = strategy_decision
         strategy = strategy_decision["strategy"]
@@ -385,6 +394,7 @@ def run_inner_loop(
                 candidate_store=candidate_store,
                 target=target_label,
                 proposer=reflect_proposer,
+                focus_guidance=strategy_decision.get("focus_guidance", ""),
                 provider=provider,
                 model_name=model_name,
                 reasoning_effort=reasoning_effort,
@@ -483,7 +493,10 @@ def run_inner_loop(
             if patch_path is not None and patch_path.is_file():
                 shutil.copy2(patch_path, staged_dir / "code.patch")
             round_record["staged_dir"] = str(staged_dir)
-            if working_store is not None and patch_path is None:
+            # An unchanged score can be staged for batch review, but should not feed itself.
+            improved = (candidate_score["confirmed_hits"] > baseline_score["confirmed_hits"]
+                        or candidate_score["false_positives"] < baseline_score["false_positives"])
+            if working_store is not None and patch_path is None and improved:
                 # Hot-update daily working pool (keeping official methods_store untouched for outer_loop audit)
                 official_entries = json.loads(methods_store.read_text(encoding="utf-8")) if methods_store.is_file() else []
                 official_keys = {
@@ -515,13 +528,13 @@ def run_inner_loop(
                     qf.write(json.dumps(queue_entry, ensure_ascii=False) + "\n")
         rounds.append(round_record)
 
-        if gate_res["passed"] and working_store is not None and patch_path is None and iteration < total_iters:
+        if round_record.get("working_store_updated") and iteration < total_iters:
             stop_reason = "working_pool_updated"
             continue
 
         stop_reason = (
             "working_pool_updated"
-            if (gate_res["passed"] and working_store is not None and patch_path is None)
+            if round_record.get("working_store_updated")
             else ("staged_candidate_for_batch_regression" if gate_res["passed"] else "gate_rejected_rolled_back")
         )
         break
@@ -553,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--working-store", type=Path, default=WORKING_METHODS_DEFAULT,
                         help="Daily hot-loaded working methods store (auto-updated on verified inner-loop gains)")
     parser.add_argument("--staged-queue", type=Path, default=STAGED_QUEUE_DEFAULT,
-                        help="Global staged candidate queue consumed by outer_loop batch review")
+                        help="Append staged candidate locations to this JSONL file")
     parser.add_argument("--stage-only", action="store_true",
                         help="Only stage candidates in --work-dir without updating --working-store")
     parser.add_argument("--eval-only", action="store_true",
@@ -568,6 +581,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-workspace-container", default="/workspace")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", help="Model name for analysis, probe synthesis, and reflection")
+    add_strategy_arguments(parser)
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"),
                         help="Explicit reasoning effort for analysis and synthesis models")
     parser.add_argument("--base", dest="base_ref", help="Optional git base ref for PR/branch diff analysis")
@@ -600,6 +614,9 @@ def main(argv: list[str] | None = None) -> int:
         remote_workspace_container=args.remote_workspace_container,
         provider=args.provider,
         model_name=args.model,
+        strategy_provider=args.strategy_provider,
+        strategy_model=args.strategy_model,
+        strategy_reasoning_effort=args.strategy_reasoning_effort,
         reasoning_effort=args.reasoning_effort,
         base_ref=args.base_ref,
         previous_release=args.previous_release,

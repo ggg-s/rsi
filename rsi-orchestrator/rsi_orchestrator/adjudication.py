@@ -77,6 +77,10 @@ def _classify_verdict(exec_res: dict, *, require_closed_loop: bool = False, plan
     for label, phase in (("before_fix", before), ("after_fix", after or {})):
         if label == "after_fix" and after is None:
             continue
+        if str(phase.get("status")).upper() == "NOT_TRIGGERED":
+            detail = str(phase.get("detail") or "")
+            if _is_harness_noise(detail) or re.search(r"ModuleNotFoundError|No module named|target module not loadable", detail, re.I):
+                return "INCONCLUSIVE", f"ENV_MISMATCH: {label} cannot establish non-trigger: {detail}"
         missing = [key for key in (plan or {}).get("required_evidence", []) if phase.get(key) in (None, "", [], {})]
         if missing:
             return "INCONCLUSIVE", f"{label} missing required evidence: {', '.join(missing)}"

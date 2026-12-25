@@ -14,8 +14,10 @@ from pathlib import Path
 from rsi_orchestrator.paths_util import METHODS_BASE, PROJECT_DIR, RESOURCES_DIR
 from typing import Callable
 
+from .proposals import add_strategy_arguments
+
 from . import framework, pr_diff_eval, safeguards as guard
-from .inner_loop import STAGED_QUEUE_DEFAULT, WORKING_METHODS_DEFAULT, merge_official_and_working_stores
+from .inner_loop import WORKING_METHODS_DEFAULT, merge_official_and_working_stores
 from rsi_orchestrator.evolution.benchmark_suite import run_suite_batch
 from rsi_orchestrator.evolution.self_iterate import diagnose_runs, evaluate_gate, run_autonomous_evolution
 
@@ -157,6 +159,9 @@ def run_goal_driven_outer_loop(
     provider: str = "antigravity",
     model: str = "gemini-4-neon-medium",
     reasoning_effort: str | None = None,
+    strategy_provider: str | None = None,
+    strategy_model: str | None = None,
+    strategy_reasoning_effort: str | None = None,
     workers: int = 4,
     verify_mock: bool = False,
     active_mock_probe: bool = False,
@@ -294,6 +299,21 @@ def run_goal_driven_outer_loop(
             )
         return {"scorecard": result["scorecard"], "diagnosis": result["diagnosis"]}
 
+    def _goal_met(card: dict) -> bool:
+        if float(card.get("recall") or 0) < target_recall or card.get("false_positives"):
+            return False
+        if is_pr_diff_suite:
+            return all(card.get(k) is True for k in ("complete_selection", "complete_full_run", "reviews_complete"))
+        return all(
+            (not c.get("operation") or c.get("hit"))
+            and c.get("investigation_status") == "converged"
+            and c.get("review_status", "complete") == "complete"
+            and not c.get("critic_incomplete")
+            and not c.get("snapshot_mismatch")
+            and c.get("actual_decision") in ("APPROVE", "REQUEST_CHANGES")
+            for c in card.get("cases", [])
+        )
+
     if is_eval_only:
         eval_store = methods_store
         if working_store is not None and working_store.is_file():
@@ -304,7 +324,6 @@ def run_goal_driven_outer_loop(
         current_eval = _eval(eval_store, eval_out, None)
         final_sc = current_eval["scorecard"]
         complete = not is_pr_diff_suite or final_sc.get("complete_selection") is True
-        full_run = not is_pr_diff_suite or final_sc.get("complete_full_run") is True
         summary = {
             "suite": str(suite_path),
             "eval_only": True,
@@ -313,9 +332,7 @@ def run_goal_driven_outer_loop(
             "final_recall": float(final_sc.get("recall") or 0.0),
             "final_false_positives": int(final_sc.get("false_positives") or 0),
             **({"core_metrics": final_sc["core_metrics"]} if "core_metrics" in final_sc else {}),
-            "goal_achieved": (complete and full_run and final_sc.get("reviews_complete", True)
-                              and float(final_sc.get("recall") or 0.0) >= target_recall
-                              and not int(final_sc.get("false_positives") or 0)),
+            "goal_achieved": _goal_met(final_sc),
             "stop_reason": "eval_only_completed" if complete else "eval_only_incomplete",
             "scorecard_path": str(eval_out / "scorecard.json"),
             "generations_attempted": 0,
@@ -344,30 +361,50 @@ def run_goal_driven_outer_loop(
             wrk_sc = working_eval["scorecard"]
             off_rec, wrk_rec = float(off_sc.get("recall") or 0.0), float(wrk_sc.get("recall") or 0.0)
             off_fp, wrk_fp = int(off_sc.get("false_positives") or 0), int(wrk_sc.get("false_positives") or 0)
-            if wrk_fp > off_fp or wrk_rec < off_rec:
-                working_store.write_text("[]\n", encoding="utf-8")
+
+            # Don't clear a pool that changed while its snapshot was being evaluated.
+            def clear_audited_pool():
+                if json.loads(working_store.read_text(encoding="utf-8")) == working_entries:
+                    working_store.write_text("[]\n", encoding="utf-8")
+
+            try:
+                if any(sc.get("complete_selection") is False or sc.get("reviews_complete") is False
+                       for sc in (off_sc, wrk_sc)):
+                    raise ValueError("Incomplete working pool evaluation")
+                if off_sc.get("cases") or wrk_sc.get("cases"):
+                    gain = guard.check_retention(off_sc, wrk_sc)
+                else:
+                    gain = wrk_rec > off_rec
+                if wrk_fp > off_fp or wrk_rec < off_rec:
+                    raise guard.CapabilityRegression("Recall or false positives regressed")
+            except guard.CapabilityRegression as exc:
+                clear_audited_pool()
                 working_pool_audit = {
-                    "status": "pruned_on_regression",
-                    "official_recall": off_rec,
-                    "working_recall": wrk_rec,
-                    "official_fp": off_fp,
-                    "working_fp": wrk_fp,
+                    "status": "pruned_on_regression", "reasons": [str(exc)],
+                    "official_recall": off_rec, "working_recall": wrk_rec,
+                    "official_fp": off_fp, "working_fp": wrk_fp,
                 }
-            elif wrk_rec > off_rec and wrk_fp == 0:
+            except ValueError as exc:
+                working_pool_audit = {"status": "deferred", "reasons": [str(exc)]}
+            else:
+                if not gain or wrk_fp:
+                    working_pool_audit = {"status": "neutral_retained", "recall": wrk_rec}
+
+            if working_pool_audit is None:
                 gate_res = evaluate_gate(
                     methods_base,
                     methods_store,
                     merged_working_path,
-                    baseline_score=off_sc,
-                    candidate_score=wrk_sc,
+                    baseline_suite=off_sc,
+                    candidate_suite=wrk_sc,
                     repo_root=repo_root,
                     run_tests=run_tests,
                     promote=bool(review is not None),
                     review=review,
                     log_path=log_path,
                 )
-                if gate_res.get("promoted"):
-                    working_store.write_text("[]\n", encoding="utf-8")
+                if gate_res["decision"] == "promoted":
+                    clear_audited_pool()
                     current_eval = working_eval
                     if gate_res.get("generation") is not None:
                         promoted_generations.append(int(gate_res["generation"]))
@@ -382,13 +419,16 @@ def run_goal_driven_outer_loop(
                         "staged_dir": str(staged_w),
                     }
                 else:
-                    working_store.write_text("[]\n", encoding="utf-8")
-                    working_pool_audit = {"status": "pruned_by_gate", "reasons": gate_res.get("reasons")}
-            else:
-                working_pool_audit = {"status": "neutral_retained", "recall": wrk_rec}
+                    working_pool_audit = {"status": "deferred", "reasons": gate_res["reasons"]}
 
+    uses_antigravity = provider == "antigravity" or (strategy_provider == "antigravity" and decider is None)
     for gen_idx in range(1, max(1, max_generations) + 1):
-        if provider == "antigravity" and suite_runner is None and (min_weekly_quota_pct > 0 or min_5h_quota_pct > 0):
+        # The working pool may already have spent this run's one independent review.
+        if review is not None and review.used:
+            goal_achieved = bool(promoted_generations) and _goal_met(current_eval["scorecard"])
+            stop_reason = "promoted_after_holdout" if promoted_generations else "holdout_rejected"
+            break
+        if uses_antigravity and suite_runner is None and (min_weekly_quota_pct > 0 or min_5h_quota_pct > 0):
             quota = _check_antigravity_quota()
             if quota is not None:
                 wk = quota.get("weekly_remaining_pct")
@@ -421,24 +461,7 @@ def run_goal_driven_outer_loop(
             "evolution": None,
         }
 
-        def _case_goal_clean(c: dict) -> bool:
-            if is_pr_diff_suite or c.get("label") in ("positive", "negative"):
-                return (
-                    c.get("outcome") != "ERROR"
-                    and c.get("investigation_status", "converged") == "converged"
-                    and c.get("critic_status", "complete") == "complete"
-                    and (c.get("review_status", "complete") == "complete" or c.get("runtime_only") is True)
-                )
-            return (
-                (not c.get("operation") or c.get("hit"))
-                and c.get("investigation_status") == "converged"
-                and c.get("review_status", "complete") == "complete"
-                and not c.get("critic_incomplete")
-                and not c.get("snapshot_mismatch")
-                and c.get("actual_decision") in ("APPROVE", "REQUEST_CHANGES")
-            )
-
-        if cur_recall >= target_recall and cur_fp == 0 and all(_case_goal_clean(c) for c in base_sc.get("cases", [])):
+        if _goal_met(base_sc):
             goal_achieved = True
             stop_reason = "target_recall_achieved"
             generations.append(gen_rec)
@@ -517,6 +540,9 @@ def run_goal_driven_outer_loop(
             provider=provider,
             model_name=model,
             reasoning_effort=reasoning_effort,
+            strategy_provider=strategy_provider,
+            strategy_model=strategy_model,
+            strategy_reasoning_effort=strategy_reasoning_effort,
             run_tests=run_tests,
             promote=True,
             review=review,
@@ -537,7 +563,7 @@ def run_goal_driven_outer_loop(
                 promoted_generations.append(int(gate_gen))
             current_eval = cand_eval_holder["eval"]
             new_sc = current_eval["scorecard"]
-            goal_achieved = float(new_sc.get("recall") or 0.0) >= target_recall and not new_sc["false_positives"]
+            goal_achieved = _goal_met(new_sc)
             stop_reason = "target_recall_achieved" if goal_achieved else "promoted_after_holdout"
             break
         elif review and review.used:
@@ -611,6 +637,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log", type=Path, default=RESOURCES_DIR / "iteration_log.jsonl")
     parser.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     parser.add_argument("--model", default="gemini-4-neon-medium")
+    add_strategy_arguments(parser)
     parser.add_argument("--judge-provider", default=None)
     parser.add_argument("--judge-model", default=None)
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default=None)
@@ -654,6 +681,9 @@ def main(argv: list[str] | None = None) -> int:
         log_path=args.log,
         provider=args.provider,
         model=args.model,
+        strategy_provider=args.strategy_provider,
+        strategy_model=args.strategy_model,
+        strategy_reasoning_effort=args.strategy_reasoning_effort,
         reasoning_effort=args.reasoning_effort,
         workers=args.workers,
         verify_mock=args.verify_mock,

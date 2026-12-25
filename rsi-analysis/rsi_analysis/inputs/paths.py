@@ -4,8 +4,8 @@ import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 
+from rsi_analysis.core.assessment import SOURCE_EXTENSIONS, is_source_file
 
-SOURCE_EXTENSIONS = ("py", "c", "cc", "cpp", "h", "hpp", "cu", "rs", "go")
 SOURCE_GLOBS = [f":(glob)**/*.{ext}" for ext in SOURCE_EXTENSIONS]
 SIGNALS = {
     "submission": r"(enqueue|submit|launch|create_task|record_event|[a-z0-9_]+_async)[a-z0-9_]*[[:space:]]*\(",
@@ -423,12 +423,6 @@ def contract_leads(repo, changed=()):
         method: [hit for _, hit in sorted(sites.values(), key=lambda entry: (-entry[0], entry[1]["path"]))[:3]]
         for method, sites in best.items() if sites
     }
-
-
-def is_source_file(path):
-    if {"test", "tests", "benchmarks", "third_party", "vendor"}.intersection(path.parts):
-        return False
-    return not path.name.startswith("test_")
 
 
 def site_score(hit):

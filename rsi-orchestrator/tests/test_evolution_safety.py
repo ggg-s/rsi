@@ -166,7 +166,7 @@ class EvolutionSafetyTests(unittest.TestCase):
                 self.assertEqual(result["stop_reason"], reason)
                 self.assertFalse(verify.call_args.kwargs["register_probes"])
 
-    def run_outer(self, *, generalizes):
+    def run_outer(self, *, generalizes, working_store=None):
         # Real CLI subprocesses, fresh copies, real grading, publication and log.
         # Only the analyzer's response and expensive recursive component tests are simulated.
         entry = self.root / "rsi-analysis/main.py"
@@ -192,7 +192,50 @@ print(json.dumps(dict(investigation_status='converged', review_status='complete'
                 suite_path=self.training, holdout_suite=self.holdout, work_dir=self.root / "run",
                 repo_root=self.root, methods_store=self.live, log_path=self.root / "log.jsonl",
                 decider=lambda _: dict(strategy="RULE_EVOLVE", promotion_mode="IMMEDIATE"),
-                provider="chat", rule_proposer=propose, workers=1)
+                provider="chat", rule_proposer=propose, workers=1, working_store=working_store)
+
+    def daily_pool(self):
+        pool = self.root / "working.json"
+        pool.write_text(json.dumps([dict(
+            method_id="event_ordering", id="daily", phases=["decode"], when="Work is queued",
+            steps=["Trace callbacks"], countercheck="Check for a fence", example="Pending read",
+            sources=[{"case_id": "development"}])]))
+        return pool
+
+    def test_working_pool_consumes_one_review_and_clears_only_after_publication(self):
+        pool = self.daily_pool()
+        result = self.run_outer(generalizes=True, working_store=pool)
+        self.assertEqual(result["working_pool_audit"]["status"], "promoted_to_official", result)
+        self.assertEqual(result["promoted_generations"], [1])
+        self.assertEqual(result["generations_attempted"], 0)
+        self.assertTrue(result["goal_achieved"])
+        self.assertEqual(json.loads(pool.read_text()), [])
+        self.assertEqual(json.loads(self.live.read_text())[0]["id"], "daily")
+
+    def test_working_pool_rejects_swaps_but_preserves_incomplete_evaluations(self):
+        pool = self.root / "working.json"
+        for complete in (False, True):
+            pool.write_text('[{"id":"daily","method_id":"event_ordering"}]')
+            def run(store, out, edit):
+                rows = [row("a", "x"), row("b")] if store == self.live else [row("a"), row("b", "x")]
+                return {"scorecard": dict(score(*rows), recall=0.5, false_positives=0,
+                                          complete_selection=complete)}
+            result = outer_loop.run_goal_driven_outer_loop(
+                suite_path=self.training, work_dir=self.root / str(complete), repo_root=self.root,
+                methods_store=self.live, working_store=pool, suite_runner=run, provider="chat",
+                decider=lambda _: {"strategy": "NO_OP"})
+            self.assertEqual(result["working_pool_audit"]["status"],
+                             "pruned_on_regression" if complete else "deferred")
+            self.assertEqual(bool(json.loads(pool.read_text())), not complete)
+
+    def test_working_pool_failed_holdout_preserves_candidate_and_stops(self):
+        pool = self.daily_pool()
+        result = self.run_outer(generalizes=False, working_store=pool)
+        self.assertEqual(result["stop_reason"], "holdout_rejected")
+        self.assertEqual(result["generations_attempted"], 0)
+        self.assertFalse(result["promoted_generations"])
+        self.assertEqual(json.loads(pool.read_text())[0]["id"], "daily")
+        self.assertEqual(self.live.read_text(), "[]")
 
     def test_rules_are_regraded_before_sealed_cases_and_must_reproduce(self):
         original = benchmark_suite.run_suite_batch

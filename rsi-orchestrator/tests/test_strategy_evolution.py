@@ -23,6 +23,63 @@ class StrategyEvolutionTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_missing_target_is_returned_to_the_decider(self):
+        def decide(ctx):
+            if "previous_attempt_error" not in ctx:
+                return {"strategy": "CODE_EVOLVE"}
+            self.assertIn(policy.DECISION_PROMPTS, ctx["allowed_code_files"])
+            return {"strategy": "CODE_EVOLVE", "target_files": [policy.RUNTIME]}
+
+        result = self_iterate.decide_evolution_strategy(decider=decide)
+        self.assertEqual(result["target_files"], [policy.RUNTIME])
+        result = self_iterate.decide_evolution_strategy(decider=lambda ctx: {"strategy": "JOINT_EVOLVE"})
+        self.assertEqual(result["strategy"], "NO_OP")
+        self.assertEqual(result["target_files"], [])
+
+    def test_direct_cases_still_resolve_after_source_discovery(self):
+        for path, names in policy.BODIES.items():
+            text = (ROOT / path).read_text()
+            _, entries = policy._extract(text, names)
+            self.assertEqual(set(entries), set(names))
+            self.assertEqual(policy.validate_source(path, text, text), [])
+
+    def test_combined_decision_prompt_and_analysis_edit(self):
+        prompt = policy.DECISION_PROMPTS
+        original = 'STRATEGY = "Review the evidence."\n'
+        updated = 'STRATEGY = "Compare alternatives."\n'
+        before = 'def _path_to_module(path):\n    return path\n'
+        after = before.replace("return path", 'return path.removesuffix(".py")')
+        for path, text in [(prompt, original), (policy.STATIC, before)]:
+            (self.root / path).parent.mkdir(parents=True)
+            (self.root / path).write_text(text)
+        edit = self.root / "proposal.json"
+        result = self_iterate.evolve_code_patch(
+            repo_root=self.root, target_files=[prompt, policy.STATIC], out_patch_path=edit, run_tests=False,
+            proposer=lambda ctx, err: {"edits": [
+                {"path": prompt, "target": original, "replacement": updated},
+                {"path": policy.STATIC, "target": before, "replacement": after},
+            ]})
+        self.assertTrue(result["passed"], result)
+        case = direct("path", "_path_to_module", {"path": "a.py"}, "a")
+        self.assertFalse(strategy_cases.evaluate(case, self.root)["hit"])
+        with safeguards.analysis_copy(self.root, edit) as source:
+            self.assertEqual((source.parent / prompt).read_text(), updated)
+            self.assertTrue(strategy_cases.evaluate(case, source.parent)["hit"])
+        self.assertEqual((self.root / prompt).read_text(), original)
+        with self.assertRaises(ValueError):
+            safeguards.framework.encode(self.root, {prompt: updated + "import os\n", policy.STATIC: after})
+
+    def test_probe_policy_and_source_fixtures_are_directly_testable(self):
+        cases = [
+            direct("probe", "rank_probe_targets", dict(prod_py=["x.py"], lower_diff="sync",
+                   modified_funcs=[], modified_classes=[], rules=[["dist", [], ["sync"]]]),
+                   "dist", [0, "category"]),
+            direct("cycle", "_detect_import_cycles", {"sources": {"x.py": "pass"}, "changed_py": ["x.py"]}, []),
+        ]
+        with safeguards.analysis_copy(ROOT, None) as source:
+            for case in cases:
+                self.assertTrue(strategy_cases.evaluate(case, source.parent)["hit"])
+
     def test_real_function_changes_reach_worker_only_in_candidate(self):
         fixtures = [
             (policy.ROTATION, '("phase", "issue") if self.last_kind', '("issue", "phase") if self.last_kind',

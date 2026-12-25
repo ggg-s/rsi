@@ -63,6 +63,8 @@ def evaluate(case, root):
 
 
 def require_gain(operation, baseline, candidate, *, framework=False):
+    if not operation:
+        return
     if isinstance(operation, list):
         if not framework:
             for op in operation:
@@ -81,8 +83,6 @@ def require_gain(operation, baseline, candidate, *, framework=False):
             improved |= any(r["hit"] and not old[r["case_id"]]["hit"] for r in rows)
         if not improved:
             raise ValueError("No improvement on an affected framework entry point")
-        return
-    if not operation:
         return
     old = {r["case_id"]: r for r in baseline["cases"] if r.get("operation") == operation}
     if not any(r.get("operation") == operation and r.get("hit") and r["case_id"] in old

@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from rsi_analysis.inputs.pr_input import build_pr_verdict, effective_issue_status, effective_issues
+from rsi_analysis.core.assessment import build_pr_verdict, effective_issue_status, effective_issues
 from rsi_orchestrator.paths_util import ANALYSIS_MAIN, RESOURCES_DIR
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:

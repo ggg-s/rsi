@@ -375,6 +375,13 @@ class AutoReproTests(unittest.TestCase):
             self.assertEqual(verdict, "INCONCLUSIVE")
             self.assertIn("ENV_MISMATCH", detail)
 
+    def test_missing_dependency_is_neither_refutation_nor_a_successful_fix(self):
+        missing = {"status": "NOT_TRIGGERED", "detail": "torch unavailable: No module named 'torch'"}
+        for result in ({"before_fix": missing},
+                       {"before_fix": {"status": "CONFIRMED"}, "after_fix": missing}):
+            verdict, _ = auto_repro._classify_verdict(result, require_closed_loop=True)
+            self.assertEqual(verdict, "INCONCLUSIVE")
+
     def test_classify_verdict_rejects_harness_noise_and_unclosed_active_probes(self) -> None:
         # 1. Identical error in before_fix and after_fix must be INCONCLUSIVE (not fake CONFIRMED)
         v1, _ = auto_repro._classify_verdict(

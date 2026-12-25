@@ -10,16 +10,8 @@ from threading import Lock
 from rsi_analysis.core.method_library import merge_method_proposals
 from rsi_analysis.core.investigation_progress import evidence_sites as _sites, open_claim
 from rsi_analysis.core.lifecycle import ALL_PHASES
-from rsi_analysis.inputs.paths import SOURCE_EXTENSIONS, SOURCE_GLOBS, is_source_file, site_score
-from rsi_analysis.inputs.pr_input import build_pr_verdict
-
-_NON_PROD_DIRS = frozenset({
-    "test", "tests", "docs", "doc", "benchmarks", "benchmark",
-    "release_notes", "examples", "scripts", ".github", "recipes",
-    "third_party", "vendor",
-})
-_NON_PROD_SUFFIXES = frozenset({".md", ".rst", ".txt", ".yaml", ".yml", ".json", ".toml", ".ini", ".cfg"})
-_PATCH_SUFFIXES = frozenset({".patch", ".diff"})
+from rsi_analysis.inputs.paths import SOURCE_GLOBS, site_score
+from rsi_analysis.core.assessment import build_pr_verdict, is_production_path, split_production_paths
 
 _GENERIC_SYMBOLS = frozenset({
     "__init__", "__repr__", "__str__", "__call__", "__enter__", "__exit__",
@@ -62,33 +54,6 @@ def extract_changed_line_ranges(comparison, paths: list[str], *, pad: int = 15) 
 
 def _in_ranges(line: int, ranges: list[tuple[int, int]]) -> bool:
     return any(lo <= line <= hi for lo, hi in ranges)
-
-
-def is_production_path(path: str) -> bool:
-    """Return True if `path` is a production source file or upstream code patch (excluding tests, docs, configs, CI)."""
-    p = PurePosixPath(path)
-    if p.suffix.lower() in _NON_PROD_SUFFIXES:
-        return False
-    if _NON_PROD_DIRS.intersection(part.lower() for part in p.parts):
-        return False
-    if p.name.startswith("test_") or p.name.endswith("_test.py"):
-        return False
-    if p.suffix.lower() in _PATCH_SUFFIXES:
-        return True
-    if p.suffix.lstrip(".").lower() not in SOURCE_EXTENSIONS:
-        return False
-    return is_source_file(p)
-
-
-def split_production_paths(changed_paths: list[str]) -> tuple[list[str], list[str]]:
-    """Separate production source files from test/doc/config noise."""
-    prod, non_prod = [], []
-    for path in changed_paths:
-        if is_production_path(path):
-            prod.append(path)
-        else:
-            non_prod.append(path)
-    return prod, non_prod
 
 
 def extract_changed_symbols(comparison, paths: list[str], *, max_symbols: int = 16) -> list[str]:

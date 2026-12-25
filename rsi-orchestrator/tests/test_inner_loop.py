@@ -385,6 +385,23 @@ class InnerLoopTests(unittest.TestCase):
             self.assertEqual(seen_has_fp_guard, [True])
             self.assertEqual(s2["rounds"][0]["baseline_score"]["false_positives"], 0)
 
+            def neutral_proposal(packet, feedback):
+                proposal = _sample_reflect_proposer(packet, feedback)[0]
+                proposal["method_id"] = "event_ordering"
+                proposal["refinement"]["id"] = "additional_capacity_check"
+                return [proposal]
+
+            previous = working_store.read_bytes()
+            neutral = inner_loop.run_inner_loop(
+                target_repo=repo, work_dir=root / "neutral", methods_store=official_store,
+                working_store=working_store, log_path=log_path, max_iterations=2, run_tests=False,
+                analyzer=fake_analyzer, repro_synthesizer=_sample_repro_synth,
+                reflect_proposer=neutral_proposal,
+            )
+            self.assertEqual(neutral["stop_reason"], "staged_candidate_for_batch_regression")
+            self.assertEqual(neutral["iterations_run"], 1)
+            self.assertEqual(working_store.read_bytes(), previous)
+
 
 if __name__ == "__main__":
     unittest.main()

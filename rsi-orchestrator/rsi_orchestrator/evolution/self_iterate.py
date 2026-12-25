@@ -22,7 +22,9 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
-from . import framework, release, safeguards as guard, strategy_cases
+from . import code_policy as policy, framework, release, safeguards as guard, strategy_cases
+from .proposals import (add_strategy_arguments, _build_evolution_model, _build_reflection_proposer, _build_code_patch_proposer,
+                        _build_strategy_decider, _decode_evolution_json, decide_evolution_strategy, EVOLUTION_STRATEGIES)
 from pathlib import Path
 from rsi_orchestrator.paths_util import METHODS_BASE, PROJECT_DIR, RESOURCES_DIR
 
@@ -334,42 +336,6 @@ def score_run(
     }
 
 
-def _build_evolution_model(
-    provider: str,
-    model_name: str | None,
-    *,
-    reasoning_effort: str | None = None,
-    default_antigravity: str | None = "gemini-4-neon-medium",
-):
-    """Build a unified LLM client for evolution/reflection/patch nodes with bounded timeout and reasoning_effort."""
-    from rsi_analysis.cli.main import resolve_model_timeout
-
-    call_timeout = resolve_model_timeout(None)
-    eff_reasoning = reasoning_effort or os.getenv("RSI_REASONING_EFFORT") or None
-    if provider == "antigravity":
-        from rsi_analysis.models.antigravity_model import AntigravityModel
-        return AntigravityModel(
-            model_name or default_antigravity,
-            timeout=call_timeout,
-            reasoning_effort=eff_reasoning,
-        )
-    if provider == "codex":
-        from rsi_analysis.models.codex_model import CodexModel
-        return CodexModel(
-            model_name,
-            timeout=call_timeout,
-            reasoning_effort=eff_reasoning,
-        )
-    from rsi_analysis.cli.main import ChatModel
-    return ChatModel(
-        os.getenv("RSI_MODEL_URL", ""),
-        model_name or os.getenv("RSI_MODEL", ""),
-        os.getenv("RSI_API_KEY"),
-        timeout=call_timeout,
-        reasoning_effort=eff_reasoning,
-    )
-
-
 def _load_proposals_from_model(
     report_path: Path,
     manifest_path: Path,
@@ -453,7 +419,7 @@ def _refinement_signature_tokens(entry: dict) -> set[str]:
 
 
 def assess_evolution_necessity(packet: dict) -> dict:
-    """Decide whether this run warrants modifying learned_methods.json (shared by inner & outer loops)."""
+    """Legacy similarity diagnostic. It does not control evolution."""
     confirmed = packet.get("confirmed_issues") or []
     refuted_fp = packet.get("refuted_false_positives") or []
     missed = packet.get("missed_confirmed_ids") or []
@@ -529,30 +495,15 @@ def _find_semantic_match(
 
 
 def _merge_refinement(existing: dict, incoming: dict) -> dict:
-    """Merge incoming steps/countercheck/phases into an existing refinement without bloating rule count."""
-    merged_phases = list(dict.fromkeys([*(existing.get("phases") or []), *(incoming.get("phases") or [])]))[:6]
-    merged_steps = list(existing.get("steps") or [])
-    for step in incoming.get("steps") or []:
-        step_tokens = _tokenize_semantics(step)
-        if not any(_jaccard_similarity(step_tokens, _tokenize_semantics(s)) >= 0.65 for s in merged_steps):
-            merged_steps.append(step)
-    merged_steps = merged_steps[:5]
-
-    existing_cc = str(existing.get("countercheck") or "").strip()
-    incoming_cc = str(incoming.get("countercheck") or "").strip()
-    if incoming_cc and _jaccard_similarity(_tokenize_semantics(existing_cc), _tokenize_semantics(incoming_cc)) < 0.65:
-        merged_cc = f"{existing_cc}；{incoming_cc}" if existing_cc else incoming_cc
-    else:
-        merged_cc = existing_cc or incoming_cc
-
-    return {
-        "id": existing["id"],
-        "phases": merged_phases or list(existing.get("phases") or []),
-        "when": str(existing.get("when") or incoming.get("when") or ""),
-        "steps": merged_steps,
-        "countercheck": merged_cc,
-        "example": str(existing.get("example") or incoming.get("example") or ""),
-    }
+    """Preserve existing coverage and pass the complete merge to the method validator."""
+    merged = {"id": existing["id"]}
+    for key in ("phases", "steps"):
+        merged[key] = list(dict.fromkeys([*existing.get(key, []), *incoming.get(key, [])]))
+    for key in ("when", "countercheck", "example"):
+        old = str(existing.get(key) or "").strip()
+        new = str(incoming.get(key) or "").strip()
+        merged[key] = old if new in old else new if old in new else f"{old}；{new}"
+    return merged
 
 
 def build_reflection_packet(
@@ -639,44 +590,7 @@ def build_reflection_packet(
         "existing_refinements": existing_summary,
         "unverified_method_proposals": report.get("method_proposals") or [],
     }
-    packet["evolution_necessity"] = assess_evolution_necessity(packet)
     return packet
-
-
-def _build_reflection_proposer(provider: str, model_name: str | None, reasoning_effort: str | None = None):
-    """Build an LLM-backed meta-learner that distills CONFIRMED bugs & REFUTED false positives into refinements."""
-    model = _build_evolution_model(provider, model_name, reasoning_effort=reasoning_effort)
-
-    def _propose(packet: dict, rejection_feedback: list[dict] | None) -> list[dict]:
-        sys_prompt = (
-            "You are an RSI inner-loop meta-learner. Distill verified execution feedback into reusable, "
-            "domain-agnostic method refinements.\n"
-            "GOALS:\n"
-            "1. From `confirmed_issues` and `missed_confirmed_ids`, distill general structural detection steps.\n"
-            "2. From `refuted_false_positives`, distill stricter `countercheck` / guard-verification rules "
-            "so future runs do NOT raise false positives on already-guarded code.\n"
-            "3. For each insight, explicitly decide `action`: 'SKIP' (already covered by `existing_refinements`), "
-            "'MERGE' (strengthen an existing refinement's `steps` or `countercheck` by setting `target_id` to its `id`), "
-            "or 'ADD' (genuinely new structural blind spot or FP pattern not covered by `existing_refinements`).\n"
-            "STRICT ANTI-OVERFITTING RULES:\n"
-            "- NEVER include specific model/project names (DeepSeek, Qwen, GLM, Llama, Mooncake, DSpark) "
-            "or CamelCase class names.\n"
-            "- `method_id` MUST be one of " + json.dumps(packet["allowed_method_ids"]) + ".\n"
-            "- `phases` MUST be 1..6 distinct entries from " + json.dumps(packet["allowed_phases"]) + ".\n"
-            "- Return ONLY a raw JSON array of objects: "
-            '[{"action": "ADD|MERGE|SKIP", "target_id": "optional_existing_id", "method_id": "...", "case_ids": ["..."], "refinement": '
-            '{"id": "snake_case_id", "phases": [...], "when": "...", "steps": ["..."], "countercheck": "...", "example": "..."}}].'
-        )
-        user_payload = dict(packet)
-        if rejection_feedback:
-            user_payload["previous_validation_errors"] = rejection_feedback
-        raw = model.respond([
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-        ])
-        return _decode_evolution_json(raw, expect_list=True)
-
-    return _propose
 
 
 def reflect_and_evolve(
@@ -692,6 +606,7 @@ def reflect_and_evolve(
     model_name: str | None = None,
     reasoning_effort: str | None = None,
     max_attempts: int = 2,
+    focus_guidance: str = "",
 ) -> dict:
     """Reflect on CONFIRMED + REFUTED runtime verdicts and evolve an isolated candidate store with bounded retry."""
     if current_store.resolve() == candidate_store.resolve():
@@ -703,8 +618,9 @@ def reflect_and_evolve(
         methods_base=methods_base,
         current_store=current_store,
     )
-    necessity = packet.get("evolution_necessity") or assess_evolution_necessity(packet)
-    if not necessity.get("needed"):
+    if focus_guidance:
+        packet["meta_decision_guidance"] = focus_guidance
+    if not any(packet[k] for k in ("confirmed_issues", "refuted_false_positives", "missed_confirmed_ids")):
         candidate_store.parent.mkdir(parents=True, exist_ok=True)
         if current_store.is_file():
             shutil.copy2(current_store, candidate_store)
@@ -712,8 +628,7 @@ def reflect_and_evolve(
             candidate_store.write_text("[]\n", encoding="utf-8")
         return {
             "skipped": True,
-            "reason": ";".join(necessity.get("reasons") or ["evolution_not_needed"]),
-            "necessity": necessity,
+            "reason": "no_verified_feedback",
             "attempts": 0,
             "candidate_store": str(candidate_store),
             "accepted": [],
@@ -752,7 +667,6 @@ def reflect_and_evolve(
     return {
         "skipped": not bool(last_evo["accepted"]),
         "reason": None if last_evo["accepted"] else "all_proposals_skipped_or_rejected",
-        "necessity": necessity,
         "attempts": attempts_used,
         "candidate_store": last_evo["candidate_store"],
         "accepted": last_evo["accepted"],
@@ -795,6 +709,8 @@ def evolve_candidate(
             if not isinstance(item, dict):
                 raise TypeError("Each proposal must be a JSON object")
             raw_action = str(item.get("action") or "").strip().upper()
+            if raw_action not in ("", "ADD", "MERGE", "SKIP"):
+                raise ValueError("Unknown refinement action")
             if raw_action == "SKIP":
                 skipped_duplicates.append({
                     "method_id": item.get("method_id"),
@@ -812,21 +728,22 @@ def evolve_candidate(
                 raise ValueError("Proposal requires traceable case_ids from verified feedback")
             existing_entries = lib.load()
 
-            # Resolve explicit MERGE target or semantic match against existing rules
+            # Similarity is only a fallback for older proposals without an action.
             target_id = str(item.get("target_id") or "").strip()
-            matched_entry: dict | None = None
+            matched_entry = None
             similarity = 0.0
-            if target_id:
-                matched_entry = next(
-                    (e for e in existing_entries if e.get("method_id") == method_id and e.get("id") == target_id),
-                    None,
-                )
-                if matched_entry is not None:
-                    similarity = _jaccard_similarity(
-                        _refinement_signature_tokens(refinement),
-                        _refinement_signature_tokens(matched_entry),
-                    )
-            if matched_entry is None:
+            if raw_action == "MERGE":
+                matched_entry = next((e for e in existing_entries if e.get("method_id") == method_id
+                                      and e.get("id") == target_id), None)
+                if not matched_entry:
+                    raise ValueError("MERGE requires an existing target_id for this method")
+                similarity = _jaccard_similarity(_refinement_signature_tokens(refinement),
+                                                 _refinement_signature_tokens(matched_entry))
+            elif raw_action == "ADD":
+                if any(e.get("method_id") == method_id and e.get("id") == refinement.get("id")
+                       for e in existing_entries):
+                    raise ValueError("ADD requires a new refinement id")
+            else:
                 matched_entry, similarity = _find_semantic_match(method_id, refinement, existing_entries)
 
             resolved_action = "ADD"
@@ -843,10 +760,7 @@ def evolve_candidate(
                         "reason": "semantic_duplicate_of_existing_refinement",
                     })
                     continue
-                if raw_action == "MERGE" or (not is_same_id and similarity >= dedup_merge_threshold):
-                    resolved_action = "MERGE"
-                    final_refinement = _merge_refinement(matched_entry, refinement)
-                elif is_same_id:
+                if raw_action == "MERGE" or is_same_id or similarity >= dedup_merge_threshold:
                     resolved_action = "MERGE"
                     final_refinement = _merge_refinement(matched_entry, refinement)
 
@@ -977,32 +891,22 @@ def diagnose_runs(
     for sig, count in protocol_errors.most_common(5):
         action_items.append({
             "layer": "protocol",
-            "priority": "high" if count >= 3 else "medium",
             "symptom": sig,
             "count": count,
             "affected_reports": protocol_examples.get(sig, []),
-            "suggested_action": "Inspect evidence_protocol.py / lifecycle.py normalization or field-path error hint for this recurring validation error.",
         })
     for item in flow_issues:
         action_items.append({
             "layer": "flow",
-            "priority": "high" if item["investigation_status"] != "converged" else "medium",
             "symptom": f"{item['report']}: status={item['investigation_status']} reason={item['interruption_reason']} errors={item['controller_errors']}",
             "affected_reports": [item["report"]],
-            "suggested_action": "Inspect convergence.py repair isolation, sharding budget, or self-convergence handoff.",
         })
     active_probe_gaps: list[str] = []
     for item in method_issues:
         action_items.append({
             "layer": "method",
-            "priority": "high",
             "symptom": f"{item['case_id']}: outcome={item['outcome']} (expected={item['expected']}, actual={item['actual']})",
             "affected_cases": [item["case_id"]],
-            "suggested_action": (
-                "Analyze missed bug mechanism and distill a domain-agnostic method/directive update (never overfit names)."
-                if item["outcome"] != "FALSE_POSITIVE"
-                else "Tighten countercheck/guard verification to eliminate false positive on clean PR."
-            ),
         })
         if item["outcome"] == "MISS" and item["actual"] == "APPROVE":
             active_probe_gaps.append(item["case_id"])
@@ -1010,10 +914,8 @@ def diagnose_runs(
     if active_probe_gaps:
         action_items.append({
             "layer": "mock_probe",
-            "priority": "high",
-            "symptom": f"{len(active_probe_gaps)} positive PR(s) silently converged to APPROVE (static blindspot / passive mock not triggered)",
+            "symptom": f"{len(active_probe_gaps)} positive case(s) received APPROVE",
             "affected_cases": active_probe_gaps,
-            "suggested_action": "Report verification gaps for separate review. Do not modify verification or grading code.",
         })
 
     # Aggregate dynamic mock verification failure modes from sibling repro/<case_id>/repro_summary.json
@@ -1075,28 +977,22 @@ def diagnose_runs(
         b = repro_taxonomy["after_fix_not_cleared"]
         action_items.append({
             "layer": "verification_loop",
-            "priority": "critical",
-            "symptom": f"{b['case_count']} missed PR(s) ALREADY confirmed a real bug in before_fix but were downgraded to INCONCLUSIVE because Stage-2 after_fix patch failed to clear the error.",
+            "symptom": f"{b['case_count']} case(s) had a missing or unsuccessful after_fix check.",
             "affected_cases": b["cases"],
-            "suggested_action": "Flag the after-fix trace for independent verifier review. Keep the verdict inconclusive.",
         })
     if repro_taxonomy.get("triton_or_env_artifact_ignored", {}).get("case_count", 0) > 0:
         b = repro_taxonomy["triton_or_env_artifact_ignored"]
         action_items.append({
             "layer": "mock_runtime",
-            "priority": "high",
             "symptom": f"{b['case_count']} missed PR(s) had probes ignored as Triton/env compilation artifacts.",
             "affected_cases": b["cases"],
-            "suggested_action": "Request separate review of compilation artifacts. Preserve the current verifier.",
         })
     if repro_taxonomy.get("import_or_harness_error", {}).get("case_count", 0) > 0:
         b = repro_taxonomy["import_or_harness_error"]
         action_items.append({
             "layer": "mock_harness",
-            "priority": "medium",
             "symptom": f"{b['case_count']} missed PR(s) failed with import/attribute errors in the mock harness before reaching target logic.",
             "affected_cases": b["cases"],
-            "suggested_action": "Report the harness failure separately. Do not infer a code defect.",
         })
 
     return {
@@ -1113,102 +1009,11 @@ def diagnose_runs(
     }
 
 
-CODE_EVOLUTION_ALLOWLIST = guard.ALLOWED
-def _decode_evolution_json(raw: str, *, expect_list: bool = False, preferred_keys: tuple[str, ...] = ()):
-    """Robustly extract a JSON list or dict from LLM responses containing <think> or surrounding prose."""
-    cleaned = _unwrap_json_envelope(raw)
-    decoder = json.JSONDecoder()
-    if expect_list:
-        try:
-            direct = json.loads(cleaned)
-            if isinstance(direct, list):
-                return direct
-            if isinstance(direct, dict):
-                for wrapper_key in ("proposals", "refinements", "items", "rules"):
-                    if isinstance(direct.get(wrapper_key), list):
-                        return direct[wrapper_key]
-        except ValueError:
-            pass
-        arrays: list[list] = []
-        pos = 0
-        while True:
-            idx = cleaned.find("[", pos)
-            if idx == -1:
-                break
-            try:
-                arr, end_idx = decoder.raw_decode(cleaned, idx)
-                if isinstance(arr, list):
-                    arrays.append(arr)
-                pos = max(idx + 1, end_idx)
-            except ValueError:
-                pos = idx + 1
-        if arrays:
-            return arrays[-1]
-        raise ValueError("Meta-learner must return a JSON array of refinement proposals")
-
-    dicts: list[dict] = []
-    pos = 0
-    while True:
-        idx = cleaned.find("{", pos)
-        if idx == -1:
-            break
-        try:
-            obj, end_idx = decoder.raw_decode(cleaned, idx)
-            if isinstance(obj, dict):
-                dicts.append(obj)
-            pos = max(idx + 1, end_idx)
-        except ValueError:
-            pos = idx + 1
-    if preferred_keys:
-        for obj in reversed(dicts):
-            if any(k in obj for k in preferred_keys):
-                return obj
-    if dicts:
-        return dicts[-1]
-    raise ValueError("Expected a valid JSON object from evolution proposer")
+# Compatibility snapshot for older callers. Decisions always inspect the supplied checkout.
+CODE_EVOLUTION_ALLOWLIST = frozenset(policy.inventory(HERE.parent))
 
 
 check_patch_allowlist = guard.check_patch_allowlist
-
-
-def _build_code_patch_proposer(provider: str, model_name: str | None, reasoning_effort: str | None = None):
-    """Build an LLM proposer that emits minimal domain-agnostic search/replace edits for allowlisted files."""
-    model = _build_evolution_model(provider, model_name, reasoning_effort=reasoning_effort)
-
-    sys_prompt = (
-        "You are an RSI code-layer self-improvement engineer. Given recurring failure cases and diagnosis "
-        "from benchmark runs plus the current source of allowlisted strategy file(s), propose a MINIMAL, "
-        "general improvement. A FRAMEWORK_EVOLVE proposal may refactor several related entry points, "
-        "extract helpers and connect stages across files. Use the workflow and development evidence to locate the cause.\n"
-        "STRICT RULES:\n"
-        "1. ONLY edit files in `allowed_files`. Never mention specific PR numbers, repo names, model names "
-        "(DeepSeek, Qwen, GLM, Llama, MiniMax), or target-specific class names in the edits.\n"
-        "2. Each edit's `target` MUST match an EXACT contiguous substring of the current file.\n"
-        "3. Preserve entry signatures, evidence handling and verdicts. Use pure computation, no I/O or reflection. "
-        "New modules live under module_directories. Define only simple unannotated public functions. "
-        "Import helpers inside editable bodies via e.g. from rsi_analysis.framework.routing import priority. "
-        "No cross-package imports. Create with {\"path\":\"...\",\"action\":\"create\",\"content\":\"...\"}.\n"
-        "4. Preserve all existing general adversarial checks, boundary probes, and contract guards; NEVER delete, "
-        "narrow, or replace broad general checks with narrow one-off checks (append or refine additively so "
-        "previously caught bugs never regress).\n"
-        "5. Return ONLY a raw JSON object:\n"
-        '{"rationale": "...", "edits": [{"path": "rsi-analysis/rsi_analysis/core/prompts.py", "target": "...", "replacement": "..."}]}.'
-    )
-
-    def _propose(context: dict, previous_error: str | None) -> dict:
-        payload = dict(context)
-        if previous_error:
-            payload["previous_attempt_error"] = previous_error[-2000:]
-        raw = model.respond([
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ])
-        parsed = _decode_evolution_json(raw, preferred_keys=("edits",))
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("edits"), list):
-            raise ValueError("Code patch proposer must return a JSON object with an 'edits' list")
-        return parsed
-
-    return _propose
 
 
 def _run_component_tests(root: Path) -> subprocess.CompletedProcess:
@@ -1246,26 +1051,24 @@ def evolve_code_patch(
     reasoning_effort: str | None = None,
     max_attempts: int = 2,
     run_tests: bool = True,
-    allowlist: frozenset[str] = CODE_EVOLUTION_ALLOWLIST,
+    allowlist: frozenset[str] | None = None,
     framework_mode: bool = False,
 ) -> dict:
     """Generate and validate a complete proposal before candidate evaluation."""
-    allowlist = guard.ALLOWED.intersection(allowlist)
-    disallowed_targets = [f for f in target_files if f not in allowlist and not
-                          (allowlist == guard.ALLOWED and framework.module_path(f))]
+    disallowed_targets = [f for f in target_files if not framework.permitted(repo_root, f, allowlist)]
     if disallowed_targets or not target_files:
         return {
             "passed": False,
             "attempts": 0,
             "patch_path": None,
             "rationale": None,
-            "reasons": [f"Anti-reward-hacking violation: target_files must be non-empty subset of allowlist; got disallowed={disallowed_targets}"],
+            "reasons": [f"Anti-reward-hacking violation: missing or protected targets: {disallowed_targets}"],
         }
 
     file_contents: dict[str, str] = {}
     for rel in target_files:
         fp = guard.source_path(repo_root, rel)
-        if not fp.exists() and framework.module_path(rel):
+        if not fp.exists():
             continue
         if not fp.is_file():
             return {"passed": False, "attempts": 0, "patch_path": None, "rationale": None, "reasons": [f"Target file not found: {rel}"]}
@@ -1275,7 +1078,7 @@ def evolve_code_patch(
         "allowed_files": target_files,
         "framework_mode": framework_mode or len(target_files) > 1,
         "workflow": framework.flow_context(repo_root),
-        "editable_bodies": {k: guard.BODIES.get(k, ["prompt literals"]) for k in target_files},
+        "protected_definitions": {f: sorted(policy.LOCKED[f]) for f in target_files if f in policy.LOCKED},
         "diagnosis": diagnosis or {},
         "failure_cases": failure_cases or [],
         "files": file_contents,
@@ -1297,25 +1100,32 @@ def evolve_code_patch(
             sources = {}
             for edit in edits:
                 rel = edit.get("path")
-                if (edit.get("action") == "create" and allowlist == guard.ALLOWED
-                        and framework.module_path(rel)):
-                    if rel in sources or guard.source_path(repo_root, rel).exists():
-                        raise ValueError("Cannot create over an existing module")
+                action = edit.get("action", "edit")
+                if action == "create":
+                    if (not framework.permitted(repo_root, rel, allowlist) or rel in sources
+                            or guard.source_path(repo_root, rel).exists() or not isinstance(edit.get("content"), str)):
+                        raise ValueError("Cannot create protected, missing-content or existing file")
                     sources[rel] = edit["content"]
                     continue
-                if rel not in file_contents:
+                if rel not in file_contents or (rel in sources and sources[rel] is None):
                     raise ValueError("Anti-reward-hacking: protected or unrequested target")
+                if action == "delete":
+                    if rel in sources:
+                        raise ValueError("Cannot combine file deletion and edits")
+                    sources[rel] = None
+                    continue
+                if action not in ("edit", "replace"):
+                    raise ValueError("Unknown edit action")
                 source = sources.get(rel, file_contents[rel])
                 target = edit.get("target")
                 if not target or source.count(target) != 1:
                     raise ValueError("Expected a unique verbatim edit target")
                 sources[rel] = source.replace(target, edit["replacement"], 1)
             rel = next(iter(sources))
-            if framework_mode:
-                patch_text = framework.encode(repo_root, sources)
-            elif len(sources) == 1 and rel == guard.PROMPTS:
-                patch_text = guard.prompt_diff(file_contents[rel], sources[rel])
-            elif len(sources) == 1 and rel in guard.BODIES:
+            if len(sources) == 1 and rel in guard.PROMPT_FILES and sources[rel] is not None:
+                patch_text = guard.prompt_diff(file_contents[rel], sources[rel], rel)
+            elif (not framework_mode and len(sources) == 1 and rel in guard.BODIES
+                  and rel in file_contents and sources[rel] is not None):
                 try:
                     patch_text = guard.strategy_diff(rel, file_contents[rel], sources[rel])
                 except ValueError:
@@ -1537,8 +1347,10 @@ def evaluate_gate(
         elif candidate_suite is not None and baseline_suite is not None:
             try:
                 plan = guard.bundle(root, worktree_patch)
-                strategy_cases.require_gain(guard.changes(root, worktree_patch)[1], baseline_suite, candidate_suite,
-                                            framework=bool(plan))
+                operations = plan[1] if plan else guard.changes(root, worktree_patch)[1]
+                if plan and not operations and not (baseline_suite.get("cases") and candidate_suite.get("cases")):
+                    raise ValueError("Source changes require per-case evaluation")
+                strategy_cases.require_gain(operations, baseline_suite, candidate_suite, framework=bool(plan))
                 if plan:
                     framework.require_execution(plan[0], candidate_suite)
             except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
@@ -1626,16 +1438,17 @@ def auto_escalate_evolution(
     promote: bool = True,
     log_path: Path | None = None,
 ) -> dict:
-    """Autonomous Rule-Layer -> Code-Layer escalation: if rule evolution did not pass, automatically evolve allowlisted strategy code."""
+    """Autonomous Rule-Layer -> Code-Layer escalation: if rule evolution did not pass, automatically evolve selected code."""
     if rule_gate_result is not None and rule_gate_result.get("passed"):
         return {"escalated": False, "layer": "rule", "gate": rule_gate_result}
 
     work_dir.mkdir(parents=True, exist_ok=True)
     patch_out = work_dir / "auto_escalated_code.patch"
-    files = target_files or [guard.PROMPTS]
+    if not target_files:
+        return {"escalated": False, "gate": rule_gate_result, "reasons": ["missing_code_targets"]}
     code_res = evolve_code_patch(
         repo_root=repo_root,
-        target_files=files,
+        target_files=target_files,
         out_patch_path=patch_out,
         diagnosis=diagnosis,
         failure_cases=failure_cases,
@@ -1668,120 +1481,6 @@ def auto_escalate_evolution(
     }
 
 
-EVOLUTION_STRATEGIES: tuple[str, ...] = (
-    "NO_OP",
-    "DYNAMIC_VERIFY_FIRST",
-    "RULE_EVOLVE",
-    "CODE_EVOLVE",
-    "FRAMEWORK_EVOLVE",
-    "JOINT_EVOLVE",
-)
-
-
-def _build_strategy_decider(provider: str, model_name: str | None, reasoning_effort: str | None = None):
-    """Build an LLM meta-decision agent that inspects evidence and decides HOW RSI should self-iterate."""
-    model = _build_evolution_model(provider, model_name, reasoning_effort=reasoning_effort)
-
-    sys_prompt = (
-        "You are the RSI Meta-Decision Agent governing both inner-loop and outer-loop self-iteration.\n"
-        "Given objective scorecards, diagnosis, failure cases, existing learned methods, and the allowlisted "
-        "strategy source files, decide the single best next self-improvement action:\n"
-        "- 'NO_OP': current methods/code already cover the findings cleanly with 0 FP and no actionable gap.\n"
-        "- 'DYNAMIC_VERIFY_FIRST': findings are ambiguous boundary/runtime assumptions that should be "
-        "verified in rsi-mock before modifying rules or code.\n"
-        "- 'RULE_EVOLVE': failure is a new structural defect pattern or missing countercheck best solved by "
-        "adding/merging a domain-agnostic refinement in learned_methods.json.\n"
-        "- 'CODE_EVOLVE': improve an allowed analysis, dispatch, simulation or Critic function, or a prompt. Never edit graders, evidence validation or tests.\n"
-        "For a failing operation, target its exact function in editable_bodies. Only direct gains count. "
-        "Without operation cases prefer prompt or method changes.\n"
-        "- 'FRAMEWORK_EVOLVE': restructure multiple tested entry points, create or update shared modules. "
-        "List all affected existing source files and explain the mechanism across stages.\n"
-        "- 'JOINT_EVOLVE': both a new structural rule AND a strategy code/prompt fix are genuinely needed.\n"
-        "Return ONLY a raw JSON object:\n"
-        '{"strategy": "NO_OP|DYNAMIC_VERIFY_FIRST|RULE_EVOLVE|CODE_EVOLVE|FRAMEWORK_EVOLVE|JOINT_EVOLVE", '
-        '"promotion_mode": "IMMEDIATE|STAGE_CANDIDATE", '
-        '"rationale": "concise root-cause explanation", '
-        '"target_files": ["rsi-analysis/rsi_analysis/core/prompts.py"], '
-        '"focus_guidance": "concrete domain-agnostic instruction for the chosen executor(s)"}.\n'
-        "IMMEDIATE requests independent review. Use STAGE_CANDIDATE for limited evidence. "
-        "Neither mode bypasses release requirements."
-    )
-
-    def _decide(context: dict) -> dict:
-        raw = model.respond([
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
-        ])
-        parsed = _decode_evolution_json(raw, preferred_keys=("strategy",))
-        if not isinstance(parsed, dict) or not parsed.get("strategy"):
-            raise ValueError("Strategy decider must return a JSON object containing 'strategy'")
-        return parsed
-
-    return _decide
-
-
-def decide_evolution_strategy(
-    *,
-    scorecard: dict | None = None,
-    diagnosis: dict | None = None,
-    failure_cases: list[dict] | None = None,
-    existing_refinements: list[dict] | None = None,
-    allowlist: frozenset[str] = CODE_EVOLUTION_ALLOWLIST,
-    repo_root: Path = HERE.parent,
-    decider=None,
-    provider: str = "antigravity",
-    model_name: str | None = None,
-    reasoning_effort: str | None = None,
-) -> dict:
-    """Ask the LLM meta-decision agent how to self-iterate, enforcing deterministic allowlist/enum sanitization."""
-    allowlist = guard.ALLOWED.intersection(allowlist)
-    context = {
-        "scorecard": scorecard or {},
-        "diagnosis": diagnosis or {},
-        "failure_cases": failure_cases or [],
-        "existing_refinements": [
-            {"method_id": e.get("method_id"), "id": e.get("id"), "phases": e.get("phases"), "when": e.get("when")}
-            for e in (existing_refinements or [])
-        ],
-        "workflow": framework.flow_context(repo_root),
-        "allowed_code_files": sorted(allowlist),
-        "directly_tested_operations": sorted({c["operation"] for c in failure_cases or [] if c.get("operation")}),
-        "editable_bodies": {k: guard.BODIES.get(k, ["prompt literals"]) for k in allowlist},
-    }
-    decide_fn = decider or _build_strategy_decider(provider, model_name, reasoning_effort=reasoning_effort)
-    raw_decision = decide_fn(context)
-
-    strategy = str(raw_decision.get("strategy") or "NO_OP").strip().upper()
-    if strategy not in EVOLUTION_STRATEGIES:
-        strategy = "NO_OP"
-
-    raw_files = raw_decision.get("target_files") or []
-    sanitized_files = [
-        str(p).strip() for p in raw_files
-        if isinstance(p, str) and (p.strip() in allowlist or
-                                   (allowlist == guard.ALLOWED and framework.module_path(p.strip())))
-    ]
-    if strategy == "FRAMEWORK_EVOLVE" and (not sanitized_files or len(sanitized_files) != len(raw_files)):
-        strategy = "NO_OP"
-    if strategy in ("CODE_EVOLVE", "JOINT_EVOLVE") and not sanitized_files:
-        if raw_files:
-            strategy = "NO_OP"
-        else:
-            sanitized_files = [guard.PROMPTS] if guard.PROMPTS in allowlist else sorted(allowlist)
-
-    promotion_mode = str(raw_decision.get("promotion_mode") or "IMMEDIATE").strip().upper()
-    if promotion_mode not in ("IMMEDIATE", "STAGE_CANDIDATE"):
-        promotion_mode = "IMMEDIATE"
-
-    return {
-        "strategy": strategy,
-        "promotion_mode": promotion_mode,
-        "rationale": str(raw_decision.get("rationale") or "").strip(),
-        "target_files": sanitized_files,
-        "focus_guidance": str(raw_decision.get("focus_guidance") or "").strip(),
-    }
-
-
 def run_autonomous_evolution(
     *,
     repo_root: Path,
@@ -1805,6 +1504,9 @@ def run_autonomous_evolution(
     provider: str = "antigravity",
     model_name: str | None = None,
     reasoning_effort: str | None = None,
+    strategy_provider: str | None = None,
+    strategy_model: str | None = None,
+    strategy_reasoning_effort: str | None = None,
     run_tests: bool = True,
     promote: bool = True,
     log_path: Path | None = None,
@@ -1828,6 +1530,9 @@ def run_autonomous_evolution(
         provider=provider,
         model_name=model_name,
         reasoning_effort=reasoning_effort,
+        strategy_provider=strategy_provider,
+        strategy_model=strategy_model,
+        strategy_reasoning_effort=strategy_reasoning_effort,
     )
     strategy = decision["strategy"]
     if strategy in ("NO_OP", "DYNAMIC_VERIFY_FIRST"):
@@ -1859,6 +1564,7 @@ def run_autonomous_evolution(
                 candidate_store=cand_store,
                 target=target,
                 proposer=rule_proposer,
+                focus_guidance=decision["focus_guidance"],
                 provider=provider,
                 model_name=model_name,
                 reasoning_effort=reasoning_effort,
@@ -1876,6 +1582,7 @@ def run_autonomous_evolution(
             if failures:
                 misses = [c for c in failures if c["outcome"] not in fp_outcomes]
                 packet = {
+                    "meta_decision_guidance": decision["focus_guidance"],
                     "confirmed_issues": misses,
                     "refuted_false_positives": [c for c in failures if c["outcome"] in fp_outcomes],
                     "missed_confirmed_ids": [c["case_id"] for c in misses],
@@ -2020,7 +1727,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_code = sub.add_parser("evolve-code", help="Synthesize and check an isolated strategy or prompt patch")
     p_code.add_argument("--repo-root", type=Path, default=HERE.parent)
-    p_code.add_argument("--target-files", nargs="+", required=True, help="Editable paths: " + ", ".join(sorted(guard.ALLOWED)))
+    p_code.add_argument("--target-files", nargs="+", required=True, help="Project source paths. Evaluators, gates and tests are protected.")
     p_code.add_argument("--diagnosis", type=Path, help="Optional diagnosis JSON from diagnose_runs")
     p_code.add_argument("--failure-cases", type=Path, help="Optional JSON list of summarized failure cases")
     p_code.add_argument("--framework", action="store_true", help="Propose a multi-file framework manifest")
@@ -2066,6 +1773,8 @@ def main(argv: list[str] | None = None) -> int:
     p_auto_llm.add_argument("--mock-hardening-root", type=Path)
     p_auto_llm.add_argument("--provider", choices=("antigravity", "codex", "chat"), default="antigravity")
     p_auto_llm.add_argument("--model", help="Model name for meta-decision and evolution")
+    p_auto_llm.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"))
+    add_strategy_arguments(p_auto_llm)
     p_auto_llm.add_argument("--methods-base", type=Path, default=METHODS_BASE)
     p_auto_llm.add_argument("--methods-store", type=Path, default=RESOURCES_DIR / "learned_methods.json")
     p_auto_llm.add_argument("--log", type=Path, default=RESOURCES_DIR / "iteration_log.jsonl")
@@ -2200,6 +1909,10 @@ def main(argv: list[str] | None = None) -> int:
             mock_hardening_root=args.mock_hardening_root,
             provider=args.provider,
             model_name=args.model,
+            reasoning_effort=args.reasoning_effort,
+            strategy_provider=args.strategy_provider,
+            strategy_model=args.strategy_model,
+            strategy_reasoning_effort=args.strategy_reasoning_effort,
             run_tests=not args.skip_tests,
             promote=args.promote,
             log_path=args.log,

@@ -48,7 +48,7 @@ from rsi_orchestrator.verification.active_mock_probe import (
     inject_confirmed_probes_into_report,
 )
 from rsi_analysis.core.convergence import _unwrap_json_envelope
-from rsi_analysis.inputs.pr_input import effective_issue_status
+from rsi_analysis.core.assessment import effective_issue_status
 from rsi_orchestrator.verification.mock_bridge import MANIFEST_COLUMNS, _default_fingerprint, _sanitize_tsv
 from rsi_mock.pr_mock_e2e import run_experiment, snapshot_path
 from rsi_mock.sglang_env_adapter import sglang_source_root

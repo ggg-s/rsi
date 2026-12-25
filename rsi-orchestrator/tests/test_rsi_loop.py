@@ -108,6 +108,9 @@ class RSIClosedLoopTests(unittest.TestCase):
         self.assertEqual(diag["protocol_error_signatures"][0]["count"], 3)
         self.assertEqual(len(diag["flow_issues"]), 1)
         self.assertEqual(len(diag["method_issues"]), 1)
+        for item in diag["action_items"]:
+            self.assertNotIn("suggested_action", item)
+            self.assertNotIn("priority", item)
         layers = {item["layer"] for item in diag["action_items"]}
         self.assertEqual(layers, {"protocol", "flow", "method", "mock_probe"})
 
@@ -347,6 +350,8 @@ class RSIClosedLoopTests(unittest.TestCase):
         seen_feedback: list[object] = []
 
         def fake_proposer(pkt, feedback):
+            self.assertNotIn("evolution_necessity", pkt)
+            self.assertEqual(pkt["meta_decision_guidance"], "Review the observed boundary")
             seen_feedback.append(feedback)
             if feedback is None:
                 # Attempt 1: violates anti-overfitting (CamelCase class name)
@@ -398,6 +403,7 @@ class RSIClosedLoopTests(unittest.TestCase):
             candidate_store=cand_store,
             target="demo",
             proposer=fake_proposer,
+            focus_guidance="Review the observed boundary",
             max_attempts=2,
         )
         self.assertFalse(res["skipped"])
@@ -512,6 +518,15 @@ class RSIClosedLoopTests(unittest.TestCase):
         merged = next(r for r in final_rules if r["id"] == "sibling_backend_stream_sync_parity")
         self.assertEqual(len(merged["steps"]), 3)
         self.assertIn("decode", merged["phases"])
+
+        # A deliberate ADD is not overruled by the legacy similarity fallback.
+        explicit = evolve_candidate([{**proposals[0], "action": "ADD"}],
+                                    self.methods_base, live_store, cand_store)
+        self.assertEqual([row["action"] for row in explicit["accepted"]], ["ADD"], explicit)
+        missing = evolve_candidate([{**proposals[1], "target_id": "missing"}],
+                                   self.methods_base, live_store, cand_store)
+        self.assertTrue(missing["rejected"])
+        self.assertFalse(missing["accepted"])
 
     def test_code_evolution_allowlist_and_worktree_synthesis(self) -> None:
         import subprocess

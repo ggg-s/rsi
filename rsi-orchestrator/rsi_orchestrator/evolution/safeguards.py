@@ -18,10 +18,11 @@ import tempfile
 from pathlib import Path
 
 from . import framework, strategy_cases
-from .code_policy import ALLOWED, BODIES, PROMPTS, changed_body, strategy_diff
+from . import code_policy as policy
+from .code_policy import BODIES, PROMPTS, PROMPT_FILES, strategy_diff
 
 
-def check_patch_allowlist(patch_text: str, *, allowlist=ALLOWED) -> dict:
+def check_patch_allowlist(patch_text: str, *, allowlist=None) -> dict:
     # Accept one ordinary textual modification. Never trust just the +++ header.
     paths = []
     for line in patch_text.splitlines():
@@ -30,14 +31,14 @@ def check_patch_allowlist(patch_text: str, *, allowlist=ALLOWED) -> dict:
         elif line.startswith("diff --git "):
             paths.extend(p[2:] for p in line.split()[2:])
     touched = list(dict.fromkeys(paths))
-    forbidden = [p for p in touched if p not in ALLOWED or p not in allowlist]
+    forbidden = [p for p in touched if not policy.editable(p) or (allowlist is not None and p not in allowlist)]
     target = touched[0] if len(touched) == 1 else None
     lines = patch_text.splitlines()
     if lines and lines[0] == f"diff --git a/{target} b/{target}":
         lines.pop(0)
         if lines and re.fullmatch(r"index [0-9a-f]+\.\.[0-9a-f]+(?: 100644)?", lines[0]):
             lines.pop(0)
-    valid = (target in ALLOWED and not forbidden and len(lines) > 3 and lines[:2] == [f"--- a/{target}", f"+++ b/{target}"]
+    valid = (policy.editable(target) and not forbidden and len(lines) > 3 and lines[:2] == [f"--- a/{target}", f"+++ b/{target}"]
              and lines[2].startswith("@@ ") and all(
                  line == r"\ No newline at end of file" or (
                      line.startswith((" ", "+", "-", "@@ ")) and not line.startswith(("--- ", "+++ ")))
@@ -61,7 +62,9 @@ def _structure(source):
     return ast.dump(tree), texts
 
 
-def prompt_diff(old: str, new: str) -> str:
+def prompt_diff(old: str, new: str, path: str = PROMPTS) -> str:
+    if path not in PROMPT_FILES:
+        raise ValueError("Protected prompt target")
     before, original = _structure(old)
     after, changed = _structure(new)
     if before != after or changed == original or not all(v.strip() for v in changed.values()):
@@ -72,7 +75,7 @@ def prompt_diff(old: str, new: str) -> str:
     if not old.endswith("\n") or not new.endswith("\n"):
         raise ValueError("Expected newline-terminated prompt source")
     return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
-                                        fromfile="a/" + PROMPTS, tofile="b/" + PROMPTS))
+                                        fromfile="a/" + path, tofile="b/" + path))
 
 
 source_path = framework.checked_path
@@ -94,7 +97,7 @@ def changes(root, patch):
         return plan
     name = patch_target(patch)
     source = patched_text(root, patch)
-    ops = [] if name == PROMPTS else [changed_body(name, source_path(root, name).read_text(encoding="utf-8"), source)]
+    ops = policy.validate_source(name, source_path(root, name).read_text(encoding="utf-8"), source)
     return {name: source}, ops
 
 
@@ -137,10 +140,7 @@ def patched_text(root: Path, patch: Path) -> str:
             timeout=30,
         )
         new = target.read_text(encoding="utf-8")
-    if rel == PROMPTS:
-        prompt_diff(old, new)
-    else:
-        changed_body(rel, old, new)
+    policy.validate_source(rel, old, new)
     return new
 
 
@@ -158,6 +158,13 @@ def analysis_copy(root: Path, patch: Path | None, *, integration=False):
         packages = ["rsi-analysis", "rsi-mock"]
         if integration:
             packages.append("rsi-orchestrator")
+        else:
+            # A strategy worker needs the editable sources, never the grader or its state.
+            for name in policy.inventory(root).union(framework.modules(root)):
+                if name.startswith("rsi-orchestrator/") and source_path(root, name).is_file():
+                    dest = checkout / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(root / name, dest)
         for name in packages:
             if not (root / name).is_dir():
                 continue
@@ -167,8 +174,11 @@ def analysis_copy(root: Path, patch: Path | None, *, integration=False):
                                                           "dist", "fake_weights", "mock-hardening"))
         for name, source in updates.items():
             dest = source_path(checkout, name)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(source.replace("\r\n", "\n").encode("utf-8"))
+            if source is None:
+                dest.unlink(missing_ok=True)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(source.encode("utf-8"))
         yield checkout / "rsi-analysis"
 
 
@@ -199,8 +209,12 @@ def _is_pr_diff_scorecard(card: dict) -> bool:
     return bool(rows and isinstance(rows[0], dict) and rows[0].get("label") in ("positive", "negative"))
 
 
-def check_retention(baseline, candidate, *, require_gain=False, allow_controller_jitter=False):
-    """A new hit cannot offset a lost case or a lost defect within a case."""
+class CapabilityRegression(ValueError):
+    """A measured loss, distinct from an incomplete or incomparable evaluation."""
+
+
+def check_retention(baseline, candidate, *, require_gain=False, allow_controller_jitter=False) -> bool:
+    """Reject losses before returning whether any case or defect improved."""
     if _is_pr_diff_scorecard(baseline) or _is_pr_diff_scorecard(candidate):
         def index_pr_diff(card):
             rows = card.get("cases") or []
@@ -231,17 +245,20 @@ def check_retention(baseline, candidate, *, require_gain=False, allow_controller
                 raise ValueError("Per-case controller errors increased")
             if b.get("label") == "negative":
                 if b.get("outcome") == "FP" or bool(b.get("fp_issue_ids")):
+                    if a.get("outcome") == "TN":
+                        raise CapabilityRegression(f"Negative control failed on {key}")
                     raise ValueError(f"Negative control failed on {key}")
+                pr_gain |= a.get("outcome") == "FP" and b.get("outcome") == "TN"
             else:
                 if (a.get("strict_hit") and not b.get("strict_hit")) or (a.get("semantic_hit") and not b.get("semantic_hit")):
-                    raise ValueError(f"Previously hit PR-Diff case lost on {key}")
+                    raise CapabilityRegression(f"Previously hit PR-Diff case lost on {key}")
                 pr_gain |= bool(
                     (b.get("strict_hit") and not a.get("strict_hit"))
                     or (b.get("semantic_hit") and not a.get("semantic_hit"))
                 )
         if require_gain and not pr_gain:
             raise ValueError("No independent PR-Diff case gain")
-        return
+        return pr_gain
 
     def index(card):
         rows = card.get("cases") or []
@@ -271,21 +288,24 @@ def check_retention(baseline, candidate, *, require_gain=False, allow_controller
         if a.get("upstream_commit") != b.get("upstream_commit"):
             raise ValueError("A/B upstream revisions differ")
         if not set(a.get("reviewed_phases", [])) <= set(b.get("reviewed_phases", [])):
-            raise ValueError("Lost evidence-backed lifecycle phase")
+            raise CapabilityRegression("Lost evidence-backed lifecycle phase")
         if not allow_controller_jitter and b.get("controller_errors", 0) > a.get("controller_errors", 0):
             raise ValueError("Per-case controller errors increased")
         prev, now = (set(c.get("matched_defect_ids") or []) for c in (a, b))
         if b.get("expected_decision") == "APPROVE" and b.get("actual_decision") != "APPROVE":
+            if a.get("actual_decision") == "APPROVE":
+                raise CapabilityRegression(f"Negative control failed on {key}")
             raise ValueError("Negative control failed")
         if b.get("false_positive") or (a.get("hit") and not b.get("hit")) or not prev <= now:
-            raise ValueError("Previously correct case or defect lost, or false positive introduced")
+            raise CapabilityRegression("Previously correct case or defect lost, or false positive introduced")
         if a.get("hit") and a.get("expected_decision") == "REQUEST_CHANGES" and b["actual_decision"] != "REQUEST_CHANGES":
-            raise ValueError("Lost positive case")
+            raise CapabilityRegression("Lost positive case")
         if a.get("expected_decision") == "REQUEST_CHANGES" and not b.get("hit"):
             continue
         gain |= bool(now - prev or (b.get("hit") and not a.get("hit")))
     if require_gain and not gain:
         raise ValueError("No independent case or defect gain")
+    return gain
 
 
 def validate_rules(current, candidate):
@@ -491,7 +511,7 @@ class IndependentReview:
         _record_exposure(self.store, self._test_heads, sealed=True)
 
     def _pins(self):
-        sources = [source_path(self.root, name) for name in sorted(ALLOWED) + framework.modules(self.root)]
+        sources = [source_path(self.root, name) for name in sorted(policy.inventory(self.root)) + framework.modules(self.root)]
         for name in ("rsi-analysis", "rsi-mock", "rsi-orchestrator"):
             sources.extend(sorted((self.root / name / "tests").rglob("*.py")))
             package = self.root / name / name.replace("-", "_")

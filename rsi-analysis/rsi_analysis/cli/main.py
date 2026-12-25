@@ -97,7 +97,7 @@ _DIFF_EXEC_MODE_RE = re.compile(
 
 
 def _extract_changed_hunks(cpath: str, raw_diff: str, max_per_file: int = 6) -> list[dict]:
-    """Extract compact merged modified-line hunk ranges + enclosing function headers from a unified diff.
+    """Extract individual modified-line hunk ranges + enclosing function headers from a unified diff.
 
     When a large file contains more than ``max_per_file`` modified regions, selects the
     largest modified spans (including deep/tail methods past line 2000+) and returns
@@ -118,20 +118,8 @@ def _extract_changed_hunks(cpath: str, raw_diff: str, max_per_file: int = 6) -> 
         else:
             end = start + count - 1
         func = m.group(3).strip()[:80]
-        padded_start = max(1, start - 6)
-        padded_end = end + 10
-        if raw_hunks and (
-            (padded_start <= raw_hunks[-1]["end"] + 25 and raw_hunks[-1]["func"] == func)
-            or (
-                padded_start <= raw_hunks[-1]["end"] + 65
-                and (max(raw_hunks[-1]["end"], padded_end) - raw_hunks[-1]["start"]) <= 140
-            )
-        ):
-            raw_hunks[-1]["end"] = max(raw_hunks[-1]["end"], padded_end)
-            if not raw_hunks[-1]["func"] and func:
-                raw_hunks[-1]["func"] = func
-        else:
-            raw_hunks.append({"path": cpath, "start": padded_start, "end": padded_end, "func": func})
+        # Coverage is checked per hunk. A read near one function cannot cover its neighbour.
+        raw_hunks.append({"path": cpath, "start": start, "end": end, "func": func})
     if len(raw_hunks) <= max_per_file:
         return raw_hunks
     ranked = sorted(
@@ -1619,7 +1607,7 @@ def main():
             upstream = None
             if (
                 args.upstream_ref is None
-                and args.source_kind != "directory"
+                and target_kind != "directory"
                 and getattr(repo, "commit", None)
                 and (not upstream_path or not ((Path(upstream_path) / ".git").exists() or ((Path(upstream_path) / "HEAD").is_file() and (Path(upstream_path) / "objects").is_dir())))
             ):

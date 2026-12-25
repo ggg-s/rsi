@@ -33,7 +33,10 @@ def _commit(updates, log, record):
     try:
         for path, data in updates.items():
             previous[path] = path.read_bytes() if path.exists() else None
-            _replace(path, data)
+            if data is None:
+                path.unlink()
+            else:
+                _replace(path, data)
         if log:
             log.parent.mkdir(exist_ok=True, parents=True)
             with log.open("a", encoding="utf-8") as fh:
@@ -61,17 +64,20 @@ def publish(root, store, candidate, patch, expected, log, record, *, retention, 
             raise ValueError("Review receipt mismatch")
         sources, operations = guard.changes(root, patch)
         updates = {store: candidate.read_bytes()}
-        # Make dependencies available before switching entry points.
-        for name in sorted(sources, key=lambda n: not guard.framework.module_path(n)):
-            updates[guard.source_path(root, name)] = sources[name].encode()
+        # Install new dependencies first and remove obsolete files last.
+        paths = {name: guard.source_path(root, name) for name in sources}
+        for name in sorted(sources, key=lambda n: (sources[n] is None, paths[n].exists())):
+            if paths[name].resolve() in {store.resolve(), candidate.resolve(), log.resolve() if log else None}:
+                raise ValueError("Source and publication state must be separate")
+            updates[paths[name]] = None if sources[name] is None else sources[name].encode()
         path, pinned, data = retention
-        if guard.digest(path) != pinned:
+        if path in updates or guard.digest(path) != pinned:
             raise ValueError("Regression history changed during review")
         updates[path] = data
         if expected != tuple(map(guard.digest, guard.publication_inputs(root, store, candidate, patch))):
             raise ValueError("Inputs changed during evaluation")
         if log and log.resolve() in {p.resolve() for p in updates}:
             raise ValueError("Log must be separate from release files")
-        record["released_files"] = {n: guard.framework.sha(s.encode()) for n, s in sources.items()}
+        record["released_files"] = {n: None if s is None else guard.framework.sha(s.encode()) for n, s in sources.items()}
         record["operations"] = operations
         _commit(updates, log, record)

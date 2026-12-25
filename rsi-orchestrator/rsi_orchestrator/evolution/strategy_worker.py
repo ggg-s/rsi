@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 def restrict_worker(root):
     """Limit Python file and process operations before importing candidate code."""
     packages = tuple((root / path).resolve() for path in (
-        "rsi-analysis/rsi_analysis", "rsi-mock/rsi_mock", "rsi-mock/mock-runtime/mock_packages"))
+        "rsi-analysis/rsi_analysis", "rsi-orchestrator/rsi_orchestrator", "rsi-mock/rsi_mock", "rsi-mock/mock-runtime/mock_packages"))
     library = Path(os.__file__).resolve().parent
     def audit(event, args):
         if event == "open":
@@ -34,6 +35,30 @@ def restrict_worker(root):
     sys.addaudithook(audit)
 
 
+def _source_inputs(fn, inputs):
+    """Bind repository APIs to in-memory case data only."""
+    params = inspect.signature(fn).parameters
+    if not {"repo", "sources", "read_text", "read_diff", "comparison", "tracked_files"} & params.keys():
+        return
+    texts = inputs.pop("sources", {})
+    diffs = inputs.pop("diffs", {})
+    files = inputs.pop("files", list(texts))
+    hits = inputs.pop("grep_hits", [])
+    repo = SimpleNamespace(files=files, read_text=lambda path: texts.get(path, ""),
+                           grep=lambda *args, **kwargs: iter(hits),
+                           read_file=lambda path, start, end: {
+                               "path": path, "lines": texts.get(path, "").splitlines()[start - 1:end]})
+    bindings = {
+        "repo": repo, "sources": SimpleNamespace(repositories={"target": repo}),
+        "comparison": SimpleNamespace(read_change=lambda path, offset=0: {
+            "diff": diffs.get(path, ""), "lines": diffs.get(path, "").splitlines()}),
+        "read_text": repo.read_text, "read_diff": lambda path: diffs.get(path, ""),
+        "tracked_files": set(inputs.get("tracked_files", files)),
+    }
+    for name in bindings.keys() & params.keys():
+        inputs[name] = bindings[name]
+
+
 def invoke(root, operation, inputs, source):
     source = Path(source)
     package = root / source.parts[0]
@@ -45,6 +70,8 @@ def invoke(root, operation, inputs, source):
         name = ".".join(source.with_suffix("").parts[1:])
         namespace = vars(importlib.import_module(name))
 
+    if source.name in {"static_facts.py", "paths.py", "pr_sharding.py"}:
+        _source_inputs(namespace[operation], inputs)
     if operation in ("plan_swarm_dispatch", "scout_repo_subsystems"):
         texts = inputs.pop("sources", {})
         inputs["repo"] = SimpleNamespace(files=inputs.pop("files"), read_text=lambda path: texts.get(path, ""))
@@ -66,6 +93,8 @@ def invoke(root, operation, inputs, source):
 
 
 def encode(value):
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
     if isinstance(value, SimpleNamespace):
         return {k: v for k, v in vars(value).items() if not callable(v)}
     raise TypeError("Non-JSON strategy result")

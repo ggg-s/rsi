@@ -165,6 +165,16 @@ class ReleaseRegressionTests(unittest.TestCase):
                 self.assertEqual(summary["core_metrics"], card["core_metrics"])
                 self.assertEqual(summary["stop_reason"], "eval_only_completed" if selected else "eval_only_incomplete")
 
+            card["cases"] = [dict(id="A", label="positive", outcome="STRICT_HIT",
+                                  runtime_only=True, review_status="partial", mock_verify_status="env_down")]
+            with patch.object(guard, "analysis_copy", return_value=nullcontext(self.root)), \
+                 patch.object(exam, "run_pr_diff_suite", return_value=card):
+                evolution = outer_loop.run_goal_driven_outer_loop(
+                    suite_path=suite, work_dir=self.root / f"evolve-{selected}", provider="chat",
+                    decider=lambda _: {"strategy": "NO_OP"})
+            self.assertFalse(evolution["goal_achieved"])
+            self.assertEqual(evolution["stop_reason"], "llm_decided_no_op")
+
     def test_retention_uses_strict_identities_and_comparable_runs_only(self):
         inputs = dict(suite_sha256="suite", grader_sha256="grader", judge="judge", verify_mock=False,
                       model="codex:model", reasoning_effort="medium", upstream="up", upstream_head="a"*40,
